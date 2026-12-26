@@ -281,3 +281,36 @@ func TestNPCPublishHappyPath(t *testing.T) {
 		t.Fatal("npc not published")
 	}
 }
+
+func TestBattleRerun24(t *testing.T) {
+	g, _ := setup(t)
+	ctx := t.Context()
+	_, err := g.DB.Exec(ctx, `insert into battle(game_id,thread_id,round_no,battle_no,party_a,party_b,status,version) values(1,30,1,3,'GB','DE','open',0)`)
+	testkit.Must(t, err)
+	_, err = g.DB.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,side,body,sent_at,update_id,author_id)
+		values(1,30,1,7,1,-100,'A','200 человек',now(),7,900)`)
+	testkit.Must(t, err)
+	var first *pb.Job
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		first, err = g.freezeRound(ctx, tx, 30)
+		return err
+	}))
+	// A calculation in flight must not be duplicated.
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		if _, err := g.rerunRound(ctx, tx, 30); err == nil || err.Error() != "already_running" {
+			t.Fatalf("expected already_running, got %v", err)
+		}
+		return nil
+	}))
+	// After unknown/failed delivery a new explicit /resolve creates a new job.
+	_, err = g.DB.Exec(ctx, `update job set status='unknown' where id=$1`, first.JobId)
+	testkit.Must(t, err)
+	var second *pb.Job
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		second, err = g.rerunRound(ctx, tx, 30)
+		return err
+	}))
+	if second == nil || second.JobId == first.JobId || second.InputId == first.InputId {
+		t.Fatalf("rerun reused job: %+v", second)
+	}
+}

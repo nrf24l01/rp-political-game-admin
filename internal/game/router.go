@@ -276,10 +276,11 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 		if err != nil {
 			return err
 		}
-		if err := g.moveBuffer(ctx, tx, m.Thread); err != nil {
-			return err
-		}
-		if row.Status == "open" {
+		switch row.Status {
+		case "open":
+			if err := g.moveBuffer(ctx, tx, m.Thread); err != nil {
+				return err
+			}
 			if _, err := g.freezeRound(ctx, tx, m.Thread); err != nil {
 				if err.Error() == "no_inputs" {
 					var dm int64
@@ -288,6 +289,10 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 					}
 					return nil
 				}
+				return err
+			}
+		case "frozen":
+			if _, err := g.rerunRound(ctx, tx, m.Thread); err != nil && err.Error() != "already_running" {
 				return err
 			}
 		}

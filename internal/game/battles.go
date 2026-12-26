@@ -95,11 +95,37 @@ func (g *Game) appendBattleInput(ctx context.Context, tx pgx.Tx, thread, msg, us
 
 // freezeRound snapshots exact revisions and opens one calculation attempt.
 func (g *Game) freezeRound(ctx context.Context, tx pgx.Tx, thread int64) (*pb.Job, error) {
+	return g.freezeRoundMode(ctx, tx, thread, false)
+}
+
+// rerunRound starts a new calculation for already frozen inputs (for example
+// after an unknown or failed private delivery). It refuses when a calculation
+// is already in flight.
+func (g *Game) rerunRound(ctx context.Context, tx pgx.Tx, thread int64) (*pb.Job, error) {
 	b, err := g.battle(ctx, tx, thread)
 	if err != nil {
 		return nil, err
 	}
-	if b.Status != "open" {
+	if b.Status != "frozen" {
+		return nil, errors.New("round_not_frozen")
+	}
+	var running bool
+	if err := tx.QueryRow(ctx, `select exists(select 1 from job where kind='battle' and status in ('pending','active','sending')
+		and (meta->>'Thread')::bigint=$1 and (meta->>'Round')::bigint=$2)`, thread, b.Round).Scan(&running); err != nil {
+		return nil, err
+	}
+	if running {
+		return nil, errors.New("already_running")
+	}
+	return g.freezeRoundMode(ctx, tx, thread, true)
+}
+
+func (g *Game) freezeRoundMode(ctx context.Context, tx pgx.Tx, thread int64, rerun bool) (*pb.Job, error) {
+	b, err := g.battle(ctx, tx, thread)
+	if err != nil {
+		return nil, err
+	}
+	if b.Status != "open" && (!rerun || b.Status != "frozen") {
 		return nil, errors.New("round_not_open")
 	}
 	var count int
