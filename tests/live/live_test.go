@@ -19,7 +19,7 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 )
 
-func providerFor(t *testing.T) runtime.Model {
+func providerFor(t *testing.T) (runtime.ChatModel, runtime.Config) {
 	t.Helper()
 	key := os.Getenv("LLM_API_KEY")
 	if key == "" {
@@ -38,12 +38,31 @@ func providerFor(t *testing.T) runtime.Model {
 	for stage, d := range cfg.LLM.StageDeadlines {
 		deadlines[stage] = d.Std()
 	}
-	runtime.ConfigureDeadlines(deadlines)
+	limits, err := runtime.DefaultConfig().WithDeadlines(deadlines)
+	if err != nil {
+		t.Fatal(err)
+	}
 	m, err := provider.NewConfigured(cfg.LLM.BaseURL, key, cfg.LLM.Model, cfg.LLM.Timeout.Std(), cfg.LLM.ReasoningEffort)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return m
+	return m, limits
+}
+
+// dispatch adapts the fixture tool set to the stage dispatcher, which owns
+// normalization, validation, caching and the per-stage allowlist.
+func dispatch(tools []runtime.Tool) runtime.Tools {
+	byName := make(map[string]runtime.Tool, len(tools))
+	for _, tool := range tools {
+		byName[tool.Name] = tool
+	}
+	return func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+		tool, ok := byName[name]
+		if !ok || tool.Call == nil {
+			return nil, runtime.ErrInvalid
+		}
+		return tool.Call(ctx, args)
+	}
 }
 
 func readFixture(t *testing.T, name string) map[string]any {
@@ -111,7 +130,7 @@ func toolsFrom(names []string, evidence, state any) []runtime.Tool {
 }
 
 func TestProviderToolCalling(t *testing.T) {
-	m := providerFor(t)
+	m, _ := providerFor(t)
 	info, err := bundle.ToolInfo("read_state", domain.Schema("tool_read_state"))
 	if err != nil {
 		t.Fatal(err)
@@ -136,7 +155,7 @@ func TestProviderToolCalling(t *testing.T) {
 }
 
 type tracedModel struct {
-	inner runtime.Model
+	inner runtime.ChatModel
 	t     *testing.T
 }
 
@@ -157,7 +176,8 @@ func (m *tracedModel) Generate(ctx context.Context, msgs []*schema.Message, tool
 }
 
 func TestStages(t *testing.T) {
-	m := &tracedModel{inner: providerFor(t), t: t}
+	inner, cfg := providerFor(t)
+	m := &tracedModel{inner: inner, t: t}
 	for _, name := range []string{"extract", "answer", "npc_plan", "npc_select", "npc_write", "review", "battle"} {
 		t.Run(name, func(t *testing.T) {
 			in := readFixture(t, name+".input")
@@ -176,13 +196,13 @@ func TestStages(t *testing.T) {
 			case "answer", "battle":
 				tools = stageTools(false, in)
 			}
-			var validate func(string, json.RawMessage) error
+			var validate func(json.RawMessage) error
 			switch name {
 			case "extract":
 				srcMap := in["source"].(map[string]any)
 				src := domain.Source{ID: srcMap["id"].(string), Text: srcMap["text"].(string), Date: "1936-06-02"}
 				entities := map[string][]string{"R7": {"R7"}}
-				validate = func(_ string, raw json.RawMessage) error {
+				validate = func(raw json.RawMessage) error {
 					if domain.Validate("extract", raw) != nil {
 						return runtime.ErrInvalid
 					}
@@ -197,7 +217,7 @@ func TestStages(t *testing.T) {
 				for _, id := range evidenceList(in) {
 					allowed[id] = true
 				}
-				validate = func(_ string, raw json.RawMessage) error {
+				validate = func(raw json.RawMessage) error {
 					if _, err := domain.CheckAnswer(raw, allowed); err != nil {
 						return runtime.ErrInvalid
 					}
@@ -215,7 +235,7 @@ func TestStages(t *testing.T) {
 						allowed[ref] = true
 					}
 				}
-				validate = func(_ string, raw json.RawMessage) error {
+				validate = func(raw json.RawMessage) error {
 					if domain.Validate("npc_plan", raw) != nil {
 						return runtime.ErrInvalid
 					}
@@ -263,7 +283,7 @@ func TestStages(t *testing.T) {
 					return nil
 				}
 			case "npc_select":
-				validate = func(_ string, raw json.RawMessage) error {
+				validate = func(raw json.RawMessage) error {
 					if domain.Validate("npc_select", raw) != nil {
 						return runtime.ErrInvalid
 					}
@@ -283,7 +303,7 @@ func TestStages(t *testing.T) {
 				for _, id := range evidenceList(in) {
 					allowed[id] = true
 				}
-				validate = func(_ string, raw json.RawMessage) error {
+				validate = func(raw json.RawMessage) error {
 					if domain.Validate("npc_write", raw) != nil {
 						return runtime.ErrInvalid
 					}
@@ -297,7 +317,7 @@ func TestStages(t *testing.T) {
 					return nil
 				}
 			case "review":
-				validate = func(_ string, raw json.RawMessage) error {
+				validate = func(raw json.RawMessage) error {
 					if domain.Validate("review", raw) != nil {
 						return runtime.ErrInvalid
 					}
@@ -314,7 +334,7 @@ func TestStages(t *testing.T) {
 					}
 				}
 				pools := []domain.Pool{{ID: "A1", Side: "A", Unit: "people", Max: intPtr(200)}, {ID: "B1", Side: "B", Unit: "people", Max: intPtr(100)}}
-				validate = func(_ string, raw json.RawMessage) error {
+				validate = func(raw json.RawMessage) error {
 					if domain.Validate("battle", raw) != nil {
 						return runtime.ErrInvalid
 					}
@@ -325,7 +345,7 @@ func TestStages(t *testing.T) {
 				}
 			}
 			start := time.Now()
-			got, err := runtime.Run(t.Context(), m, name, in, tools, validate)
+			got, err := runtime.Run(t.Context(), runtime.FromChat(m), cfg, name, in, dispatch(tools), validate)
 			if err != nil {
 				t.Fatalf("%s failed after %s: %v", name, time.Since(start), err)
 			}

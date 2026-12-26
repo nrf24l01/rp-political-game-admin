@@ -25,7 +25,7 @@ import (
 )
 
 type recordingModel struct {
-	inner runtime.Model
+	inner runtime.ChatModel
 	t     *testing.T
 	mu    sync.Mutex
 	users []string
@@ -126,7 +126,8 @@ func TestLiveWorkflow(t *testing.T) {
 	srv := testkit.Server(t)
 	bot := &liveBot{}
 	botSrv := bot.start(t)
-	model := &recordingModel{inner: providerFor(t), t: t}
+	inner, limits := providerFor(t)
+	model := &recordingModel{inner: inner, t: t}
 	cfg := game.Config{Admin: 900, BotID: 42, TZ: "UTC", Cycles: []string{"11:00", "19:00"},
 		Step: 5 * time.Minute, Window: 15 * time.Minute, Buffer: 48 * time.Hour, Scenario: "../../data/scenario.json"}
 	gb := testkit.Connect(t, srv.ClientURL(), "game")
@@ -136,7 +137,7 @@ func TestLiveWorkflow(t *testing.T) {
 	testkit.Must(t, g.Init(ctx))
 	g.Messenger = telegram.New(botSrv.URL, "42:live")
 	go func() { _ = g.Serve(ctx) }()
-	go func() { _ = engine.Run(ctx, eb, (&engine.Service{Model: model, Bus: eb}).Workflow) }()
+	go func() { _ = engine.Run(ctx, eb, (&engine.Service{Model: model, Bus: eb, Config: limits}).Workflow) }()
 
 	t.Cleanup(func() {
 		rows, _ := db.Query(context.Background(), `select kind,status,coalesce(error_code,''),failures from job order by created_at`)
@@ -262,7 +263,7 @@ func TestLiveWorkflow(t *testing.T) {
 
 	// One NPC slot: real plan/select/write/review through the Game tools.
 	g.Now = func() time.Time { return time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC) }
-	_, err := db.Exec(ctx, `update game set enabled_at=now()`)
+	_, err = db.Exec(ctx, `update game set enabled_at=now()`)
 	testkit.Must(t, err)
 	_, err = db.Exec(ctx, `insert into npc_slot(game_id,local_day,cycle,country_code,due_at,status,generation)
 		values(1,'2036-01-01',0,'ES',now(),'waiting',0)`)
