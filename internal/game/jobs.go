@@ -13,6 +13,7 @@ import (
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	"github.com/nrf24l01/rp-political-game-admin/internal/store/db"
 	"google.golang.org/protobuf/proto"
 	"log/slog"
@@ -85,6 +86,9 @@ func enqueueWithInput(ctx context.Context, tx pgx.Tx, k pb.Kind, dedup, inputID 
 		return nil, err
 	}
 	_, err = tx.Exec(ctx, `insert into bus_outbox(event_id,job_id,subject) values($1,$2,$3)`, uuid.NewString(), j.JobId, bus.JobSubject[k])
+	if err == nil {
+		metrics.JobsEnqueued.WithLabelValues(bus.Name[k]).Inc()
+	}
 	return j, err
 }
 func (g *Game) PublishOutbox(ctx context.Context) error {

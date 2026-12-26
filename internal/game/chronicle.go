@@ -10,6 +10,7 @@ import (
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	"strings"
 	"time"
 )
@@ -135,6 +136,14 @@ func (g *Game) appendPost(ctx context.Context, tx pgx.Tx, p Post) error {
 	if err != nil {
 		return err
 	}
+	event := "new"
+	if rev > 0 {
+		event = "edit"
+	}
+	if p.Void {
+		event = "void"
+	}
+	metrics.Messages.WithLabelValues(p.Origin, event).Inc()
 	if outOfOrder || rev > 0 {
 		return g.rebuild(ctx, tx, head)
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	"log/slog"
 	"net"
 	"net/http"
@@ -52,6 +53,10 @@ func serve(ctx context.Context, role string, start func(context.Context, *bus.Bu
 	defer func() { _ = s.Close() }()
 	return start(ctx, b, func(check func(context.Context) bool) {
 		s.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/metrics" {
+				metrics.Handler().ServeHTTP(w, r)
+				return
+			}
 			c, done := context.WithTimeout(r.Context(), 2*time.Second)
 			defer done()
 			if r.URL.Path != "/ping" || !b.NC.IsConnected() || !check(c) {

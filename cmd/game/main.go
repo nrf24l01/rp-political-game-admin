@@ -11,6 +11,7 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	"github.com/nrf24l01/rp-political-game-admin/internal/store"
 )
 
@@ -30,6 +31,7 @@ func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)
 	if err := g.Init(ctx); err != nil {
 		return err
 	}
+	metrics.RegisterProjectStats(g.ProjectStats)
 	client := telegram.New(app.Env("TELEGRAM_BASE_URL", "https://api.telegram.org"), os.Getenv("TELEGRAM_BOT_TOKEN"))
 	g.Messenger = client
 	ready(func(c context.Context) bool { return p.Ping(c) == nil })

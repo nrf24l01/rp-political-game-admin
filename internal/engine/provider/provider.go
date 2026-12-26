@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/schema"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 )
 
 type model struct {
@@ -24,6 +26,12 @@ func New(base, key, name string, timeout time.Duration) (*model, error) {
 	if name == "" {
 		return nil, errors.New("missing_model")
 	}
+	host := base
+	if u, err := url.Parse(base); err == nil && u.Host != "" {
+		host = u.Host
+	}
+	metrics.ModelInfo.Reset()
+	metrics.ModelInfo.WithLabelValues(name, host).Set(1)
 	if timeout <= 0 {
 		timeout = 240 * time.Second
 	}

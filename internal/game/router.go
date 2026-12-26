@@ -17,6 +17,7 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	menus "github.com/nrf24l01/rp-political-game-admin/templates/telegram"
 )
 
@@ -35,8 +36,10 @@ func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 			}
 		}
 	}
+	metrics.TelegramUpdates.WithLabelValues("received").Inc()
 	var outs []telegram.Out
 	var edits []telegram.Out
+	duplicate := false
 	err := g.transaction(ctx, func(tx pgx.Tx) error {
 		outs = nil
 		edits = nil
@@ -45,12 +48,19 @@ func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 			return err
 		}
 		if tag.RowsAffected() == 0 {
+			duplicate = true
 			return nil
 		}
 		return g.route(ctx, tx, u, &outs, &edits)
 	})
 	if err != nil {
+		metrics.TelegramUpdates.WithLabelValues("error").Inc()
 		return err
+	}
+	if duplicate {
+		metrics.TelegramUpdates.WithLabelValues("duplicate").Inc()
+	} else {
+		metrics.TelegramUpdates.WithLabelValues("applied").Inc()
 	}
 	for _, out := range outs {
 		if _, err := g.Messenger.Send(ctx, out); err != nil {

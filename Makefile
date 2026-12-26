@@ -24,5 +24,8 @@ verify: check-generated
 	go test -race -count=1 ./...
 	$(MAKE) integration
 	$(MAKE) e2e
+metrics:
+	docker compose exec -T game curl -fsS http://127.0.0.1:8000/metrics
+	docker compose exec -T engine curl -fsS http://127.0.0.1:8000/metrics
 docker-verify:
 	sh scripts/docker-verify.sh

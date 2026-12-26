@@ -13,6 +13,7 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	menus "github.com/nrf24l01/rp-political-game-admin/templates/telegram"
 )
 
@@ -335,6 +336,14 @@ func (g *Game) sendParts(chat, thread, reply int64, r *Run, text, mode string) p
 }
 
 func (g *Game) finishDelivery(r *Run, status string, ids []int64) {
+	mode := "dm"
+	switch r.Job.Kind {
+	case bus.NPC:
+		mode = "npc"
+	case bus.Answer:
+		mode = "answer"
+	}
+	metrics.Deliveries.WithLabelValues(mode, status).Inc()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	jobStatus := "done"

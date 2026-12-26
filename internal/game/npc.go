@@ -11,6 +11,7 @@ import (
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	menus "github.com/nrf24l01/rp-political-game-admin/templates/telegram"
 )
 
@@ -232,8 +233,10 @@ func (g *Game) publishPrepared(ctx context.Context) {
 	if err != nil || !claimed {
 		return
 	}
+	metrics.NPCPosts.WithLabelValues("sending").Inc()
 	msg, err := g.Messenger.Send(ctx, telegram.Out{Chat: chat, Thread: thread, Text: text})
 	if err != nil {
+		metrics.NPCPosts.WithLabelValues("failed").Inc()
 		status := "unknown"
 		jobStatus := "unknown"
 		if errors.Is(err, telegram.ErrRejected) {
