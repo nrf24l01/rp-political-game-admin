@@ -842,6 +842,10 @@ func (g *Game) importCmd(ctx context.Context, tx pgx.Tx, cmd string, chat, user 
 		*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_conflict")})
 		return nil
 	}
+	if errors.Is(err, ErrImportChanged) {
+		*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_changed")})
+		return nil
+	}
 	if err != nil {
 		return err
 	}

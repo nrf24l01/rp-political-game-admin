@@ -544,6 +544,9 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 		if errors.Is(err, ErrConflict) {
 			return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("import_conflict"), [][]uiButton{{btn("btn_back", "menu:import")}})}, nil
 		}
+		if errors.Is(err, ErrImportChanged) {
+			return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("import_changed"), [][]uiButton{{btn("btn_back", "menu:import")}})}, nil
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -23,7 +23,10 @@ const (
 
 type importItem = administration.Item
 
-var ErrConflict = administration.ErrConflict
+var (
+	ErrConflict      = administration.ErrConflict
+	ErrImportChanged = errors.New("import_changed")
+)
 
 type importFile struct {
 	Items []importItem
@@ -84,10 +87,10 @@ func (g *Game) importPreview(ctx context.Context, tx pgx.Tx, f *importFile) (fre
 func (g *Game) importCommit(ctx context.Context, tx pgx.Tx, user int64, f *importFile, hash string) (int, error) {
 	previewed, err := g.repo.TakeImportPreview(ctx, tx, user)
 	if err != nil || previewed == "" || previewed != f.Hash {
-		return 0, errors.New("import_changed")
+		return 0, ErrImportChanged
 	}
 	if hash != "" && hash != f.Hash {
-		return 0, errors.New("import_changed")
+		return 0, ErrImportChanged
 	}
 	return g.admin.Commit(ctx, tx, f.Items, f.Hash, func(ctx context.Context, tx pgx.Tx, id, author int64, body string, sent time.Time) error {
 		return g.appendPost(ctx, tx, Post{ID: id, User: author, Body: body, Origin: "import", Sent: sent})

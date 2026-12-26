@@ -28,6 +28,7 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{define "menu_schedule"}}Расписание: {{.Cycles}}, {{.TZ}}. Автопостинг: {{if .Enabled}}включён{{else}}выключен{{end}}.{{end}}
 {{define "reconcile_ok"}}Публикация сверена и учтена один раз.{{end}}
 {{define "import_preview"}}Выгрузка: новых {{.New}}, повторных {{.Duplicate}}.{{end}}
+{{define "import_changed"}}Файл изменился после предпросмотра. Сделайте предпросмотр заново; ничего не импортировано.{{end}}
 {{define "import_conflict"}}Импорт остановлен: сообщение с таким ID уже есть с другим текстом. Ничего не записано.{{end}}
 {{define "import_done"}}Импортировано сообщений: {{.Count}}.{{end}}
 {{define "import_empty"}}Выгрузка не найдена.{{end}}
