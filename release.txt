@@ -1,0 +1,3 @@
+version=e666da07d35ab45de59c01a0aff0719d678d0b9f
+game=ghcr.io/nrf24l01/rp-political-game-admin/game@sha256:71f0f197c23ca453f9a73b7de5f7775cfe98d0f0f98a85b342d2acd18012f4e8
+engine=ghcr.io/nrf24l01/rp-political-game-admin/engine@sha256:780027779b2dac299d418a87abbb763eb9055003b4e7091af09f16498f4b83ba
