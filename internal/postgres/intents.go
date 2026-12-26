@@ -83,9 +83,6 @@ func (r *Repo) ClaimPending(ctx context.Context, limit int) ([]ClaimedIntent, er
 
 // FinishIntent records the outcome of one send.
 func (r *Repo) FinishIntent(ctx context.Context, id, status string, messageID int64, code string) error {
-	if messageID == 0 {
-		messageID = 0
-	}
 	var msg *int64
 	if messageID > 0 {
 		msg = &messageID

@@ -55,16 +55,12 @@ func Parse(text string) Command {
 // CommandName maps free text to a bounded audit vocabulary. The first word of a
 // private message may be a secret, so unknown tokens are never echoed.
 func CommandName(text string) string {
-	token := FirstToken(strings.TrimSpace(text))
-	if token == "" {
+	c := Parse(text)
+	if c.Token == "" {
 		return "private_text"
 	}
-	token = StripBotSuffix(token)
-	if Known[token] {
-		return token
+	if Known[c.Token] {
+		return c.Token
 	}
-	if strings.HasPrefix(token, "/") {
-		return "unknown_command"
-	}
-	return "private_text"
+	return "unknown_command"
 }

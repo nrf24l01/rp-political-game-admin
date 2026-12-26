@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nrf24l01/rp-political-game-admin/internal/app"
-	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/config"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
@@ -208,5 +207,3 @@ func background(ctx context.Context, g *game.Game) {
 		}
 	}
 }
-
-var _ = bus.Jobs

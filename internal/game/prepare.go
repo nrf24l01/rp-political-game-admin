@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
@@ -378,6 +376,3 @@ func (g *Game) formatBattle(raw []byte) (string, pb.Code) {
 	}
 	return menus.Text("battle", menus.Data{"Report": v}), bus.OK
 }
-
-var _ = fmt.Sprintf
-var _ = uuid.New

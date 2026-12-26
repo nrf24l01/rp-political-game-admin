@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -444,8 +443,6 @@ func (r *Repo) InsertBattlePart(ctx context.Context, tx pgx.Tx, thread, round, m
 		thread, round, msg, rev, sourceChat, part, side, body, sent, edited, updateID, author)
 	return err
 }
-
-var _ = errors.Is
 
 func (r *Repo) AdminDMLookup(ctx context.Context, tx pgx.Tx) (int64, error) {
 	var id int64
