@@ -18,11 +18,11 @@ schedule:
   topic_buffer_ttl: 48h
 
 llm:
-  base_url: https://api.openai.com/v1
-  model: gpt-4o-mini
+  base_url: https://cla.de.bober.cc/v1
+  model: deepseek-v4.1-flash
   timeout: 240s
   # empty | low | medium | high (provider-dependent; leave empty if rejected)
-  reasoning_effort: ""
+  reasoning_effort: low
   # optional fallback tariff in USD per 1M tokens when usage.cost is absent
   cost_input_per_1m: 0
   cost_output_per_1m: 0

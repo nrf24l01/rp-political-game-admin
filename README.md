@@ -19,7 +19,7 @@
 4. Ведущий пишет боту в личку `/start`, затем в нужной ветке форума — `/bind_events`.
 5. Задайте игровой день, включите расписание командой `/schedule_on` в личке. Автопостинг по умолчанию выключен.
 
-Для проверки без внешних ключей оставьте `TEST_MODE=true`. LLM endpoint/model, таймауты, дедлайны, reasoning_effort и тарифы задаются в блоке `llm` файла `config.yml`.
+Для проверки без внешних ключей оставьте `TEST_MODE=true`. LLM endpoint/model, таймауты, дедлайны, reasoning_effort и тарифы задаются в блоке `llm` файла `config.yml`. По умолчанию указан `deepseek-v4.1-flash` (OpenAI-совместимый endpoint `https://cla.de.bober.cc/v1`, `reasoning_effort: low`); ключ доступа передаётся через `LLM_API_KEY` в окружении.
 
 Порты наружу не публикуются. Healthcheck: внутри контейнеров `GET http://127.0.0.1:8000/ping`.
 
