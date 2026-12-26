@@ -2,20 +2,21 @@
 package runtime
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"text/template"
+	"os"
 	"time"
 
 	"github.com/cloudwego/eino/schema"
+	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/bundle"
 )
 
 var ErrInvalid = errors.New("model_stage_invalid")
 var ErrTemporary = errors.New("model_stage_temporary")
+var ErrStale = errors.New("model_stage_stale")
 
 // Tool is one of the six public read functions exposed to a stage.
 type Tool struct {
@@ -35,13 +36,13 @@ type limits struct {
 }
 
 var stageLimits = map[string]limits{
-	"extract":    {Iterations: 1, Calls: 0, InputTokens: 6000, OutputTokens: 1800, Deadline: 30 * time.Second},
-	"npc_plan":   {Iterations: 8, Calls: 6, InputTokens: 14000, OutputTokens: 1800, Deadline: 45 * time.Second},
-	"npc_select": {Iterations: 1, Calls: 0, InputTokens: 4000, OutputTokens: 100, Deadline: 15 * time.Second},
-	"npc_write":  {Iterations: 1, Calls: 0, InputTokens: 5000, OutputTokens: 700, Deadline: 25 * time.Second},
-	"battle":     {Iterations: 12, Calls: 10, InputTokens: 28000, OutputTokens: 4500, Deadline: 100 * time.Second},
-	"answer":     {Iterations: 7, Calls: 5, InputTokens: 10000, OutputTokens: 1200, Deadline: 35 * time.Second},
-	"review":     {Iterations: 1, Calls: 0, InputTokens: 14000, OutputTokens: 1200, Deadline: 35 * time.Second},
+	"extract":    {Iterations: 1, Calls: 0, InputTokens: 6000, OutputTokens: 1800, Deadline: 60 * time.Second},
+	"npc_plan":   {Iterations: 8, Calls: 6, InputTokens: 14000, OutputTokens: 1800, Deadline: 90 * time.Second},
+	"npc_select": {Iterations: 1, Calls: 0, InputTokens: 4000, OutputTokens: 100, Deadline: 30 * time.Second},
+	"npc_write":  {Iterations: 1, Calls: 0, InputTokens: 5000, OutputTokens: 700, Deadline: 45 * time.Second},
+	"battle":     {Iterations: 12, Calls: 10, InputTokens: 28000, OutputTokens: 4500, Deadline: 180 * time.Second},
+	"answer":     {Iterations: 7, Calls: 5, InputTokens: 10000, OutputTokens: 1200, Deadline: 60 * time.Second},
+	"review":     {Iterations: 1, Calls: 0, InputTokens: 14000, OutputTokens: 1200, Deadline: 90 * time.Second},
 }
 
 // Run performs the whole stage: model, allowed tools, one semantic repair, strict JSON.
@@ -51,6 +52,9 @@ func Run(ctx context.Context, m Model, stage string, input any, tools []Tool, va
 	if !ok || validate == nil {
 		return nil, ErrInvalid
 	}
+	if userDeadline := stageDeadline(); userDeadline > 0 {
+		l.Deadline = userDeadline
+	}
 	runCtx, cancel := context.WithTimeout(ctx, l.Deadline)
 	defer cancel()
 
@@ -58,6 +62,9 @@ func Run(ctx context.Context, m Model, stage string, input any, tools []Tool, va
 	if err != nil {
 		return nil, ErrInvalid
 	}
+	// The schema is fixed configuration, never user text. Providers that do not
+	// enforce it natively still see the exact contract in the system message.
+	system = stageSystem(system, stage)
 	msgs := []*schema.Message{schema.SystemMessage(system), schema.UserMessage(user)}
 	infos := make([]*schema.ToolInfo, 0, len(tools))
 	for _, t := range tools {
@@ -68,12 +75,11 @@ func Run(ctx context.Context, m Model, stage string, input any, tools []Tool, va
 		infos = append(infos, info)
 	}
 	calls := 0
+	exhausted := false
+	seen := map[string]json.RawMessage{}
 	for iter := 0; iter < l.Iterations; iter++ {
 		out, err := m.Generate(runCtx, msgs, infos)
 		if err != nil {
-			if runCtx.Err() != nil {
-				return nil, ErrTemporary
-			}
 			return nil, ErrTemporary
 		}
 		if out == nil {
@@ -85,9 +91,16 @@ func Run(ctx context.Context, m Model, stage string, input any, tools []Tool, va
 			}
 			msgs = append(msgs, out)
 			for _, call := range out.ToolCalls {
+				key := call.Function.Name + "\x00" + call.Function.Arguments
+				if cached, ok := seen[key]; ok {
+					msgs = append(msgs, schema.ToolMessage(string(cached), call.ID))
+					continue
+				}
 				calls++
 				if calls > l.Calls {
-					return nil, ErrInvalid
+					exhausted = true
+					msgs = append(msgs, schema.ToolMessage(`{"error":"limit"}`, call.ID))
+					continue
 				}
 				tool := find(tools, call.Function.Name)
 				if tool == nil {
@@ -95,39 +108,132 @@ func Run(ctx context.Context, m Model, stage string, input any, tools []Tool, va
 				}
 				result, err := tool.Call(runCtx, json.RawMessage(call.Function.Arguments))
 				if err != nil {
-					return nil, ErrTemporary
+					switch {
+					case errors.Is(err, ErrInvalid):
+						result = []byte(`{"error":"invalid_arguments"}`)
+					case errors.Is(err, ErrStale):
+						return nil, ErrStale
+					default:
+						return nil, ErrTemporary
+					}
 				}
 				if len(result) > 256<<10 {
 					return nil, ErrInvalid
 				}
+				seen[key] = result
 				msgs = append(msgs, schema.ToolMessage(string(result), call.ID))
+			}
+			if exhausted {
+				break
 			}
 			continue
 		}
-		content := bytes.TrimSpace([]byte(out.Content))
-		if validate(stage, content) == nil {
-			return content, nil
-		}
-		// One semantic repair. The bad candidate is explicitly untrusted.
-		repair, err := bundle.RepairPacket(stage, input, string(content))
-		if err != nil {
-			return nil, ErrInvalid
-		}
-		repairMsgs := []*schema.Message{schema.SystemMessage(repair.System), schema.UserMessage(repair.User)}
-		fixed, err := m.Generate(runCtx, repairMsgs, nil)
-		if err != nil {
-			return nil, ErrTemporary
-		}
-		if fixed == nil {
-			return nil, ErrInvalid
-		}
-		body := bytes.TrimSpace([]byte(fixed.Content))
-		if validate(stage, body) != nil {
-			return nil, ErrInvalid
-		}
+		return finalize(runCtx, m, stage, input, msgs, out.Content, validate)
+	}
+	// Iterations or tool budget are exhausted while the model still wanted tools.
+	// Return one forced final JSON answer without new tool calls, using what was gathered.
+	msgs = append(msgs, schema.UserMessage("Лимит инструментов исчерпан. Новые вызовы невозможны. Верни только итоговый JSON по выданной схеме, используя уже полученные данные."))
+	out, err := m.Generate(runCtx, msgs, nil)
+	if err != nil {
+		return nil, ErrTemporary
+	}
+	if out == nil || len(out.ToolCalls) > 0 {
+		return nil, ErrInvalid
+	}
+	return finalize(runCtx, m, stage, input, msgs, out.Content, validate)
+}
+
+func finalize(ctx context.Context, m Model, stage string, input any, msgs []*schema.Message, content string, validate func(string, json.RawMessage) error) (json.RawMessage, error) {
+	body := []byte(trimJSON(content))
+	verr := validate(stage, body)
+	if verr == nil {
 		return body, nil
 	}
-	return nil, ErrInvalid
+	issues := ""
+	if verr != nil && verr.Error() != ErrInvalid.Error() {
+		issues = verr.Error()
+	}
+	// One semantic repair. The bad candidate is explicitly untrusted.
+	repair, err := bundle.RepairPacket(stage, input, content, issues)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	repair.System = stageSystem(repair.System, stage)
+	repairMsgs := []*schema.Message{schema.SystemMessage(repair.System), schema.UserMessage(repair.User)}
+	fixed, err := m.Generate(ctx, repairMsgs, nil)
+	if err != nil {
+		return nil, ErrTemporary
+	}
+	if fixed == nil || len(fixed.ToolCalls) > 0 {
+		return nil, ErrInvalid
+	}
+	fixedBody := []byte(trimJSON(fixed.Content))
+	if validate(stage, fixedBody) != nil {
+		return nil, ErrInvalid
+	}
+	return fixedBody, nil
+}
+
+// RepairOnce re-asks the original stage with a previous candidate and explicit
+// review issues. It allows exactly one correction and returns only validated JSON.
+func RepairOnce(ctx context.Context, m Model, stage string, input any, previous, issues json.RawMessage, validate func(string, json.RawMessage) error) (json.RawMessage, error) {
+	l, ok := stageLimits[stage]
+	if !ok || validate == nil {
+		return nil, ErrInvalid
+	}
+	if userDeadline := stageDeadline(); userDeadline > 0 {
+		l.Deadline = userDeadline
+	}
+	runCtx, cancel := context.WithTimeout(ctx, l.Deadline)
+	defer cancel()
+	repair, err := bundle.RepairPacket(stage, input, string(previous), issues)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	repair.System = stageSystem(repair.System, stage)
+	out, err := m.Generate(runCtx, []*schema.Message{schema.SystemMessage(repair.System), schema.UserMessage(repair.User)}, nil)
+	if err != nil {
+		return nil, ErrTemporary
+	}
+	if out == nil || len(out.ToolCalls) > 0 {
+		return nil, ErrInvalid
+	}
+	body := []byte(trimJSON(out.Content))
+	if validate(stage, body) != nil {
+		return nil, ErrInvalid
+	}
+	return body, nil
+}
+
+var stageRules = map[string]string{
+	"extract":    "В effects subject и key — точные ID и предикаты, value строкой, quote — дословная подстрока source.text, at — YYYY-MM-DD не позже source.date или null. unresolved — массив точных дословных подстрок source.text, не пересказов. Значения ключей всегда латинскими токенами: place.control ∈ A|B|contested|unknown|<код страны> (только set; сторона должна быть названа рядом с объектом); place.defense ∈ none|guards|defended|unknown (только set; none только при прямом «охраны нет/без охраны/оставлен», не при «отведены силы/нет сведений/приказ»); unit.personnel — целое (unit people), unit.operational_aircraft — целое (unit vehicles); project.stage ∈ preparation|preparing|active|completed; project.promised_by — YYYY-MM-DD; agreement.status ∈ offered|active|ended|revoked|unknown (active только при явном подписании/ратификации); agreement.parties — коды стран через запятую (ES,PT); office.prime_minister — ID/имя персоны; asset.state ∈ operational|damaged|disabled|destroyed|unknown; country.policy — строка. Для места не используй status/state. end требует value, равный текущему value активного факта из context.facts; report не меняет состояние. add допустим только при известной числовой базе. Если занявший объект прямо не назван, ставь control=unknown или оставляй фразу в unresolved, не подставляй сторону.",
+	"answer":     "Поля ответа: status, text, refs. В refs указывай только ID, полученные во входе или от инструментов.",
+	"npc_plan":   "В options local_id — a/b/c, thread — стабильный ID открытой линии из state (например ES.ports), requires — точные subject/key/value из state, cause_ref — ID источника или null.",
+	"npc_write":  "Поля text и refs. В refs только полученные ID. Сохраняй статус намерения, не превращай его в результат.",
+	"battle":     "changes.region — точный ID региона из state/places (например R7); changes.before и after — коды контроля из state (A, B или государство), не словесные фразы; losses.pool — точный ID из pools, unit совпадает. Для outcome A/B/draw/partial нужны refs обеих сторон; при нехватке данных используй insufficient.",
+	"review":     "issues[].code из схемы, path — путь к полю candidate, refs — опорные ID при наличии. Флагай только конкретные ошибки: устаревший факт, вымышленный ID/объект, подмена намерения уже совершённым событием вопреки evidence, неверная сторона, превышение потерь, противоречие goal/evidence. Не считай ошибками осторожные формулировки, caveats, пробелы и outcome=insufficient при нехватке данных: для insufficient достижения, потери и изменения могут быть пустыми или отсутствовать. В бою заявленные цели и действия A/B — допустимые входные данные арбитра; если A/B прямо описывает действие (наступает, занимает, остаётся), candidate вправе оценить его последствия при подтверждённом состоянии мира. Для npc_write поле evidence.goal — выбранный публичный вариант страны (action, thread, requires, refs): новое действие из goal.action допустимо как собственное решение/заявление страны, даже если его ещё нет в evidence; не требуй подтверждения его завершения. Проверяй только, что text не добавляет новые факты, имена, числа, повреждения или результаты сверх goal.action и evidence, не решает за другую сторону и не выдаёт намерение за завершённый результат. Если конкретных ошибок нет, верни issues=[].",
+	"npc_select": "choice — только local_id из options или null, без текста.",
+}
+
+func stageSystem(system, stage string) string {
+	if schemaJSON := domain.Schema(stage); len(schemaJSON) > 0 {
+		system += "\n\nJSON Schema ответа:\n" + string(schemaJSON)
+	}
+	if rule := stageRules[stage]; rule != "" {
+		system += "\n\nПравила полей:\n" + rule
+	}
+	return system
+}
+
+func trimJSON(v string) string {
+	start, end := 0, len(v)
+	for start < end && (v[start] == ' ' || v[start] == '\n' || v[start] == '\r' || v[start] == '\t') {
+		start++
+	}
+	for end > start && (v[end-1] == ' ' || v[end-1] == '\n' || v[end-1] == '\r' || v[end-1] == '\t') {
+		end--
+	}
+	return v[start:end]
 }
 
 func find(tools []Tool, name string) *Tool {
@@ -139,7 +245,7 @@ func find(tools []Tool, name string) *Tool {
 	return nil
 }
 
-// Usage is recorded without message text or arguments.
+// Usage returns token counts for technical metrics only.
 func Usage(msg *schema.Message) (int, int) {
 	if msg == nil || msg.ResponseMeta == nil || msg.ResponseMeta.Usage == nil {
 		return 0, 0
@@ -147,5 +253,13 @@ func Usage(msg *schema.Message) (int, int) {
 	return msg.ResponseMeta.Usage.PromptTokens, msg.ResponseMeta.Usage.CompletionTokens
 }
 
+func stageDeadline() time.Duration {
+	if v := os.Getenv("LLM_STAGE_DEADLINE"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
 var _ = slog.Warn
-var _ = template.HTMLEscapeString

@@ -1,0 +1,22 @@
+{
+  "options": [
+    {
+      "local_id": "a",
+      "kind": "continue",
+      "action": "Открыть сбор замечаний портовых городов к программе до начала работ.",
+      "refs": [
+        "E30.1",
+        "E31.1"
+      ],
+      "requires": [
+        {
+          "subject": "ES.ports",
+          "key": "stage",
+          "value": "preparation"
+        }
+      ],
+      "thread": "ES.ports",
+      "cause_ref": null
+    }
+  ]
+}

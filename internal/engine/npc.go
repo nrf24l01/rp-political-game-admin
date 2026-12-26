@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"time"
 
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
@@ -39,12 +41,13 @@ func (s *Service) npc(ctx context.Context, reply *pb.ContextReply, in domain.Inp
 	payload := map[string]any{
 		"country": in.Country, "date": in.Date, "profile": in.Profile,
 		"evidence": in.Evidence, "state": in.State, "recent": in.Recent,
+		"places": in.Places, "aliases": in.Entities,
 	}
 	tools := s.toolSet(reply.Scope, &in, &allowed, npcTools)
 	facts := in.State
 	validatePlan := func(_ string, raw json.RawMessage) error {
 		if domain.Validate("npc_plan", raw) != nil {
-			return runtime.ErrInvalid
+			return fmt.Errorf("%w: npc_plan JSON schema mismatch: options array, each with local_id a/b/c, kind, action, refs, requires, thread, cause_ref", runtime.ErrInvalid)
 		}
 		var plan struct {
 			Options []npcOption `json:"options"`
@@ -53,20 +56,25 @@ func (s *Service) npc(ctx context.Context, reply *pb.ContextReply, in domain.Inp
 			return runtime.ErrInvalid
 		}
 		seen := map[string]bool{}
+		for i := range plan.Options {
+			if plan.Options[i].CauseRef != nil && *plan.Options[i].CauseRef == "" {
+				plan.Options[i].CauseRef = nil
+			}
+		}
 		for _, o := range plan.Options {
 			if seen[o.LocalID] || !allowed.Check(o.Refs) || len(o.Refs) == 0 || strings.TrimSpace(o.Action) == "" || o.Thread == "" {
-				return runtime.ErrInvalid
+				return fmt.Errorf("%w: npc_plan rules failed: local_id unique, refs nonempty and only received source IDs, action nonempty, thread is open line ID", runtime.ErrInvalid)
 			}
 			seen[o.LocalID] = true
 			if o.Kind == "pivot" && (o.CauseRef == nil || *o.CauseRef == "" || !allowed[*o.CauseRef]) {
-				return runtime.ErrInvalid
+				return fmt.Errorf("%w: npc_plan pivot requires cause_ref to a received source ID", runtime.ErrInvalid)
 			}
 			if o.CauseRef != nil && !allowed[*o.CauseRef] {
-				return runtime.ErrInvalid
+				return fmt.Errorf("%w: npc_plan cause_ref is not a received source ID", runtime.ErrInvalid)
 			}
 			for _, req := range o.Requires {
 				if !factEquals(facts, req.Subject, req.Key, req.Value) {
-					return runtime.ErrInvalid
+					return fmt.Errorf("%w: npc_plan requires must exactly match current state facts subject/key/value", runtime.ErrInvalid)
 				}
 			}
 		}
@@ -110,21 +118,34 @@ func (s *Service) npc(ctx context.Context, reply *pb.ContextReply, in domain.Inp
 			return nil, nil, ErrInvalid
 		}
 	}
-	// Only the selected public option crosses into the writing stage.
+	// Only the selected public option crosses into the writing stage. Its
+	// evidence set is rebuilt from the writer input, not from planner tool calls.
+	writeAllowed := in.Allowed()
+	for _, f := range in.State {
+		if f.Ref != "" {
+			writeAllowed[f.Ref] = true
+		}
+	}
+	for _, src := range in.Evidence {
+		writeAllowed[src.ID] = true
+	}
+	for _, ref := range selected.Refs {
+		writeAllowed[ref] = true
+	}
 	writePayload := map[string]any{
 		"country": in.Country, "date": in.Date, "evidence": in.Evidence,
 		"state": in.State, "option": selected,
 	}
 	validateWrite := func(_ string, raw json.RawMessage) error {
 		if domain.Validate("npc_write", raw) != nil {
-			return runtime.ErrInvalid
+			return fmt.Errorf("%w: npc_write JSON schema mismatch: fields text and refs", runtime.ErrInvalid)
 		}
 		var w struct {
 			Text string   `json:"text"`
 			Refs []string `json:"refs"`
 		}
-		if json.Unmarshal(raw, &w) != nil || len(w.Refs) == 0 || !allowed.Check(w.Refs) || strings.TrimSpace(w.Text) == "" || len([]rune(w.Text)) > 1200 {
-			return runtime.ErrInvalid
+		if json.Unmarshal(raw, &w) != nil || len(w.Refs) == 0 || !writeAllowed.Check(w.Refs) || strings.TrimSpace(w.Text) == "" || len([]rune(w.Text)) > 1200 {
+			return fmt.Errorf("%w: npc_write rules failed: text nonempty, refs subset of received source IDs", runtime.ErrInvalid)
 		}
 		for _, r := range w.Refs {
 			if strings.HasPrefix(r, "S") && !strings.HasPrefix(r, "SC.") {
@@ -137,9 +158,11 @@ func (s *Service) npc(ctx context.Context, reply *pb.ContextReply, in domain.Inp
 	if err != nil {
 		return nil, nil, classify(err)
 	}
-	if err := s.review(ctx, "npc_write", written, in); err != nil {
+	fixed, err := s.reviewed(ctx, "npc_write", written, writePayload, in, selected, validateWrite)
+	if err != nil {
 		return nil, nil, err
 	}
+	written = fixed
 	var w struct {
 		Text string   `json:"text"`
 		Refs []string `json:"refs"`
@@ -185,7 +208,10 @@ func compatibleOptions(options []npcOption, facts []domain.Fact, allowed domain.
 func (s *Service) restricted(ctx context.Context, scope *pb.Scope) ([]domain.Source, error) {
 	read := &pb.Read{Scope: scope, Query: &pb.Read_Restrictions{Restrictions: &pb.RestrictedChoice{}}}
 	reply := new(pb.ReadReply)
-	if err := s.Bus.Request(ctx, bus.Restrictions, read, reply); err != nil {
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	err := s.Bus.Request(tctx, bus.Restrictions, read, reply)
+	cancel()
+	if err != nil {
 		return nil, errors.New("restrictions_unavailable")
 	}
 	if reply.Code == bus.Stale {
@@ -211,7 +237,7 @@ func (s *Service) selectNpc(ctx context.Context, in domain.Input, options []npcO
 	}
 	validate := func(_ string, raw json.RawMessage) error {
 		if domain.Validate("npc_select", raw) != nil {
-			return runtime.ErrInvalid
+			return fmt.Errorf("%w: npc_select JSON schema mismatch: only field choice with offered local_id or null", runtime.ErrInvalid)
 		}
 		var sel struct {
 			Choice *string `json:"choice"`
@@ -224,7 +250,7 @@ func (s *Service) selectNpc(ctx context.Context, in domain.Input, options []npcO
 		}
 		ok, exists := valid[*sel.Choice]
 		if !exists || !ok {
-			return runtime.ErrInvalid
+			return fmt.Errorf("%w: npc_select choice must be one of offered local_ids or null", runtime.ErrInvalid)
 		}
 		return nil
 	}

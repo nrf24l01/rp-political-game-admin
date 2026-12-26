@@ -1,0 +1,40 @@
+{
+  "country": "ES",
+  "date": "1936-06-02",
+  "evidence": [
+    {
+      "id": "E30.1",
+      "text": "Испания объявила о подготовке программы обновления портов."
+    },
+    {
+      "id": "E31.1",
+      "text": "Испания обязалась обсудить программу с портовыми городами до начала работ."
+    }
+  ],
+  "state": [
+    {
+      "subject": "ES.ports",
+      "key": "stage",
+      "value": "preparation",
+      "ref": "E30.1"
+    }
+  ],
+  "option": {
+    "local_id": "a",
+    "kind": "continue",
+    "action": "Открыть сбор замечаний портовых городов к программе до начала работ.",
+    "refs": [
+      "E30.1",
+      "E31.1"
+    ],
+    "requires": [
+      {
+        "subject": "ES.ports",
+        "key": "stage",
+        "value": "preparation"
+      }
+    ],
+    "thread": "ES.ports",
+    "cause_ref": null
+  }
+}

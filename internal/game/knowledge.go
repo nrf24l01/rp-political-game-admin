@@ -60,30 +60,42 @@ func (g *Game) public(ctx context.Context, tx pgx.Tx, r *Run, query string) (dom
 
 func (g *Game) evidence(ctx context.Context, tx pgx.Tx, day, query string, cursor int64, entities []string) ([]domain.Source, error) {
 	_ = entities
-	rows, err := tx.Query(ctx, `select distinct on (msg_id) msg_id,rev,body from pub_revision
-		where game_id=1 and not voided and game_day<=$1 and msg_id>$2
-		and ($3='' or to_tsvector('russian',body) @@ plainto_tsquery('russian',$3) or body ilike '%'||$3||'%')
-		order by msg_id,rev desc limit 10`, day, cursor, query)
+	var rows pgx.Rows
+	var err error
+	if query == "" {
+		rows, err = tx.Query(ctx, `select msg_id,rev,body,game_day::text from (
+			select distinct on (msg_id) msg_id,rev,body,game_day,posted_at,voided
+			from pub_revision where game_id=1 and game_day<=$1 order by msg_id,rev desc
+		) r where not r.voided and msg_id>$2 order by r.game_day desc,r.posted_at desc,r.msg_id desc limit 10`, day, cursor)
+	} else {
+		rows, err = tx.Query(ctx, `select msg_id,rev,body,game_day::text from (
+			select distinct on (msg_id) msg_id,rev,body,game_day,posted_at,voided
+			from pub_revision where game_id=1 and game_day<=$1 order by msg_id,rev desc
+		) r where not r.voided and msg_id>$2
+			and (to_tsvector('russian',r.body) @@ plainto_tsquery('russian',$3) or r.body ilike '%'||$3||'%')
+			order by r.msg_id,r.rev limit 10`, day, cursor, query)
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []domain.Source
 	for rows.Next() {
-		var id int64
-		var rev int64
+		var id, rev int64
 		var s domain.Source
-		if err := rows.Scan(&id, &rev, &s.Text); err != nil {
+		if err := rows.Scan(&id, &rev, &s.Text, &s.Date); err != nil {
 			return nil, err
 		}
 		s.ID = fmt.Sprintf("E%d.%d", id, rev)
-		s.Date = day
 		out = append(out, s)
 	}
 	return out, rows.Err()
 }
 
 func (g *Game) register(ctx context.Context, tx pgx.Tx, r *Run, ids []string) error {
+	if r == nil || r.Job == nil || r.Job.JobId == "" {
+		return nil
+	}
 	for _, id := range ids {
 		if _, err := tx.Exec(ctx, `insert into public_evidence(job_id,attempt_id,source_id) values($1,$2,$3) on conflict do nothing`, r.Job.JobId, r.Attempt, id); err != nil {
 			return err
@@ -143,10 +155,22 @@ func (g *Game) readState(ctx context.Context, tx pgx.Tx, r *Run, q *pb.State) (d
 	}
 	want := map[string]bool{}
 	for _, s := range q.Subjects {
+		if id, ok := g.Scenario.Resolve(s); ok {
+			want[id] = true
+		}
 		want[s] = true
+	}
+	keyAliases := map[string]string{
+		"охрана": "defense", "оборона": "defense", "защита": "defense", "defense_state": "defense",
+		"контроль": "control", "численность": "personnel", "люди": "personnel", "этап": "stage",
+		"статус": "status", "стороны": "parties", "сторона": "parties", "договор": "status",
+		"премьер": "prime_minister", "правительство": "prime_minister",
 	}
 	keys := map[string]bool{}
 	for _, k := range q.Keys {
+		if v, ok := keyAliases[strings.ToLower(k)]; ok {
+			k = v
+		}
 		keys[k] = true
 	}
 	var items []domain.Fact
@@ -229,10 +253,17 @@ func (g *Game) readPlans(ctx context.Context, tx pgx.Tx, r *Run) (domain.Page, e
 		return domain.Page{}, err
 	}
 	var items []domain.Fact
+	var refs []string
 	for _, f := range w.At(r.Meta.Day) {
 		if strings.HasPrefix(f.Subject, country) || f.Subject == "AG8" || f.Key == "status" || f.Key == "parties" {
 			items = append(items, f)
+			if f.Ref != "" {
+				refs = append(refs, f.Ref)
+			}
 		}
+	}
+	if err := g.register(ctx, tx, r, refs); err != nil {
+		return domain.Page{}, err
 	}
 	return domain.Page{State: items}, nil
 }
@@ -244,6 +275,13 @@ func (g *Game) readBattles(ctx context.Context, tx pgx.Tx, r *Run, q *pb.Battles
 	}
 	items, err := g.evidence(ctx, tx, r.Meta.Day, query, 0, q.Parties)
 	if err != nil {
+		return domain.Page{}, err
+	}
+	var refs []string
+	for _, s := range items {
+		refs = append(refs, s.ID)
+	}
+	if err := g.register(ctx, tx, r, refs); err != nil {
 		return domain.Page{}, err
 	}
 	return domain.Page{Sources: items}, nil
@@ -263,10 +301,20 @@ func (g *Game) readMap(ctx context.Context, tx pgx.Tx, r *Run, q *pb.MapQuery) (
 	var w domain.World
 	_ = tx.QueryRow(ctx, `select facts from snapshot where game_id=1 order by seq desc limit 1`).Scan(&w)
 	var facts []domain.Fact
+	var refs []string
 	for _, f := range w.At(r.Meta.Day) {
 		if f.Key == "control" || f.Key == "defense" {
 			facts = append(facts, f)
+			if f.Ref != "" {
+				refs = append(refs, f.Ref)
+			}
 		}
+	}
+	for _, p := range places {
+		refs = append(refs, p.ID)
+	}
+	if err := g.register(ctx, tx, r, refs); err != nil {
+		return domain.Page{}, err
 	}
 	return domain.Page{Places: places, State: facts}, nil
 }

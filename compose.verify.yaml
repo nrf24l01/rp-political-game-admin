@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:c7526c0f6c3f30260a563d7bcf8ad778effac59a44f8ffa86678c35418338609
+    environment:
+      POSTGRES_PASSWORD: temporary
+      POSTGRES_DB: postgres
+    networks: [verify]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 2s
+
+  verify:
+    image: golang:1.27-alpine@sha256:8a5910f31396cd4d89662f56c68b3ae31d374308270a1c3bd96672ee5ed43414
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [verify]
+    working_dir: /work
+    environment:
+      CONTAINER_TEST: "1"
+      TEST_DATABASE_URL: postgres://postgres:temporary@postgres:5432/postgres?sslmode=disable
+    volumes:
+      - .:/src:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        apk add --no-cache make coreutils diffutils protobuf-dev build-base git
+        mkdir -p /work
+        cp -r /src/Makefile /src/go.mod /src/go.sum /src/sqlc.yaml /src/cmd /src/contracts \
+          /src/internal /src/templates /src/scripts /src/deploy /src/tests /src/data /work/
+        cd /work
+        make build verify
+
+networks:
+  verify:
+    driver: bridge

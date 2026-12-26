@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -177,7 +178,7 @@ func (g *Game) battleInput(ctx context.Context, tx pgx.Tx, r *Run) (*domain.Roun
 		default:
 			out.Unknown = append(out.Unknown, s)
 		}
-		for _, pool := range parsePools(side, body) {
+		for _, pool := range g.parsePools(side, body) {
 			if old := pools[pool.ID]; old != nil {
 				if pool.Max != nil && (old.Max == nil || *pool.Max > *old.Max) {
 					old.Max = pool.Max
@@ -204,20 +205,40 @@ func (g *Game) battleInput(ctx context.Context, tx pgx.Tx, r *Run) (*domain.Roun
 	for _, p := range pools {
 		out.Pools = append(out.Pools, *p)
 	}
+	sort.Slice(out.Pools, func(i, j int) bool { return out.Pools[i].ID < out.Pools[j].ID })
 	return out, nil
 }
 
 var numberRE = regexp.MustCompile(`(\d{1,7})\s*(человек|людей|бойц|солдат|машин|самолёт|самолет|танк)`)
 var unitRE = regexp.MustCompile(`(?i)\b(unit\d+|airgroup\d+|[A-Z]\d+)\b`)
+var groupRE = regexp.MustCompile(`(?i)(?:групп[аы]?|отряд|сторон[аы]?)\s+([A-Z]\d+)\b`)
 
-func parsePools(side, text string) []domain.Pool {
+// parsePools extracts a stable pool per side, unit token and unit kind.
+// Place IDs such as R7 or G are never mistaken for unit names.
+func (g *Game) parsePools(side, text string) []domain.Pool {
 	if side != "A" && side != "B" {
 		return nil
 	}
-	unit := unitRE.FindString(text)
+	places := map[string]bool{}
+	for _, p := range g.Scenario.Places {
+		places[strings.ToLower(p.ID)] = true
+	}
+	unit := ""
+	if m := groupRE.FindStringSubmatch(text); len(m) == 2 {
+		unit = m[1]
+	}
+	if unit == "" {
+		for _, candidate := range unitRE.FindAllString(text, -1) {
+			if !places[strings.ToLower(candidate)] {
+				unit = candidate
+				break
+			}
+		}
+	}
 	if unit == "" {
 		unit = strings.ToUpper(side) + "-force"
 	}
+	unit = strings.ToUpper(unit)
 	var pools []domain.Pool
 	for _, m := range numberRE.FindAllStringSubmatch(text, -1) {
 		n, _ := strconv.Atoi(m[1])
@@ -226,7 +247,7 @@ func parsePools(side, text string) []domain.Pool {
 		case "машин", "самолёт", "самолет", "танк":
 			unitName = "vehicles"
 		}
-		id := unit + "-" + unitName
+		id := strings.ToUpper(side) + "-" + unit + "-" + unitName
 		max := n
 		pools = append(pools, domain.Pool{ID: id, Side: side, Unit: unitName, Max: &max})
 	}

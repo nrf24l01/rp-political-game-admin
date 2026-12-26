@@ -1,4 +1,4 @@
-//go:build integration || e2e
+//go:build integration || e2e || live
 
 // Package testkit creates fresh PostgreSQL schemas and real file-backed JetStream servers.
 package testkit

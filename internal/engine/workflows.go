@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"time"
 
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
@@ -50,21 +52,27 @@ func (s *Service) toolSet(scope *pb.Scope, input *domain.Input, allowed *domain.
 	for name := range names {
 		n := name
 		out = append(out, runtime.Tool{Name: n, Schema: domain.Schema("tool_" + n), Call: func(ctx context.Context, args json.RawMessage) (json.RawMessage, error) {
-			if domain.Validate("tool_"+n, args) != nil {
+			norm, err := domain.NormalizeToolArgs(n, args)
+			if err != nil || domain.Validate("tool_"+n, norm) != nil {
 				return nil, runtime.ErrInvalid
 			}
 			read := &pb.Read{Scope: scope}
-			if err := attachQuery(read, n, args); err != nil {
+			if err := attachQuery(read, n, norm); err != nil {
 				return nil, runtime.ErrInvalid
 			}
 			reply := new(pb.ReadReply)
-			if err := s.Bus.Request(ctx, readSubject(n), read, reply); err != nil {
+			tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err = s.Bus.Request(tctx, readSubject(n), read, reply)
+			cancel()
+			if err != nil {
 				return nil, runtime.ErrTemporary
 			}
 			switch reply.Code {
 			case bus.OK:
 			case bus.Stale:
-				return nil, ErrStale
+				return nil, runtime.ErrStale
+			case bus.Rejected:
+				return nil, runtime.ErrInvalid
 			default:
 				return nil, runtime.ErrTemporary
 			}
@@ -175,7 +183,7 @@ func (s *Service) extract(ctx context.Context, in domain.Input) (*pb.PublicResul
 	payload := map[string]any{
 		"source": in.Source,
 		"context": map[string]any{
-			"entities": entityIDs(in.Entities), "keys": in.Keys, "date": in.Date, "facts": in.State,
+			"entities": entityIDs(in.Entities), "aliases": in.Entities, "keys": in.Keys, "date": in.Date, "facts": in.State,
 		},
 	}
 	entities := in.Entities
@@ -183,11 +191,11 @@ func (s *Service) extract(ctx context.Context, in domain.Input) (*pb.PublicResul
 	src := *in.Source
 	validate := func(stage string, raw json.RawMessage) error {
 		if domain.Validate("extract", raw) != nil {
-			return runtime.ErrInvalid
+			return fmt.Errorf("%w: JSON schema mismatch: fields effects/unresolved, effect.subject/key/op/value/quote/at", runtime.ErrInvalid)
 		}
 		var x domain.Extraction
 		if json.Unmarshal(raw, &x) != nil || domain.ValidateExtraction(src, x, facts, entities) != nil {
-			return runtime.ErrInvalid
+			return fmt.Errorf("%w: extract rules failed: quote must be exact substring of source.text; subject must exist in context entities; allowed keys depend on entity type (place: control/defense, unit: personnel/operational_aircraft/location/readiness, project: stage/promised_by, agreement: status/parties, office: prime_minister); numeric values must match units and quotes; dates must be valid and not future; control side must be named next to the subject (attributing a place to a side that is explicitly holding another place is rejected; if the occupant is unnamed use control=unknown or unresolved)", runtime.ErrInvalid)
 		}
 		return nil
 	}
@@ -214,7 +222,7 @@ func (s *Service) answer(ctx context.Context, reply *pb.ContextReply, in domain.
 	validate := func(stage string, raw json.RawMessage) error {
 		_, err := domain.CheckAnswer(raw, allowed)
 		if err != nil {
-			return runtime.ErrInvalid
+			return fmt.Errorf("%w: answer rules failed: fields status/text/refs; every ref must be an ID received in evidence or tool results; status known/conflict/hypothesis needs at least one ref", runtime.ErrInvalid)
 		}
 		return nil
 	}
@@ -232,12 +240,13 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 	allowed := in.Allowed()
 	payload := map[string]any{
 		"cutoff": in.Date, "A": sideInput(in.Round.A), "B": sideInput(in.Round.B),
-		"evidence": in.Evidence, "overrides": sideInput(in.Round.Overrides), "pools": in.Round.Pools,
-		"state": in.State, "places": in.Places,
+		"evidence": in.Evidence, "overrides": sourceList(in.Round.Overrides), "unknown": sourceList(in.Round.Unknown),
+		"pools": in.Round.Pools, "state": in.State, "places": in.Places,
+		"party_a": in.Round.PartyA, "party_b": in.Round.PartyB,
 	}
 	assets := map[string]string{}
 	for _, f := range in.State {
-		if f.Key == "state" || f.Key == "status" {
+		if f.Key == "state" {
 			assets[f.Subject] = f.Value
 		}
 	}
@@ -262,11 +271,11 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 	tools := s.toolSet(reply.Scope, &in, &allowed, publicTools)
 	validate := func(stage string, raw json.RawMessage) error {
 		if domain.Validate("battle", raw) != nil {
-			return runtime.ErrInvalid
+			return fmt.Errorf("%w: battle JSON schema mismatch: sides must be array of exactly 2 objects A/B with losses arrays; use integer min/max or both null", runtime.ErrInvalid)
 		}
 		_, err := domain.CheckBattle(raw, in.Round.Pools, allowed, assets, control)
 		if err != nil {
-			return runtime.ErrInvalid
+			return fmt.Errorf("%w: battle rules failed: each losses.pool must be an exact id from input.pools and belong to that side with matching unit; sum of max per pool must not exceed its max; refs must be allowed source IDs from evidence/state/inputs or tools, never pool IDs; changes.region exact region id, changes.before must equal current state control and differ from after; damage asset must exist", runtime.ErrInvalid)
 		}
 		return nil
 	}
@@ -274,10 +283,11 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 	if err != nil {
 		return nil, nil, classify(err)
 	}
-	if err := s.review(ctx, "battle", out, in); err != nil {
+	fixed, err := s.reviewed(ctx, "battle", out, payload, in, map[string]any{"round": in.Round}, validate)
+	if err != nil {
 		return nil, nil, err
 	}
-	return nil, out, nil
+	return nil, fixed, nil
 }
 
 func sideInput(items []domain.Source) map[string]any {
@@ -293,42 +303,77 @@ func sideInput(items []domain.Source) map[string]any {
 		b.WriteString(s.Text)
 		ids = append(ids, s.ID)
 	}
-	return map[string]any{"id": strings.Join(ids, ","), "text": b.String()}
+	return map[string]any{"id": strings.Join(ids, ","), "refs": ids, "text": b.String()}
 }
 
-func (s *Service) review(ctx context.Context, task string, candidate json.RawMessage, in domain.Input) error {
+func sourceList(items []domain.Source) []map[string]string {
+	out := make([]map[string]string, 0, len(items))
+	for _, s := range items {
+		out = append(out, map[string]string{"id": s.ID, "text": s.Text})
+	}
+	return out
+}
+
+type reviewIssue struct {
+	Code string   `json:"code"`
+	Path string   `json:"path"`
+	Refs []string `json:"refs"`
+}
+
+func (s *Service) askReview(ctx context.Context, task string, candidate json.RawMessage, in domain.Input, goal any) ([]reviewIssue, error) {
 	var cand any
 	if json.Unmarshal(candidate, &cand) != nil {
-		return ErrInvalid
+		return nil, ErrInvalid
 	}
-	payload := map[string]any{
-		"candidate": cand, "task": task,
-		"evidence": map[string]any{"date": in.Date, "country": in.Country, "evidence": in.Evidence, "state": in.State},
+	evidence := map[string]any{"date": in.Date, "country": in.Country, "evidence": in.Evidence, "state": in.State, "places": in.Places, "entities": in.Entities}
+	if goal != nil {
+		evidence["goal"] = goal
 	}
+	payload := map[string]any{"candidate": cand, "task": task, "evidence": evidence}
 	out, err := runtime.Run(ctx, s.Model, "review", payload, nil, func(_ string, raw json.RawMessage) error {
 		if domain.Validate("review", raw) != nil {
-			return runtime.ErrInvalid
-		}
-		var r struct {
-			Issues []struct {
-				Code string   `json:"code"`
-				Path string   `json:"path"`
-				Refs []string `json:"refs"`
-			} `json:"issues"`
-		}
-		if json.Unmarshal(raw, &r) != nil {
-			return runtime.ErrInvalid
-		}
-		if len(r.Issues) > 0 {
 			return runtime.ErrInvalid
 		}
 		return nil
 	})
 	if err != nil {
-		return classify(err)
+		return nil, classify(err)
 	}
-	_ = out
-	return nil
+	var r struct {
+		Issues []reviewIssue `json:"issues"`
+	}
+	if json.Unmarshal(out, &r) != nil {
+		return nil, ErrInvalid
+	}
+	return r.Issues, nil
+}
+
+// reviewed runs the independent review. Concrete issues trigger exactly one
+// semantic repair of the original stage, followed by one fresh review.
+func (s *Service) reviewed(ctx context.Context, task string, candidate json.RawMessage, originalInput any, in domain.Input, goal any, validateOriginal func(string, json.RawMessage) error) (json.RawMessage, error) {
+	issues, err := s.askReview(ctx, task, candidate, in, goal)
+	if err != nil {
+		return nil, err
+	}
+	if len(issues) == 0 {
+		return candidate, nil
+	}
+	issuesJSON, err := json.Marshal(map[string]any{"issues": issues})
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	fixed, err := runtime.RepairOnce(ctx, s.Model, task, originalInput, candidate, issuesJSON, validateOriginal)
+	if err != nil {
+		return nil, classify(err)
+	}
+	again, err := s.askReview(ctx, task, fixed, in, goal)
+	if err != nil {
+		return nil, err
+	}
+	if len(again) > 0 {
+		return nil, ErrInvalid
+	}
+	return fixed, nil
 }
 
 func entityIDs(m map[string][]string) []string {
@@ -346,6 +391,8 @@ func classify(err error) error {
 			return ErrStale
 		}
 		return ErrInvalid
+	case errors.Is(err, runtime.ErrStale):
+		return ErrStale
 	case errors.Is(err, runtime.ErrTemporary):
 		return errors.New("provider_temporary")
 	}

@@ -208,6 +208,13 @@ func (g *Game) start(ctx context.Context, in *pb.Begin) *pb.ContextReply {
 		r.Attempt = in.AttemptId
 		input, err := g.Prepare(ctx, tx, r)
 		if err != nil {
+			if errors.Is(err, ErrPending) {
+				return err
+			}
+			out.Code, err = g.cancel(ctx, tx, r, err)
+			if err == nil && r.Job.Kind == bus.NPC {
+				_, _ = tx.Exec(ctx, `update npc_slot set status='waiting',job_id=null where job_id=$1 and due_at>now()`, r.Job.JobId)
+			}
 			return err
 		}
 		if len(input) > bus.MaxPayload-1024 {

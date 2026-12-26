@@ -17,6 +17,7 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
 	"github.com/nrf24l01/rp-political-game-admin/internal/testkit"
+	"google.golang.org/protobuf/proto"
 )
 
 type fakeMessenger struct {
@@ -227,3 +228,56 @@ func TestNPCCancelOnPlayer20(t *testing.T) {
 }
 
 var _ = json.Marshal
+
+func TestNPCPublishHappyPath(t *testing.T) {
+	g, _ := setup(t)
+	ctx := t.Context()
+	_, err := g.DB.Exec(ctx, `update game set enabled_at=now()`)
+	testkit.Must(t, err)
+	g.Now = func() time.Time { return time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC) }
+	_, err = g.DB.Exec(ctx, `insert into npc_slot(game_id,local_day,cycle,country_code,due_at,status,generation)
+		values(1,'2036-01-01',0,'ES',now(),'waiting',0)`)
+	testkit.Must(t, err)
+	g.startSlots(ctx)
+	var job *pb.Job
+	var jobID string
+	err = g.transaction(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `select id::text,wire from job where kind='npc' limit 1`).Scan(&jobID, &[]byte{})
+	})
+	testkit.Must(t, err)
+	var wire []byte
+	testkit.Must(t, g.DB.QueryRow(ctx, `select wire from job where id=$1`, jobID).Scan(&wire))
+	job = new(pb.Job)
+	testkit.Must(t, proto.Unmarshal(wire, job))
+	begin := &pb.Begin{Job: job, JobId: job.JobId, AttemptId: uuid.NewString(), StreamName: bus.Jobs, StreamSequence: 1, DeliveryNo: 1}
+	g.Prepare = func(context.Context, pgx.Tx, *Run) ([]byte, error) { return []byte(`{}`), nil }
+	reply := g.start(ctx, begin)
+	if reply.Code != bus.OK {
+		t.Fatalf("begin %v", reply.Code)
+	}
+	_, err = g.DB.Exec(ctx, `insert into public_evidence(job_id,attempt_id,source_id) values($1,$2,'SC.ES')`, job.JobId, begin.AttemptId)
+	testkit.Must(t, err)
+	res := &pb.PublicResult{
+		JobId: job.JobId, AttemptId: begin.AttemptId, ResultId: uuid.NewString(),
+		Bound: job.Expected, BundleVersion: bus.Bundle,
+		Result: &pb.PublicResult_Npc{Npc: &pb.PublicPost{Text: "Испания · тест", Refs: []string{"SC.ES"}, Thread: "ES.ports", Action: "шаг", Kind: "continue"}},
+	}
+	testkit.Must(t, g.accept(ctx, res))
+	fm := &fakeMessenger{}
+	g.Messenger = fm
+	var dStatus, sStatus, jStatus string
+	_ = g.DB.QueryRow(ctx, `select status from delivery where job_id=$1`, jobID).Scan(&dStatus)
+	_ = g.DB.QueryRow(ctx, `select status from npc_slot where job_id=$1`, jobID).Scan(&sStatus)
+	_ = g.DB.QueryRow(ctx, `select status from job where id=$1`, jobID).Scan(&jStatus)
+	t.Logf("before publish delivery=%s slot=%s job=%s", dStatus, sStatus, jStatus)
+	g.publishPrepared(ctx)
+	_ = g.DB.QueryRow(ctx, `select status from delivery where job_id=$1`, jobID).Scan(&dStatus)
+	_ = g.DB.QueryRow(ctx, `select status from npc_slot where job_id=$1`, jobID).Scan(&sStatus)
+	_ = g.DB.QueryRow(ctx, `select status from job where id=$1`, jobID).Scan(&jStatus)
+	var posts int
+	_ = g.DB.QueryRow(ctx, `select count(*) from pub_revision where origin='npc'`).Scan(&posts)
+	t.Logf("after publish delivery=%s slot=%s job=%s posts=%d sent=%d", dStatus, sStatus, jStatus, posts, len(fm.sent))
+	if len(fm.sent) != 1 || posts != 1 || jStatus != "done" {
+		t.Fatal("npc not published")
+	}
+}

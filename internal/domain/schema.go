@@ -134,3 +134,23 @@ func CheckAnswer(data []byte, allowed Allowed) (Answer, error) {
 	}
 	return v, nil
 }
+
+// NormalizeToolArgs fills omitted nullable fields. Models often omit null
+// optional fields although the published tool schema lists the key.
+func NormalizeToolArgs(name string, raw json.RawMessage) (json.RawMessage, error) {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+		return nil, ErrInvalid
+	}
+	switch name {
+	case "search_events":
+		if _, ok := obj["cursor"]; !ok {
+			obj["cursor"] = json.RawMessage("null")
+		}
+	case "read_battles":
+		if _, ok := obj["region"]; !ok {
+			obj["region"] = json.RawMessage("null")
+		}
+	}
+	return json.Marshal(obj)
+}

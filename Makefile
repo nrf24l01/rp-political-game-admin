@@ -1,6 +1,6 @@
 export PATH := $(CURDIR)/.tools:$(PATH)
 GEN := contracts/v1/messages.pb.go internal/store/db
-.PHONY: generate build test integration e2e verify check-generated docker-verify
+.PHONY: generate build test integration e2e live verify check-generated docker-verify
 generate:
 	@mkdir -p .tools
 	@protoc-gen-go --version 2>/dev/null | grep -q 'v1\.36\.9$$' || GOBIN=$(CURDIR)/.tools go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.9
@@ -16,6 +16,8 @@ test:
 	go test ./...
 integration e2e:
 	sh scripts/test.sh $@
+live:
+	sh scripts/live.sh
 verify: check-generated
 	test -z "$$(gofmt -l cmd contracts internal templates tests)"
 	go vet ./...

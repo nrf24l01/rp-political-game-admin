@@ -1,0 +1,101 @@
+{
+  "outcome": "B",
+  "summary": "A вошла в R8, но не закрепилась. B восстановила контроль и выполнила задачу.",
+  "sides": [
+    {
+      "side": "A",
+      "achieved": [],
+      "failed": [
+        "Закрепиться в R8"
+      ],
+      "breakthroughs": [
+        "Временный прорыв в R8"
+      ],
+      "losses": [
+        {
+          "pool": "A2-machines",
+          "unit": "vehicles",
+          "category": "lost",
+          "min": 3,
+          "max": 3,
+          "basis": "Вводная ведущего",
+          "refs": [
+            "N1"
+          ]
+        },
+        {
+          "pool": "A2-people",
+          "unit": "people",
+          "category": "lost",
+          "min": null,
+          "max": null,
+          "basis": "Потери людей не указаны",
+          "refs": [
+            "N1"
+          ]
+        }
+      ],
+      "refs": [
+        "T20",
+        "N1"
+      ]
+    },
+    {
+      "side": "B",
+      "achieved": [
+        "Удержать район R8"
+      ],
+      "failed": [],
+      "breakthroughs": [
+        "Восстановлен контроль R8"
+      ],
+      "losses": [
+        {
+          "pool": "B2-people",
+          "unit": "people",
+          "category": "lost",
+          "min": null,
+          "max": null,
+          "basis": "Потери людей не указаны",
+          "refs": [
+            "N1"
+          ]
+        }
+      ],
+      "refs": [
+        "T21",
+        "N1"
+      ]
+    }
+  ],
+  "damage": [
+    {
+      "owner": "A",
+      "asset": "F",
+      "state": "damaged",
+      "refs": [
+        "E11.1",
+        "N1"
+      ]
+    },
+    {
+      "owner": "B",
+      "asset": "Z",
+      "state": "disabled",
+      "refs": [
+        "E11.1",
+        "N1"
+      ]
+    }
+  ],
+  "changes": [],
+  "caveats": [
+    "Нет данных о людских потерях с обеих сторон."
+  ],
+  "refs": [
+    "T20",
+    "T21",
+    "N1",
+    "E11.1"
+  ]
+}

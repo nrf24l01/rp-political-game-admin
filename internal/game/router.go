@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -188,10 +189,14 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			g.reply(outs, m, menus.Text("status_saved"))
 			return nil
 		}
-		_ = tx.QueryRow(ctx, `select coalesce(jsonb_array_length(effects),0) from effect_set where game_id=1 and msg_id=$1 and rev=$2 order by generation desc limit 1`, m.Reply, rev).Scan(&changes)
+		var unresolved int
+		_ = tx.QueryRow(ctx, `select coalesce(jsonb_array_length(effects),0),coalesce(jsonb_array_length(unresolved),0) from effect_set where game_id=1 and msg_id=$1 and rev=$2 order by generation desc limit 1`, m.Reply, rev).Scan(&changes, &unresolved)
 		state := "status_saved"
 		if changes > 0 {
 			state = "status_done"
+		}
+		if unresolved > 0 {
+			state = "status_pending"
 		}
 		g.reply(outs, m, menus.Text("status_line", menus.Data{"Msg": m.Reply, "Rev": rev, "State": menus.Text(state), "Changes": changes}))
 		return nil
@@ -324,7 +329,7 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			return err
 		}
 		if _, err := tx.Exec(ctx, `update delivery set status='sent',sent_at=now()
-			where status='sending' and public_text=$1 and job_id in (
+			where status in ('sending','unknown') and public_text=$1 and job_id in (
 				select j.id from job j join npc_slot s on s.job_id=j.id
 				where (j.meta->>'Thread')::bigint=$2)`, target.Text, m.Thread); err != nil {
 			return err
@@ -405,6 +410,12 @@ func splitSides(body string) []sidePart {
 	}
 	if b >= 0 {
 		cuts = append(cuts, cut{b, "B"})
+	}
+	sort.Slice(cuts, func(i, j int) bool { return cuts[i].pos < cuts[j].pos })
+	if cuts[0].pos > 0 {
+		if prefix := strings.TrimSpace(body[:cuts[0].pos]); prefix != "" {
+			parts = append(parts, sidePart{side: "", text: prefix})
+		}
 	}
 	for i := range cuts {
 		end := len(body)
@@ -684,6 +695,14 @@ func (g *Game) createSecret(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
 		return nil
 	}
+	var startDay string
+	if err := tx.QueryRow(ctx, `select game_day::text from game where id=1`).Scan(&startDay); err != nil {
+		return err
+	}
+	if until != "" && until <= startDay {
+		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
+		return nil
+	}
 	var end *string
 	if until != "" {
 		end = &until
@@ -752,6 +771,7 @@ func (g *Game) createNote(ctx context.Context, tx pgx.Tx, m telegram.Message, ar
 		values(1,$1,1,$2,$3,$4,$5,$6,true)`, uuid.NewString(), day, []int64{g.Config.Admin}, []string{}, body, parties); err != nil {
 		return err
 	}
+	_, _ = tx.Exec(ctx, `update game set access_revision=access_revision+1 where id=1`)
 	*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("note_saved")})
 	return nil
 }

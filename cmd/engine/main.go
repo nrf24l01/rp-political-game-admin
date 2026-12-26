@@ -14,11 +14,15 @@ import (
 func main() { app.Run("engine", run) }
 
 func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)) error {
+	timeout, err := time.ParseDuration(app.Env("LLM_TIMEOUT", "240s"))
+	if err != nil || timeout <= 0 {
+		timeout = 240 * time.Second
+	}
 	model, err := provider.New(
 		app.Env("LLM_BASE_URL", "https://api.openai.com/v1"),
 		os.Getenv("LLM_API_KEY"),
 		app.Env("LLM_MODEL", "gpt-4o-mini"),
-		90*time.Second,
+		timeout,
 	)
 	if err != nil {
 		return err

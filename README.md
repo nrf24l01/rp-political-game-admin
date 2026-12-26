@@ -28,11 +28,12 @@ make build         # статические бинарники в bin/
 make test          # быстрые unit-тесты
 make integration   # настоящие PostgreSQL и JetStream, изолированные схемы
 make e2e           # сквозной сценарий раздела 00 с имитаторами Telegram/LLM
+make live          # реальные LLM_* из окружения: 7 стадий, tool calling, полный сценарий (нужен ключ)
 make verify        # генерация без расхождений, gofmt, vet, race, интеграция, e2e
 make docker-verify # то же в контейнере, если локального Go нет
 ```
 
-`make integration`/`e2e` поднимают временный PostgreSQL через Docker. Потеря данных допустима только в этих изолированных схемах и временных томах JetStream.
+`make integration`/`e2e`/`live` поднимают временный PostgreSQL через `docker compose` (`compose.test.yaml`). `make docker-verify` использует `compose.verify.yaml`. Потеря данных допустима только в этих изолированных схемах и временных томах JetStream.
 
 ## Учебный сценарий
 

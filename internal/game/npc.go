@@ -90,6 +90,9 @@ func (g *Game) tickNPC(ctx context.Context) {
 			slog.Warn("npc_slot_insert_failed", "code", p.Country, "cycle", p.Cycle)
 		}
 	}
+	if _, err := g.DB.Exec(ctx, `update npc_slot set status='missed' where game_id=1 and status='waiting' and due_at < now() - make_interval(secs => $1)`, g.Config.Window.Seconds()); err != nil {
+		slog.Warn("npc_missed_update_failed")
+	}
 	g.startSlots(ctx)
 	g.publishPrepared(ctx)
 }
@@ -114,9 +117,9 @@ func (g *Game) startSlots(ctx context.Context) {
 		}
 		_ = thread
 		rows, err := tx.Query(ctx, `select local_day::text,cycle,country_code from npc_slot s
-			where game_id=1 and status='waiting' and due_at<=now() and due_at>now()-interval '15 minutes'
+			where game_id=1 and status='waiting' and due_at<=now() and due_at>now()-make_interval(secs => $1)
 			and exists (select 1 from country c where c.game_id=s.game_id and c.code=s.country_code and c.active and c.player_id is null)
-			for update skip locked limit 1`)
+			for update skip locked limit 1`, g.Config.Window.Seconds())
 		if err != nil {
 			return err
 		}
@@ -144,8 +147,8 @@ func (g *Game) startSlots(ctx context.Context) {
 				_, _ = tx.Exec(ctx, `update npc_slot set status='cancelled' where game_id=1 and local_day=$1 and cycle=$2 and country_code=$3`, s.day, s.cycle, s.country)
 				continue
 			}
-			var head int64
-			if err := tx.QueryRow(ctx, `select head from game where id=1`).Scan(&head); err != nil {
+			var head, access, config int64
+			if err := tx.QueryRow(ctx, `select head,access_revision,config_revision from game where id=1`).Scan(&head, &access, &config); err != nil {
 				return err
 			}
 			var generation int64
@@ -154,7 +157,7 @@ func (g *Game) startSlots(ctx context.Context) {
 				return err
 			}
 			dedup := fmt.Sprintf("npc:%s:%d:%s", s.day, s.cycle, s.country)
-			job, err := enqueue(ctx, tx, bus.NPC, dedup, generation, &pb.Versions{Snapshot: uint64(head)}, Meta{Country: s.country, Day: day, Thread: threadID}, time.Now().Add(30*time.Minute))
+			job, err := enqueue(ctx, tx, bus.NPC, dedup, generation, &pb.Versions{Snapshot: uint64(head), AccessRevision: uint64(access), ConfigRevision: uint64(config)}, Meta{Country: s.country, Day: day, Thread: threadID}, time.Now().Add(30*time.Minute))
 			if err != nil {
 				return err
 			}
@@ -196,7 +199,7 @@ func (g *Game) publishPrepared(ctx context.Context) {
 		var status string
 		var snapshot int64
 		var expAccess, expConfig int64
-		err := tx.QueryRow(ctx, `select s.country_code,s.status,(j.expected->>'snapshot')::bigint,(j.expected->>'access_revision')::bigint,(j.expected->>'config_revision')::bigint
+		err := tx.QueryRow(ctx, `select s.country_code,s.status,coalesce((j.expected->>'snapshot')::bigint,0),coalesce((j.expected->>'access_revision')::bigint,0),coalesce((j.expected->>'config_revision')::bigint,0)
 			from npc_slot s join job j on j.id=s.job_id where j.id=$1`, jobID).Scan(&country, &status, &snapshot, &expAccess, &expConfig)
 		if err != nil || status != "prepared" || snapshot != head || expAccess != access || expConfig != config {
 			_, _ = tx.Exec(ctx, `update npc_slot set status='cancelled' where job_id=$1`, jobID)
@@ -238,14 +241,15 @@ func (g *Game) publishPrepared(ctx context.Context) {
 			jobStatus = "failed"
 		}
 		_, _ = g.DB.Exec(ctx, `update delivery set status=$2 where job_id=$1`, jobID, status)
+		_, _ = g.DB.Exec(ctx, `update npc_slot set status=$2 where job_id=$1`, jobID, status)
 		_, _ = g.DB.Exec(ctx, `update job set status=$2,error_code=$3,updated_at=now() where id=$1`, jobID, jobStatus, status)
 		return
 	}
-	_ = g.transaction(ctx, func(tx pgx.Tx) error {
+	err = g.transaction(ctx, func(tx pgx.Tx) error {
 		if err := g.appendPost(ctx, tx, Post{ID: msg.ID, Body: msg.Text, Origin: "npc", Sent: msg.Sent}); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `update delivery set status='sent',sent_at=now(),tg_msg_ids=array[$2] where job_id=$1`, jobID, msg.ID); err != nil {
+		if _, err := tx.Exec(ctx, `update delivery set status='sent',sent_at=now(),tg_msg_ids=array[$2::bigint] where job_id=$1`, jobID, msg.ID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `update npc_slot set status='sent' where job_id=$1`, jobID); err != nil {
@@ -257,6 +261,9 @@ func (g *Game) publishPrepared(ctx context.Context) {
 		_, err := tx.Exec(ctx, `update job set status='done',updated_at=now() where id=$1`, jobID)
 		return err
 	})
+	if err != nil {
+		slog.Warn("npc_publish_commit_failed", "err", err.Error())
+	}
 }
 
 var _ = menus.Text

@@ -80,21 +80,29 @@ func CheckBattle(data []byte, pools []Pool, allowed Allowed, assets map[string]s
 				}
 			}
 		}
-		if b.Outcome == "insufficient" && len(side.Refs) == 0 && (len(side.Losses) > 0 || len(side.Achieved) > 0 || len(side.Failed) > 0 || len(side.Breakthrough) > 0) {
-			return b, ErrBattle
+		if len(side.Refs) == 0 {
+			if b.Outcome != "insufficient" {
+				return b, ErrBattle
+			}
+			if len(side.Losses) > 0 || len(side.Achieved) > 0 || len(side.Failed) > 0 || len(side.Breakthrough) > 0 {
+				return b, ErrBattle
+			}
 		}
 	}
 	for _, d := range b.Damage {
 		if !allowed.Check(d.Refs) || assets[d.Asset] == "" {
 			return b, ErrBattle
 		}
-		if d.State == "destroyed" && assets[d.Asset] == "destroyed" {
+		if d.Owner != "A" && d.Owner != "B" {
+			return b, ErrBattle
+		}
+		if assets[d.Asset] == "destroyed" {
 			return b, ErrBattle
 		}
 	}
 	seen := map[string]bool{}
 	for _, c := range b.Changes {
-		if !allowed.Check(c.Refs) || seen[c.Region] || c.Before != control[c.Region] || c.Before == c.After {
+		if !allowed.Check(c.Refs) || seen[c.Region] || c.Before != control[c.Region] || c.Before == c.After || !isCountry(c.After) {
 			return b, ErrBattle
 		}
 		seen[c.Region] = true

@@ -80,27 +80,28 @@ func TestNPCSlotIdempotent(t *testing.T) {
 	var countries int
 	testkit.Must(t, g.DB.QueryRow(ctx, `select count(*) from country where game_id=1 and player_id is null`).Scan(&countries))
 	t.Logf("npc countries=%d cycles=%v step=%v", countries, g.Config.Cycles, g.Config.Step)
-	g.Now = func() time.Time { return time.Date(2026, 12, 26, 12, 3, 0, 0, time.UTC) }
+	g.Now = func() time.Time { return time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC) }
+	_, err = g.DB.Exec(ctx, `insert into npc_slot(game_id,local_day,cycle,country_code,due_at,status,generation)
+		values(1,'2036-01-01',0,'ES',now(),'waiting',0)`)
+	testkit.Must(t, err)
 	g.TickNPC(ctx)
 	var slots int
 	testkit.Must(t, g.DB.QueryRow(ctx, `select count(*) from npc_slot`).Scan(&slots))
-	if slots != 13 {
-		t.Fatalf("due morning slots=%d", slots)
+	if slots != 1 {
+		t.Fatalf("due slots=%d", slots)
 	}
 	g.TickNPC(ctx)
 	testkit.Must(t, g.DB.QueryRow(ctx, `select count(*) from npc_slot`).Scan(&slots))
-	if slots != 13 {
+	if slots != 1 {
 		t.Fatalf("duplicate slots=%d", slots)
 	}
-	// Make one slot due and start it twice; the second call cannot duplicate the job.
-	_, err = g.DB.Exec(ctx, `update npc_slot set status='waiting',due_at=now() where ctid=(select ctid from npc_slot limit 1)`)
-	testkit.Must(t, err)
+	// Both scheduler instances see the same active slot; no second job appears.
 	g.startSlots(ctx)
 	g.startSlots(ctx)
-	var jobs int
-	testkit.Must(t, g.DB.QueryRow(ctx, `select count(*) from job where kind='npc'`).Scan(&jobs))
-	if jobs != 1 {
-		t.Fatalf("npc jobs=%d", jobs)
+	var jobs, distinct int
+	testkit.Must(t, g.DB.QueryRow(ctx, `select count(*),count(distinct dedup) from job where kind='npc'`).Scan(&jobs, &distinct))
+	if jobs != 1 || distinct != 1 {
+		t.Fatalf("duplicate npc jobs=%d distinct=%d", jobs, distinct)
 	}
 }
 

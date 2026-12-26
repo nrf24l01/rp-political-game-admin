@@ -103,9 +103,13 @@ func TestDeliveryErrors(t *testing.T) {
 		{"blocked", 403, `{"ok":false,"error_code":403,"description":"private-marker"}`, true},
 		{"api refusal", 200, `{"ok":false,"error_code":400,"description":"private-marker"}`, true},
 		{"server failure", 502, `{"ok":false,"error_code":502,"description":"private-marker"}`, false},
+		{"API server failure", 200, `{"ok":false,"error_code":500}`, false},
+		{"missing status", 200, `{}`, false},
+		{"conflicting success", 429, `{"ok":true,"result":{"message_id":7,"chat":{"id":1}},"parameters":{"retry_after":1}}`, false},
 		{"invalid response", 200, `private-marker`, false},
 		{"truncated", 200, `{"ok":true,"result":{"message_id":7,"text":"private-marker"`, false},
 		{"missing receipt", 200, `{"ok":true,"result":{}}`, false},
+		{"wrong chat", 200, `{"ok":true,"result":{"message_id":7,"chat":{"id":2}}}`, false},
 		{"oversize", 200, `{"ok":true,"result":{"message_id":7,"chat":{"id":1}}}` + strings.Repeat(" ", 4<<20), false},
 		{"redirect", 307, ``, false},
 	} {
@@ -123,6 +127,17 @@ func TestDeliveryErrors(t *testing.T) {
 			}
 			checkRedaction(t, err)
 		})
+	}
+}
+
+func TestAckAndReactionRequireTrueReceipt(t *testing.T) {
+	client := bot(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true,"result":false}`)
+	})
+	for _, err := range []error{client.Ack(t.Context(), "a"), client.React(t.Context(), -5, 1, "👍")} {
+		if err == nil || errors.Is(err, telegram.ErrRejected) {
+			t.Errorf("expected unknown outcome, got %v", err)
+		}
 	}
 }
 
@@ -148,30 +163,32 @@ func checkRedaction(t *testing.T, err error) {
 func TestRateLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
+		status     int
 		retryAfter int
 		recover    bool
 		calls      int32
 	}{
-		{"retry", 1, true, 2},
-		{"exhausted", 1, false, 2},
-		{"excessive delay", 3600, false, 1},
+		{"retry", 429, 1, true, 2},
+		{"API only", 200, 1, true, 2},
+		{"exhausted", 429, 1, false, 2},
+		{"excessive delay", 429, 3600, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var calls atomic.Int32
 			client := bot(t, func(w http.ResponseWriter, r *http.Request) {
 				if calls.Add(1) > 1 && tc.recover {
-					_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
+					_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":7,"chat":{"id":1},"text":"current"}}`)
 					return
 				}
-				w.WriteHeader(429)
+				w.WriteHeader(tc.status)
 				_, _ = fmt.Fprintf(w, `{"ok":false,"error_code":429,"parameters":{"retry_after":%d}}`, tc.retryAfter)
 			})
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
 			start := time.Now()
-			err := client.Ack(ctx, "action")
-			if (tc.recover && err != nil) || (!tc.recover && !errors.Is(err, telegram.ErrRejected)) || calls.Load() != tc.calls {
+			msg, err := client.Send(ctx, telegram.Out{Chat: 1, Text: "current"})
+			if (tc.recover && (err != nil || msg.ID != 7)) || (!tc.recover && !errors.Is(err, telegram.ErrRejected)) || calls.Load() != tc.calls {
 				t.Fatalf("rate limit: %v, calls=%d", err, calls.Load())
 			}
 			if tc.calls > 1 && time.Since(start) < time.Second {

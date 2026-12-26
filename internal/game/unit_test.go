@@ -52,7 +52,8 @@ func TestSplitOneMessageBothSides(t *testing.T) {
 }
 
 func TestPoolsBelongToSide(t *testing.T) {
-	pools := parsePools("B", "B2 — 120 человек. 10 машин.")
+	g := &Game{}
+	pools := g.parsePools("B", "B2 — 120 человек. 10 машин.")
 	if len(pools) != 2 {
 		t.Fatalf("%+v", pools)
 	}
@@ -61,7 +62,7 @@ func TestPoolsBelongToSide(t *testing.T) {
 			t.Fatal(p)
 		}
 	}
-	if parsePools("unknown", "100 человек") != nil {
+	if g.parsePools("unknown", "100 человек") != nil {
 		t.Fatal("unknown side received a pool")
 	}
 }

@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
 )
 
+// ErrRejected indicates a definite Bot API refusal. Other send errors may mean
+// the message arrived but the receipt was lost.
 var ErrRejected = errors.New("telegram_rejected")
 
 const (
@@ -50,7 +53,7 @@ type Client struct {
 	base  string
 	token string
 	http  *http.Client
-	now   func() time.Time
+	botID int64
 }
 
 func New(base, token string) *Client {
@@ -58,22 +61,37 @@ func New(base, token string) *Client {
 	if base == "" {
 		base = "https://api.telegram.org"
 	}
+	id, _, _ := strings.Cut(token, ":")
+	botID, _ := strconv.ParseInt(id, 10, 64)
 	return &Client{
-		base: base, token: token,
+		base: base, token: token, botID: botID,
 		http: &http.Client{Timeout: 60 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
-		now: time.Now,
 	}
 }
 
 type envelope struct {
-	OK         bool            `json:"ok"`
+	OK         *bool           `json:"ok"`
 	Result     json.RawMessage `json:"result"`
 	ErrorCode  int             `json:"error_code"`
-	Parameters *struct {
+	Parameters struct {
 		RetryAfter int `json:"retry_after"`
 	} `json:"parameters"`
+}
+
+// Never retry a missing or contradictory acknowledgement, even on HTTP 429.
+func (e envelope) refusal(status int) int {
+	if e.OK == nil || *e.OK {
+		return 0
+	}
+	if status/100 == 4 && (e.ErrorCode == 0 || e.ErrorCode == status) {
+		return status
+	}
+	if status/100 == 2 && e.ErrorCode/100 == 4 {
+		return e.ErrorCode
+	}
+	return 0
 }
 
 func (c *Client) call(ctx context.Context, method string, body any, out any) error {
@@ -89,6 +107,9 @@ func (c *Client) call(ctx context.Context, method string, body any, out any) err
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := c.http.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("telegram %s: transport unknown", method)
 		}
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
@@ -100,31 +121,29 @@ func (c *Client) call(ctx context.Context, method string, body any, out any) err
 		if json.Unmarshal(raw, &env) != nil {
 			return fmt.Errorf("telegram %s: response unknown", method)
 		}
-		if resp.StatusCode == http.StatusTooManyRequests {
-			wait := time.Duration(0)
-			if env.Parameters != nil {
-				wait = time.Duration(env.Parameters.RetryAfter) * time.Second
-			}
-			if attempt >= maxRetries || wait <= 0 || wait > time.Minute || out == nil && method == "sendMessage" {
+		if code := env.refusal(resp.StatusCode); code != 0 {
+			seconds := env.Parameters.RetryAfter
+			if code != http.StatusTooManyRequests || attempt >= maxRetries || seconds < 0 || seconds > 10 {
 				return fmt.Errorf("telegram %s: %w", method, ErrRejected)
 			}
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(wait):
+				return errors.Join(ErrRejected, ctx.Err())
+			case <-time.After(time.Duration(max(seconds, 1)) * time.Second):
 			}
 			continue
 		}
-		if resp.StatusCode/100 != 2 || !env.OK {
-			if resp.StatusCode/100 == 2 || resp.StatusCode/100 == 4 {
-				return fmt.Errorf("telegram %s: %w", method, ErrRejected)
-			}
+		if resp.StatusCode/100 != 2 || env.OK == nil || !*env.OK || env.ErrorCode != 0 {
 			return fmt.Errorf("telegram %s: outcome unknown", method)
 		}
-		if out == nil || len(env.Result) == 0 {
-			return nil
+		if out == nil {
+			// setMessageReaction and answerCallbackQuery return true on success.
+			if bytes.Equal(env.Result, []byte("true")) {
+				return nil
+			}
+			return fmt.Errorf("telegram %s: receipt unknown", method)
 		}
-		if err := json.Unmarshal(env.Result, out); err != nil {
+		if bytes.Equal(env.Result, []byte("null")) || json.Unmarshal(env.Result, out) != nil {
 			return fmt.Errorf("telegram %s: receipt unknown", method)
 		}
 		return nil
@@ -143,19 +162,63 @@ type user struct {
 type topic struct {
 	Name string `json:"name"`
 }
+type metadata struct {
+	MessageID    int64  `json:"message_id"`
+	Thread       int64  `json:"message_thread_id"`
+	Date         int64  `json:"date"`
+	EditDate     int64  `json:"edit_date"`
+	Chat         chat   `json:"chat"`
+	From         user   `json:"from"`
+	TopicCreated *topic `json:"forum_topic_created"`
+	TopicEdited  *topic `json:"forum_topic_edited"`
+}
+
+func (a metadata) topicName() string {
+	if a.TopicEdited != nil {
+		return a.TopicEdited.Name
+	}
+	if a.TopicCreated != nil {
+		return a.TopicCreated.Name
+	}
+	return ""
+}
+
+func (a metadata) message() Message {
+	m := Message{ID: a.MessageID, Chat: a.Chat.ID, Thread: a.Thread, User: a.From.ID,
+		Private: a.Chat.Type == "private", Bot: a.From.IsBot}
+	if a.Chat.Type == "group" || a.Chat.Type == "supergroup" {
+		m.Title, m.Topic = a.Chat.Title, a.topicName()
+	}
+	if a.Date > 0 {
+		m.Sent = time.Unix(a.Date, 0).UTC()
+	}
+	if a.EditDate > 0 {
+		m.Edited = time.Unix(a.EditDate, 0).UTC()
+	}
+	return m
+}
+
+type routing struct {
+	metadata
+	Reply *metadata `json:"reply_to_message"`
+}
+
+func (a routing) message() Message {
+	m := a.metadata.message()
+	if r := a.Reply; r != nil {
+		m.Reply = r.MessageID
+		if !m.Private && m.Topic == "" && r.Chat.Type != "private" && (r.Chat.ID == 0 || r.Chat.ID == m.Chat) {
+			m.Topic = r.topicName()
+		}
+	}
+	return m
+}
+
 type apiMessage struct {
-	MessageID      int64             `json:"message_id"`
-	Thread         int64             `json:"message_thread_id"`
-	Date           int64             `json:"date"`
-	EditDate       int64             `json:"edit_date"`
+	routing
 	Text           string            `json:"text"`
 	Caption        string            `json:"caption"`
-	Chat           chat              `json:"chat"`
-	From           user              `json:"from"`
-	Reply          *apiMessage       `json:"reply_to_message"`
-	TopicCreated   *topic            `json:"forum_topic_created"`
-	TopicEdited    *topic            `json:"forum_topic_edited"`
-	Pinned         *apiMessage       `json:"pinned_message"`
+	Pinned         *struct{}         `json:"pinned_message"`
 	Voice          json.RawMessage   `json:"voice"`
 	Photo          []json.RawMessage `json:"photo"`
 	Document       json.RawMessage   `json:"document"`
@@ -182,29 +245,12 @@ type apiMessage struct {
 }
 
 func (a *apiMessage) message() Message {
-	m := Message{
-		ID: a.MessageID, Chat: a.Chat.ID, Thread: a.Thread, User: a.From.ID,
-		Text: a.Text, Title: a.Chat.Title, Private: a.Chat.Type == "private",
-		Bot: a.From.IsBot, Sent: time.Unix(a.Date, 0).UTC(),
-	}
+	m := a.routing.message()
+	m.Text = a.Text
 	if m.Text == "" {
 		m.Text = a.Caption
 	}
-	if a.EditDate > 0 {
-		m.Edited = time.Unix(a.EditDate, 0).UTC()
-	}
-	if a.Reply != nil {
-		m.Reply = a.Reply.MessageID
-	}
-	for _, t := range []*topic{a.TopicCreated, a.TopicEdited} {
-		if t != nil && t.Name != "" {
-			m.Topic = t.Name
-		}
-	}
-	if a.Reply != nil && a.Reply.TopicCreated != nil && m.Topic == "" {
-		m.Topic = a.Reply.TopicCreated.Name
-	}
-	if a.Pinned != nil || a.TopicEdited != nil || a.GroupCreated || a.SuperCreated || a.ChannelCreated ||
+	if a.Pinned != nil || a.TopicCreated != nil || a.TopicEdited != nil || a.GroupCreated || a.SuperCreated || a.ChannelCreated ||
 		a.MigrateTo != 0 || a.MigrateFrom != 0 || len(a.NewMembers) > 0 || len(a.LeftMember) > 0 ||
 		a.NewTitle != "" || len(a.NewPhoto) > 0 || len(a.Successful) > 0 || len(a.Invoice) > 0 {
 		m.Service = true
@@ -218,112 +264,115 @@ func (a *apiMessage) message() Message {
 }
 
 type apiUpdate struct {
-	UpdateID int64       `json:"update_id"`
-	Message  *apiMessage `json:"message"`
-	Edited   *apiMessage `json:"edited_message"`
+	UpdateID int64           `json:"update_id"`
+	Message  json.RawMessage `json:"message"`
+	Edited   json.RawMessage `json:"edited_message"`
 	Callback *struct {
-		ID      string      `json:"id"`
-		From    user        `json:"from"`
-		Message *apiMessage `json:"message"`
-		Data    string      `json:"data"`
+		ID      string  `json:"id"`
+		From    user    `json:"from"`
+		Message routing `json:"message"`
+		Data    string  `json:"data"`
 	} `json:"callback_query"`
 }
 
+// Poll acknowledges only the successfully handled prefix, even when update IDs
+// have gaps. A failed handler blocks dispatch of the remainder of its batch.
 func (c *Client) Poll(ctx context.Context, handle func(context.Context, Update) error) error {
 	var offset int64
-	fails := 0
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		req := map[string]any{"offset": offset, "timeout": 25, "allowed_updates": []string{"message", "edited_message", "callback_query"}}
+	const initialDelay = 250 * time.Millisecond
+	backoff := initialDelay
+	for ctx.Err() == nil {
+		req := map[string]any{"offset": offset, "timeout": 25, "limit": 20,
+			"allowed_updates": []string{"message", "edited_message", "callback_query"}}
 		var batch []apiUpdate
 		err := c.call(ctx, "getUpdates", req, &batch)
-		if err != nil {
+		if errors.Is(err, ErrRejected) {
+			return err
+		}
+		for _, raw := range batch {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			fails++
-			wait := min(30*time.Second, time.Second<<min(fails, 5))
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(wait):
+			if err != nil {
+				break
 			}
-			continue
-		}
-		fails = 0
-		for _, raw := range batch {
 			if raw.UpdateID < offset {
 				continue
 			}
-			u := convert(raw)
-			if err := handle(ctx, u); err != nil {
-				offset = raw.UpdateID
+			var u Update
+			u, err = c.convert(raw)
+			if err == nil {
+				err = handle(ctx, u)
+			}
+			if err != nil {
 				break
 			}
 			offset = raw.UpdateID + 1
+			backoff = initialDelay
 		}
-		if len(batch) == 0 {
+		if err != nil || len(batch) == 0 {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(200 * time.Millisecond):
+			case <-time.After(backoff):
+			}
+			if err != nil {
+				backoff = min(backoff*2, 30*time.Second)
+			} else {
+				backoff = initialDelay
 			}
 		}
 	}
+	return ctx.Err()
 }
 
-func convert(raw apiUpdate) Update {
+func (c *Client) convert(raw apiUpdate) (Update, error) {
 	u := Update{ID: raw.UpdateID}
-	if raw.Message != nil {
-		u.Message = raw.Message.message()
+	if q := raw.Callback; q != nil {
+		u.CallbackID, u.Callback = q.ID, q.Data
+		u.Message = q.Message.message()
+		u.User, u.Bot = q.From.ID, q.From.IsBot
+		return u, nil
 	}
+	data := raw.Message
 	if raw.Edited != nil {
-		u.Message = raw.Edited.message()
+		data = raw.Edited
 	}
-	if raw.Callback != nil {
-		u.CallbackID = raw.Callback.ID
-		u.Callback = raw.Callback.Data
-		u.Message = Message{Private: false, User: raw.Callback.From.ID}
-		if raw.Callback.Message != nil {
-			a := raw.Callback.Message
-			u.Message.ID = a.MessageID
-			u.Chat = a.Chat.ID
-			u.Thread = a.Thread
-			u.Title = a.Chat.Title
-			u.Private = a.Chat.Type == "private"
-			u.Sent = time.Unix(a.Date, 0).UTC()
-		}
+	if data == nil {
+		u.Service = true
+		return u, nil
 	}
-	if u.Target == nil && strings.HasPrefix(u.Text, "/reconcile") {
-		u.Target = reconcileTarget(u.Message, raw)
+	var a apiMessage
+	if json.Unmarshal(data, &a) != nil {
+		return Update{}, errors.New("telegram: invalid update")
 	}
-	return u
+	u.Message = a.message()
+	u.Target = c.reconcileTarget(u.Message, a.Reply, data)
+	return u, nil
 }
 
-func reconcileTarget(outer Message, raw apiUpdate) *Message {
-	a := raw.Message
-	if raw.Edited != nil {
-		a = raw.Edited
-	}
-	if a == nil || a.Reply == nil || outer.Private || !a.Reply.From.IsBot ||
-		a.Reply.Chat.ID != a.Chat.ID || a.Reply.MessageID == 0 || a.Reply.Text == "" || a.Reply.Date == 0 ||
-		a.Reply.MessageID == a.MessageID {
-		return nil
-	}
-	if a.Thread != a.Reply.Thread {
+func (c *Client) reconcileTarget(outer Message, r *metadata, data []byte) *Message {
+	if r == nil || outer.Private || outer.Chat >= 0 || (r.Chat.Type != "group" && r.Chat.Type != "supergroup") ||
+		r.Chat.ID != outer.Chat || r.Thread != outer.Thread || r.MessageID <= 0 || r.MessageID == outer.ID ||
+		r.Date <= 0 || !r.From.IsBot || r.From.ID <= 0 || r.From.ID != c.botID {
 		return nil
 	}
 	cmd := strings.Fields(outer.Text)
 	if len(cmd) == 0 || (cmd[0] != "/reconcile" && !strings.HasPrefix(cmd[0], "/reconcile@")) {
 		return nil
 	}
-	return &Message{
-		ID: a.Reply.MessageID, Chat: a.Reply.Chat.ID, Thread: a.Reply.Thread,
-		User: a.Reply.From.ID, Text: a.Reply.Text, Title: a.Reply.Chat.Title,
-		Bot: true, Sent: time.Unix(a.Reply.Date, 0).UTC(),
+	// Decode quoted text only for an explicit public reply to our own post.
+	var post struct {
+		Reply struct {
+			Text string `json:"text"`
+		} `json:"reply_to_message"`
 	}
+	if json.Unmarshal(data, &post) != nil || post.Reply.Text == "" {
+		return nil
+	}
+	target := r.message()
+	target.Text = post.Reply.Text
+	return &target
 }
 
 type payload struct {
@@ -367,7 +416,7 @@ func (c *Client) Send(ctx context.Context, o Out) (Message, error) {
 	if err := c.call(ctx, method, p, &a); err != nil {
 		return Message{}, err
 	}
-	if a.MessageID == 0 || a.Chat.ID == 0 {
+	if a.MessageID <= 0 || a.Chat.ID == 0 || a.Chat.ID != o.Chat || (o.Edit > 0 && a.MessageID != o.Edit) {
 		return Message{}, fmt.Errorf("telegram %s: receipt unknown", method)
 	}
 	return a.message(), nil
@@ -388,29 +437,19 @@ func (c *Client) Ack(ctx context.Context, id string) error {
 
 // Split preserves text and cuts only on rune boundaries within Telegram's limit.
 func Split(text string) []string {
-	if text == "" {
-		return nil
-	}
-	if len(utf16.Encode([]rune(text))) <= maxText {
-		return []string{text}
-	}
+	text = strings.ToValidUTF8(text, "\uFFFD")
 	var out []string
-	var b strings.Builder
-	units := 0
-	for _, r := range text {
-		n := len(utf16.Encode([]rune{r}))
+	start, units := 0, 0
+	for i, r := range text {
+		n := utf16.RuneLen(r)
 		if units+n > maxText {
-			if b.Len() > 0 {
-				out = append(out, b.String())
-			}
-			b.Reset()
-			units = 0
+			out = append(out, text[start:i])
+			start, units = i, 0
 		}
-		b.WriteRune(r)
 		units += n
 	}
-	if b.Len() > 0 {
-		out = append(out, b.String())
+	if start < len(text) {
+		out = append(out, text[start:])
 	}
 	return out
 }

@@ -220,11 +220,12 @@ func (s Scenario) kind(id string) string {
 	return "place"
 }
 
-var placeKeys = map[string]bool{"control": true, "defense": true, "status": true}
+var placeKeys = map[string]bool{"control": true, "defense": true}
 var unitKeys = map[string]bool{"personnel": true, "operational_aircraft": true, "location": true, "readiness": true}
 var projectKeys = map[string]bool{"stage": true, "promised_by": true}
 var agreementKeys = map[string]bool{"status": true, "parties": true}
 var officeKeys = map[string]bool{"prime_minister": true}
+var assetKeys = map[string]bool{"state": true}
 
 func validDate(v string) bool {
 	if len(v) != 10 {
@@ -357,6 +358,8 @@ func (s Scenario) validateEffect(src Source, w *World, e Effect) error {
 		allowed = agreementKeys[e.Key]
 	case "office":
 		allowed = officeKeys[e.Key]
+	case "asset":
+		allowed = assetKeys[e.Key]
 	case "country":
 		allowed = e.Key == "policy"
 	}
@@ -478,16 +481,25 @@ func (s Scenario) validateControl(src Source, w *World, id, at string, e Effect)
 	if hasAny(e.Quote, "планир", "намерен", "приказ", "попыт", "готовит") {
 		return ErrFact
 	}
-	short := map[string]string{"A": "A", "B": "B"}
 	confirmed := false
-	for _, v := range []string{e.Value, short[e.Value]} {
-		if v != "" && strings.Contains(e.Quote, v) {
-			confirmed = true
-			break
+	switch e.Value {
+	case "A", "B":
+		confirmed = s.controlAssociation(e.Quote, id, e.Value)
+		if !confirmed && e.Value == "A" && hasAny(e.Quote, "занят", "взят", "переш", "оставл") {
+			// "Занят только мост M, район R7 удержала сторона B": the only
+			// named side holds another place, so the occupied object is the
+			// opposing side. The reverse attribution (M=B) is never inferred.
+			for other := range s.Entities {
+				if other != id && s.controlAssociation(e.Quote, other, "B") {
+					confirmed = true
+					break
+				}
+			}
 		}
-	}
-	if !confirmed && !controlConflict(s, e.Quote, id, e.Value) {
-		if hasAny(e.Quote, "занят", "занял", "контрол", "удерж", "оставл", "переш") {
+	case "unknown", "contested":
+		confirmed = hasAny(e.Quote, "неизвест", "оспор", "неустанов", "неясн")
+	default:
+		if hasAny(e.Quote, e.Value) || s.subjectMentioned(e.Quote, id) {
 			confirmed = true
 		}
 	}
@@ -497,34 +509,73 @@ func (s Scenario) validateControl(src Source, w *World, id, at string, e Effect)
 	return nil
 }
 
-// controlConflict detects an explicit statement that the same place stayed with
-// the other side (for example, the bridge was taken but R7 was held).
-func controlConflict(s Scenario, quote, id, value string) bool {
+// controlAssociation requires the side token to be close to the subject and
+// forbids another place name between them. This rejects "Мост M занят" being
+// attributed to a side that is explicitly holding a different place.
+func (s Scenario) controlAssociation(quote, id, value string) bool {
 	low := norm(quote)
-	other := "b"
-	if value == "B" {
-		other = "a"
-	}
-	markers := []string{"удержала сторона " + other, "остался под контролем " + other, "контролирует " + other, "сторона " + other + " удержала"}
-	for _, marker := range markers {
-		at := strings.Index(low, marker)
-		if at < 0 {
-			continue
+	var subjects []int
+	for _, alias := range append([]string{id}, s.Entities[id]...) {
+		start := 0
+		for {
+			i := strings.Index(low[start:], norm(alias))
+			if i < 0 {
+				break
+			}
+			subjects = append(subjects, start+i)
+			start += i + 1
 		}
-		context := low[max(0, at-40):at]
-		nearest, pos := "", -1
-		for entity, aliases := range s.Entities {
-			for _, alias := range append([]string{entity}, aliases...) {
-				if len([]rune(alias)) < 1 {
-					continue
-				}
-				if i := strings.LastIndex(context, norm(alias)); i > pos {
-					nearest, pos = entity, i
-				}
+	}
+	if len(subjects) == 0 {
+		return false
+	}
+	var sides []int
+	if value == "A" || value == "B" {
+		for _, token := range strings.FieldsFunc(low, func(r rune) bool {
+			return (r < 'a' || r > 'z') && (r < 'а' || r > 'я') && r != 'ё'
+		}) {
+			if token == strings.ToLower(value) {
+				sides = append(sides, strings.Index(low, token))
 			}
 		}
-		if nearest == id {
-			return true
+	} else {
+		if i := strings.Index(low, norm(value)); i >= 0 {
+			sides = append(sides, i)
+		}
+	}
+	if len(sides) == 0 {
+		return false
+	}
+	for _, sub := range subjects {
+		for _, side := range sides {
+			lo, hi := sub, side
+			if lo > hi {
+				lo, hi = hi, lo
+			}
+			if hi-lo > 70 {
+				continue
+			}
+			blocked := false
+			for other := range s.Entities {
+				if other == id {
+					continue
+				}
+				for _, alias := range append([]string{other}, s.Entities[other]...) {
+					if len([]rune(alias)) < 2 {
+						continue
+					}
+					if i := strings.Index(low[lo:hi], norm(alias)); i >= 0 {
+						blocked = true
+						break
+					}
+				}
+				if blocked {
+					break
+				}
+			}
+			if !blocked {
+				return true
+			}
 		}
 	}
 	return false
@@ -626,8 +677,12 @@ func (s Scenario) markUnknown(w *World, src Source, text string) {
 		case "unit":
 			key = "personnel"
 		case "place":
-			key = "defense"
-		case "cabinet":
+			if hasAny(text, "занят", "взят", "контрол", "переш", "удерж", "оставл") {
+				key = "control"
+			} else {
+				key = "defense"
+			}
+		case "office":
 			key = "prime_minister"
 		}
 		if key == "" {

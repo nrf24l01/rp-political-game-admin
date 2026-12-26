@@ -2,7 +2,7 @@
 {{define "status_partial"}}Сохранено, часть сведений требует разбора{{end}}
 {{define "alert_failed"}}Задание не выполнено. Код: {{.Reason}}.{{end}}
 {{define "alert_stale"}}Вводные изменились. Повторный запуск доступен через /resolve.{{end}}
-{{define "answer"}}{{.Text}}
+{{define "answer"}}{{if eq .Status "hypothesis"}}[Предположение] {{end}}{{if eq .Status "unknown"}}[Нет данных] {{end}}{{if eq .Status "conflict"}}[Источники расходятся] {{end}}{{.Text}}
 {{if .Refs}}
 Источники: {{join .Refs ", "}}{{end}}{{end}}
 {{define "battle"}}{{.Report.Summary}}

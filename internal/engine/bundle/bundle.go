@@ -78,7 +78,7 @@ func Render(stage string, input any) (string, string, error) {
 type Repair struct{ System, User string }
 
 // Repair keeps the original stage scope and adds one bounded correction instruction.
-func RepairPacket(stage string, input any, previous string) (Repair, error) {
+func RepairPacket(stage string, input any, previous string, issues any) (Repair, error) {
 	st, ok := stages[stage]
 	if !ok {
 		return Repair{}, errors.New("unknown stage")
@@ -88,11 +88,30 @@ func RepairPacket(stage string, input any, previous string) (Repair, error) {
 		return Repair{}, err
 	}
 	system := baseText("base.system.txt") + "\n" + role + "\n" + baseText("repair.system.txt")
-	packet, err := json.Marshal(map[string]any{"input": input, "previous": previous, "issues": "Предыдущий ответ не соответствует схеме или правилам задачи."})
+	switch v := issues.(type) {
+	case string:
+		if v == "" {
+			issues = "Предыдущий ответ не соответствует схеме или правилам задачи."
+		}
+	case json.RawMessage:
+		if len(v) == 0 {
+			issues = "Предыдущий ответ не соответствует схеме или правилам задачи."
+		}
+	}
+	packet, err := json.Marshal(map[string]any{"input": input, "previous": previous, "issues": issues})
 	if err != nil {
 		return Repair{}, err
 	}
 	return Repair{System: system, User: string(packet)}, nil
+}
+
+var toolDescriptions = map[string]string{
+	"read_state":    "Актуальные факты мира на дату запуска по subjects (ID или алиасы) и keys; пустые keys — все ключи. Возвращает items с value/status/since/refs.",
+	"search_events": "Поиск по действующим публичным ревизиям: query, entities, cursor (из next или null). Возвращает sources с id/text/date и next.",
+	"get_sources":   "Оригиналы уже выданных публичных источников по точным ID.",
+	"read_plans":    "Открытые планы, обязательства и факты только активной NPC-страны (проекты, stage, promised_by, соглашения).",
+	"read_battles":  "Опубликованные последствия прошлых боёв по parties и region; тактики соседних веток недоступны.",
+	"read_map":      "Места эпохи из каталога по places: id, names, period, source, neighbors, facilities, плюс контроль/оборону.",
 }
 
 func ToolInfo(name string, raw json.RawMessage) (*schema.ToolInfo, error) {
@@ -100,5 +119,9 @@ func ToolInfo(name string, raw json.RawMessage) (*schema.ToolInfo, error) {
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return nil, err
 	}
-	return &schema.ToolInfo{Name: name, Desc: name, ParamsOneOf: schema.NewParamsOneOfByJSONSchema(&s)}, nil
+	desc := toolDescriptions[name]
+	if desc == "" {
+		desc = name
+	}
+	return &schema.ToolInfo{Name: name, Desc: desc, ParamsOneOf: schema.NewParamsOneOfByJSONSchema(&s)}, nil
 }

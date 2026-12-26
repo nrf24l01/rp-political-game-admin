@@ -142,9 +142,25 @@ func (g *Game) prepare(ctx context.Context, tx pgx.Tx, r *Run) ([]byte, error) {
 		if err := g.register(ctx, tx, r, refs); err != nil {
 			return nil, err
 		}
-		r.Job.Expected.Snapshot = uint64(head)
 	default:
 		return nil, ErrInvalid
+	}
+	if r.Job.Kind != bus.Extract {
+		var refs []string
+		for _, f := range in.State {
+			if f.Ref != "" {
+				refs = append(refs, f.Ref)
+			}
+		}
+		for _, p := range in.Places {
+			refs = append(refs, p.ID)
+		}
+		for _, src := range in.Evidence {
+			refs = append(refs, src.ID)
+		}
+		if err := g.register(ctx, tx, r, refs); err != nil {
+			return nil, err
+		}
 	}
 	return json.Marshal(in)
 }
@@ -173,10 +189,16 @@ func (g *Game) check(ctx context.Context, tx pgx.Tx, r *Run) error {
 			return ErrPending
 		}
 	case bus.Answer:
+		if ready != head {
+			return ErrPending
+		}
 		if int64(r.Job.Expected.Snapshot) != head {
 			return ErrStale
 		}
 	case bus.NPC:
+		if ready != head {
+			return ErrPending
+		}
 		if int64(r.Job.Expected.Snapshot) != head || int64(r.Job.Expected.AccessRevision) != access || int64(r.Job.Expected.ConfigRevision) != config {
 			return ErrStale
 		}
@@ -191,7 +213,10 @@ func (g *Game) check(ctx context.Context, tx pgx.Tx, r *Run) error {
 		if err := tx.QueryRow(ctx, `select version,coalesce(cutoff,0),status from battle where game_id=1 and thread_id=$1 and round_no=$2`, r.Meta.Thread, r.Meta.Round).Scan(&ver, &cutoff, &status); err != nil {
 			return ErrStale
 		}
-		if status != "frozen" || cutoff != r.Meta.Position || int64(r.Job.Expected.AccessRevision) != access || int64(r.Job.Expected.ConfigRevision) != config {
+		if ready != head {
+			return ErrPending
+		}
+		if status != "frozen" || cutoff != r.Meta.Position || int64(r.Job.Expected.AccessRevision) != access || int64(r.Job.Expected.ConfigRevision) != config || int64(r.Job.Expected.Snapshot) != head {
 			return ErrStale
 		}
 	}
@@ -203,11 +228,15 @@ func (g *Game) preparePost(ctx context.Context, tx pgx.Tx, r *Run, p *pb.PublicP
 	if err != nil {
 		return err
 	}
-	if !allowed.Check(p.Refs) || len(p.Text) == 0 || len(p.Text) > 1200 {
+	if !allowed.Check(p.Refs) || len(p.Text) == 0 || len(p.Text) > 1200 || p.Thread == "" || p.Action == "" || p.Kind == "" {
 		return ErrInvalid
 	}
-	if _, err := tx.Exec(ctx, `update npc_slot set status='prepared' where game_id=1 and job_id=$1 and status in ('waiting','prepared','active')`, r.Job.JobId); err != nil {
+	tag, err := tx.Exec(ctx, `update npc_slot set status='prepared' where game_id=1 and job_id=$1 and status in ('waiting','prepared','active')`, r.Job.JobId)
+	if err != nil {
 		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrStale
 	}
 	_, err = tx.Exec(ctx, `insert into delivery(job_id,mode,status,public_text) values($1,'npc','prepared',$2)
 		on conflict(job_id) do update set status='prepared',public_text=excluded.public_text`, r.Job.JobId, p.Text)
@@ -319,8 +348,14 @@ func (g *Game) finishDelivery(r *Run, status string, ids []int64) {
 		if _, err := tx.Exec(ctx, `update delivery set status=$2,tg_msg_ids=coalesce($3::bigint[],'{}'),sent_at=now() where job_id=$1`, r.Job.JobId, status, ids); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `update job set status=$2,updated_at=now() where id=$1`, r.Job.JobId, jobStatus)
-		return err
+		if _, err := tx.Exec(ctx, `update job set status=$2,updated_at=now() where id=$1`, r.Job.JobId, jobStatus); err != nil {
+			return err
+		}
+		if r.Job.Kind == bus.Answer {
+			_, err := tx.Exec(ctx, `delete from question_input where id=$1`, r.Job.InputId)
+			return err
+		}
+		return nil
 	})
 }
 
@@ -333,7 +368,7 @@ func (g *Game) formatAnswer(raw []byte) (string, pb.Code) {
 	if json.Unmarshal(raw, &v) != nil || domain.Validate("answer", raw) != nil {
 		return "", bus.Rejected
 	}
-	return menus.Text("answer", menus.Data{"Text": v.Text, "Refs": v.Refs}), bus.OK
+	return menus.Text("answer", menus.Data{"Text": v.Text, "Refs": v.Refs, "Status": v.Status}), bus.OK
 }
 
 func (g *Game) formatBattle(raw []byte) (string, pb.Code) {

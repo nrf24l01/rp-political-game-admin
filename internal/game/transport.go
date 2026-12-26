@@ -42,10 +42,18 @@ func (g *Game) receipt(ctx context.Context, id, attempt, reason string, d *pb.De
 			}
 			alert = "failed"
 			if reason == "stale" {
+				alert = "stale"
 				out.Code = bus.Stale
 				return transition(ctx, tx, r, "superseded", reason)
 			}
 			out.Code = bus.Rejected
+			if r.Job.Kind == bus.NPC {
+				slotStatus := "failed"
+				if reason == "skip" {
+					slotStatus = "skipped"
+				}
+				_, _ = tx.Exec(ctx, `update npc_slot set status=$2 where job_id=$1 and status in ('waiting','prepared','active','sending','unknown')`, id, slotStatus)
+			}
 			return transition(ctx, tx, r, "failed", reason)
 		}
 		if d == nil {
@@ -79,6 +87,11 @@ func (g *Game) receipt(ctx context.Context, id, attempt, reason string, d *pb.De
 				_, _ = tx.Exec(ctx, `update npc_slot set status='waiting',job_id=null where job_id=$1 and due_at>now()`, id)
 			}
 			return err
+		}
+		if r.Job.Kind == bus.Answer || r.Job.Kind == bus.Battle {
+			if _, err := tx.Exec(ctx, `update delivery set status='sending',started_at=coalesce(started_at,now()) where job_id=$1 and status='prepared'`, r.Job.JobId); err != nil {
+				return err
+			}
 		}
 		return transition(ctx, tx, r, "sending", "")
 	})
