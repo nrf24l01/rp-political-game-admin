@@ -375,7 +375,7 @@ func (g *Game) searchCursor(r *Run, q *pb.Search, offset uint32) string {
 	data := binary.BigEndian.AppendUint32(nil, offset)
 	mac := hmac.New(sha256.New, g.key[:])
 	mac.Write(data)
-	fmt.Fprintf(mac, "search:%s:%s:%d:%s:%q:%q", r.Job.JobId, r.Attempt, r.Job.Expected.Snapshot, r.Meta.Day, q.Query, q.Entities)
+	_, _ = fmt.Fprintf(mac, "search:%s:%s:%d:%s:%q:%q", r.Job.JobId, r.Attempt, r.Job.Expected.Snapshot, r.Meta.Day, q.Query, q.Entities)
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(data))
 }
 
