@@ -33,7 +33,6 @@ func (d Duration) Std() time.Duration { return time.Duration(d) }
 
 type Telegram struct {
 	AdminUserID int64  `yaml:"admin_user_id"`
-	GameChatID  int64  `yaml:"game_chat_id"`
 	BaseURL     string `yaml:"base_url"`
 	Reactions   bool   `yaml:"reactions"`
 }
@@ -110,7 +109,7 @@ func LoadFrom(path string) (File, error) {
 func Load() (File, error) { return LoadFrom(Path()) }
 
 func Validate(f File) error {
-	if f.Telegram.AdminUserID <= 0 || f.Telegram.GameChatID >= 0 {
+	if f.Telegram.AdminUserID <= 0 {
 		return errors.New("invalid_telegram_config")
 	}
 	if f.Telegram.BaseURL == "" {

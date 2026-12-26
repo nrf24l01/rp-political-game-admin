@@ -3,7 +3,6 @@
 # NATS_*_USER/PASSWORD, TELEGRAM_BOT_TOKEN, LLM_API_KEY.
 telegram:
   admin_user_id: 193600001
-  game_chat_id: -1001936000001
   base_url: https://api.telegram.org
   reactions: false
 

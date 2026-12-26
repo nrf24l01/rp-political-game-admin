@@ -82,11 +82,13 @@ func (g *Game) appendBattleInput(ctx context.Context, tx pgx.Tx, thread, msg, us
 	if err != nil {
 		return err
 	}
+	var sourceChat int64
+	_ = tx.QueryRow(ctx, `select tg_chat from game where id=1`).Scan(&sourceChat)
 	_, err = tx.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,sent_at,edited_at,update_id,author_id)
 		values(1,$1,$2,$3,$4,$5,0,$6,$7,$8,$9,$10,$11)
 		on conflict(game_id,thread_id,round_no,source_chat,msg_id,rev,part_no) do update set body=excluded.body,edited_at=excluded.edited_at
 		where battle_input.edited_at is null or excluded.edited_at >= battle_input.edited_at`,
-		thread, b.Round, msg, rev, g.Config.Chat, side, body, sent, edited, update, user)
+		thread, b.Round, msg, rev, sourceChat, side, body, sent, edited, update, user)
 	if err == nil {
 		audit.BattleInput(thread, int64(b.Round), msg, rev, user, side, edited != nil)
 	}

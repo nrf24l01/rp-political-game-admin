@@ -13,7 +13,6 @@ func writeTestConfig(t *testing.T, mutate func(string) string) string {
 	path := filepath.Join(dir, "config.yml")
 	raw := `telegram:
   admin_user_id: 5
-  game_chat_id: -100123
   base_url: https://api.telegram.org
 game:
   timezone: UTC
@@ -47,7 +46,7 @@ func TestConfigFromYAML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Admin != 5 || c.Chat != -100123 || c.BotID != 42 || c.Step != 5*time.Minute || c.Window != 15*time.Minute ||
+	if c.Admin != 5 || c.Chat != 0 || c.BotID != 42 || c.Step != 5*time.Minute || c.Window != 15*time.Minute ||
 		c.Buffer != 48*time.Hour || c.Cycles[0] != "11:00" || c.TZ != "UTC" || c.LogLevel != "debug" {
 		t.Fatalf("unexpected config: %+v", c)
 	}

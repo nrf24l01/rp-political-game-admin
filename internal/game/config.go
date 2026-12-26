@@ -32,7 +32,6 @@ func LoadConfig() (Config, error) {
 		return c, err
 	}
 	c.Admin = f.Telegram.AdminUserID
-	c.Chat = f.Telegram.GameChatID
 	c.BaseURL = f.Telegram.BaseURL
 	c.Reactions = f.Telegram.Reactions
 	c.TZ = f.Game.Timezone
@@ -48,7 +47,7 @@ func LoadConfig() (Config, error) {
 
 	id, key, _ := strings.Cut(os.Getenv("TELEGRAM_BOT_TOKEN"), ":")
 	c.BotID, _ = strconv.ParseInt(id, 10, 64)
-	if c.Admin <= 0 || c.Chat >= 0 || c.BotID <= 0 || key == "" {
+	if c.Admin <= 0 || c.BotID <= 0 || key == "" {
 		return c, invalid
 	}
 	return c, nil

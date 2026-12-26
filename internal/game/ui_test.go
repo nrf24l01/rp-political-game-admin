@@ -76,7 +76,7 @@ func TestAdminSecretWizardAndBattleButtons(t *testing.T) {
 			return err
 		}
 		for _, o := range outs {
-			if o.Edit == 0 && o.Chat == g.Config.Chat && o.Thread == 20 {
+			if o.Edit == 0 && o.Chat == -100 && o.Thread == 20 {
 				groupNotice = o.Text
 			}
 		}
@@ -170,5 +170,34 @@ func TestAdminTogglesNPCCountry(t *testing.T) {
 	testkit.Must(t, g.DB.QueryRow(ctx, `select count(*) from country where code='GB' and npc_order is null`).Scan(&playerCountry))
 	if playerCountry != 1 {
 		t.Fatal("GB must stay a player country")
+	}
+}
+
+func TestGroupRegistrationViaReg(t *testing.T) {
+	p, _ := testkit.Database(t)
+	s := testkit.Server(t)
+	b := testkit.Connect(t, s.ClientURL(), "game")
+	g := New(p, b, Config{Admin: 900, Chat: 0, BotID: 42, TZ: "UTC", Cycles: []string{"11:00", "19:00"}, Step: 5 * time.Minute, Window: 15 * time.Minute, Buffer: 48 * time.Hour, Scenario: "../../data/scenario.json"})
+	testkit.Must(t, g.Init(t.Context()))
+	g.Messenger = &fakeMessenger{}
+	ctx := t.Context()
+	// Before /reg group posts are ignored.
+	testkit.Must(t, g.Handle(ctx, telegram.Update{ID: 1, Message: telegram.Message{ID: 2, Chat: -555, Thread: 10, User: 101, Text: "Ранний пост", Sent: time.Now()}}))
+	var n int
+	testkit.Must(t, p.QueryRow(ctx, `select count(*) from pub_revision`).Scan(&n))
+	if n != 0 {
+		t.Fatal("unregistered group was indexed")
+	}
+	// /reg in the Events topic registers both group and topic.
+	testkit.Must(t, g.Handle(ctx, telegram.Update{ID: 2, Message: telegram.Message{ID: 3, Chat: -555, Thread: 10, User: 900, Text: "/reg", Sent: time.Now(), Title: "1936 Group"}}))
+	var chat, events int64
+	testkit.Must(t, p.QueryRow(ctx, `select tg_chat,events_thread from game`).Scan(&chat, &events))
+	if chat != -555 || events != 10 {
+		t.Fatalf("binding chat=%d events=%d", chat, events)
+	}
+	testkit.Must(t, g.Handle(ctx, telegram.Update{ID: 3, Message: telegram.Message{ID: 4, Chat: -555, Thread: 10, User: 101, Text: "Пост в события", Sent: time.Now()}}))
+	testkit.Must(t, p.QueryRow(ctx, `select count(*) from pub_revision`).Scan(&n))
+	if n != 1 {
+		t.Fatalf("post after /reg not indexed: %d", n)
 	}
 }

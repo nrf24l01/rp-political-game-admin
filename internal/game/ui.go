@@ -500,6 +500,7 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 			action = parts[2]
 		}
 		extra := []telegram.Out{}
+		gameChat, _ := g.groupChat(ctx, tx)
 		if action != "" {
 			var thread int64
 			var status string
@@ -526,18 +527,18 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 					}
 					return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text(msg), [][]uiButton{{btn("btn_back", fmt.Sprintf("battle:%d", no))}})}, nil
 				}
-				extra = append(extra, telegram.Out{Chat: g.Config.Chat, Thread: thread, Text: menus.Text("check_started", menus.Data{"No": no})})
+				extra = append(extra, telegram.Out{Chat: gameChat, Thread: thread, Text: menus.Text("check_started", menus.Data{"No": no})})
 			case "round":
 				row, err := g.nextRound(ctx, thread)
 				if err != nil {
 					return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("invalid"), [][]uiButton{{btn("btn_back", fmt.Sprintf("battle:%d", no))}})}, nil
 				}
-				extra = append(extra, telegram.Out{Chat: g.Config.Chat, Thread: thread, Text: menus.Text("round_started", menus.Data{"No": row.No, "Round": row.Round})})
+				extra = append(extra, telegram.Out{Chat: gameChat, Thread: thread, Text: menus.Text("round_started", menus.Data{"No": row.No, "Round": row.Round})})
 			case "close":
 				if err := g.closeRound(ctx, thread); err != nil {
 					return nil, err
 				}
-				extra = append(extra, telegram.Out{Chat: g.Config.Chat, Thread: thread, Text: menus.Text("round_closed")})
+				extra = append(extra, telegram.Out{Chat: gameChat, Thread: thread, Text: menus.Text("round_closed")})
 			}
 		}
 		out, err := g.battleDetail(ctx, tx, user, chat, edit, no)

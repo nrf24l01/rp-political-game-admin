@@ -97,13 +97,26 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, outs, ed
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "private", cmd, "routed")
 		return g.private(ctx, tx, m, outs)
 	}
-	if m.Chat != g.Config.Chat || m.Service {
-		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "foreign", "", "ignored")
+	if m.Service {
+		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "service", "", "ignored")
 		return nil
 	}
-	var events int64
-	if err := tx.QueryRow(ctx, `select events_thread from game where id=1`).Scan(&events); err != nil {
+	var chatID, events int64
+	if err := tx.QueryRow(ctx, `select tg_chat,events_thread from game where id=1`).Scan(&chatID, &events); err != nil {
 		return err
+	}
+	cmd := stripBotCommand(firstToken(m.Text))
+	if m.User == g.Config.Admin {
+		if cmd == "/reg" {
+			return g.registerGroup(ctx, tx, u, m, outs, true)
+		}
+		if cmd == "/bind_events" && (chatID == 0 || m.Chat == chatID) {
+			return g.registerGroup(ctx, tx, u, m, outs, false)
+		}
+	}
+	if m.Chat != chatID {
+		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "foreign", "", "ignored")
+		return nil
 	}
 	if strings.HasPrefix(strings.TrimSpace(m.Text), "/") {
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "group", firstToken(m.Text), "command")
@@ -179,6 +192,9 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 	}
 	isAdmin := m.User == g.Config.Admin
 	switch cmd {
+	case "/reg":
+		g.reply(outs, m, menus.Text("forbidden"))
+		return nil
 	case "/bind_events":
 		if !isAdmin {
 			g.reply(outs, m, menus.Text("bind_only_admin"))
@@ -345,7 +361,9 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			g.reply(outs, m, menus.Text("resolve_only"))
 			return nil
 		}
-		if m.Target == nil || m.Target.Chat != g.Config.Chat || m.Target.Thread != m.Thread {
+		var gameChat int64
+		_ = tx.QueryRow(ctx, `select tg_chat from game where id=1`).Scan(&gameChat)
+		if m.Target == nil || m.Target.Chat != gameChat || m.Target.Thread != m.Thread {
 			g.reply(outs, m, menus.Text("action_invalid"))
 			return nil
 		}
@@ -376,6 +394,67 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 }
 
 func u64(m telegram.Message) int64 { return m.ID }
+
+func stripBotCommand(cmd string) string {
+	if i := strings.Index(cmd, "@"); i >= 0 {
+		return cmd[:i]
+	}
+	return cmd
+}
+
+func (g *Game) groupChat(ctx context.Context, tx pgx.Tx) (int64, error) {
+	var chat int64
+	err := tx.QueryRow(ctx, `select tg_chat from game where id=1`).Scan(&chat)
+	return chat, err
+}
+
+// registerGroup registers the forum/group (and, when sent inside a topic, that
+// topic as the Events branch). Only the configured admin may call it.
+func (g *Game) registerGroup(ctx context.Context, tx pgx.Tx, u telegram.Update, m telegram.Message, outs *[]telegram.Out, viaReg bool) error {
+	if m.User != g.Config.Admin || m.Chat >= 0 {
+		g.reply(outs, m, menus.Text("forbidden"))
+		return nil
+	}
+	var oldChat, oldEvents int64
+	_ = tx.QueryRow(ctx, `select tg_chat,events_thread from game where id=1`).Scan(&oldChat, &oldEvents)
+	events := oldEvents
+	if m.Thread > 0 {
+		events = m.Thread
+	} else if oldChat != 0 && oldChat != m.Chat {
+		events = 0
+	}
+	if _, err := tx.Exec(ctx, `update game set tg_chat=$1,events_thread=$2,config_revision=config_revision+1 where id=1`, m.Chat, events); err != nil {
+		return err
+	}
+	if m.Thread > 0 {
+		_, _ = tx.Exec(ctx, `insert into thread_name(thread_id,title) values($1,$2) on conflict(thread_id) do update set title=excluded.title`, m.Thread, firstNonEmptyStr(m.Topic, "События"))
+	}
+	topic := m.Topic
+	if m.Thread > 0 && topic == "" {
+		topic = "События"
+	}
+	var text string
+	if viaReg {
+		text = menus.Text("registered_group", menus.Data{"Title": m.Title, "Topic": topic})
+	} else {
+		text = menus.Text("bound_events", menus.Data{"Title": m.Title, "Topic": topic})
+	}
+	g.reply(outs, m, text)
+	var dm int64
+	_ = tx.QueryRow(ctx, `select coalesce(admin_dm,0) from game where id=1`).Scan(&dm)
+	if dm != 0 && dm != m.Chat {
+		*outs = append(*outs, telegram.Out{Chat: dm, Text: text})
+	}
+	audit.Command(u.ID, m.Chat, m.Thread, m.User, m.ID, firstToken(m.Text), "applied", map[string]any{"group_registered": m.Chat, "events_thread": events})
+	return nil
+}
+
+func firstNonEmptyStr(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}
 
 func firstToken(text string) string {
 	fields := strings.Fields(text)
@@ -495,8 +574,10 @@ func (g *Game) appendPart(ctx context.Context, tx pgx.Tx, thread, msg, author in
 	if err := tx.QueryRow(ctx, `select coalesce(max(rev),0)+1 from battle_input where game_id=1 and thread_id=$1 and round_no=$2 and msg_id=$3`, thread, b.Round, msg).Scan(&rev); err != nil {
 		return err
 	}
+	var sourceChat int64
+	_ = tx.QueryRow(ctx, `select tg_chat from game where id=1`).Scan(&sourceChat)
 	_, err = tx.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,sent_at,edited_at,update_id,author_id)
-		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, thread, b.Round, msg, rev, g.Config.Chat, part, side, body, sent, edited, update, author)
+		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, thread, b.Round, msg, rev, sourceChat, part, side, body, sent, edited, update, author)
 	return err
 }
 
@@ -546,6 +627,9 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 			return err
 		}
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("assistant_added")})
+		return nil
+	case "/reg":
+		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("reg_private")})
 		return nil
 	case "/start", "/menu":
 		if isAdmin {

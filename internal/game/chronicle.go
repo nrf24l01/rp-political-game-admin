@@ -48,7 +48,7 @@ func (g *Game) Init(ctx context.Context) error {
 		}
 		if tag.RowsAffected() == 0 {
 			var match bool
-			if err = tx.QueryRow(ctx, `select tg_chat=$1 and admin_user=$2 and config->>'version'=$3 from game where id=1`, g.Config.Chat, g.Config.Admin, s.Version).Scan(&match); err != nil {
+			if err = tx.QueryRow(ctx, `select admin_user=$1 and config->>'version'=$2 from game where id=1`, g.Config.Admin, s.Version).Scan(&match); err != nil {
 				return err
 			}
 			if !match {
