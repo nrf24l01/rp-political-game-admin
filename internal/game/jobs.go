@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
+	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
@@ -110,12 +111,14 @@ func (g *Game) PublishOutbox(ctx context.Context) error {
 		if err = g.Bus.Publish(ctx, bus.Jobs, row.Subject, row.Event, row.Wire); err != nil {
 			metrics.OutboxPublishFailures.WithLabelValues(kindOfSubject(row.Subject)).Inc()
 			metrics.Error("nats", "publish")
+			audit.Outbox(row.Event, "", row.Subject, kindOfSubject(row.Subject), "deferred", 0)
 			slog.Warn("publish_deferred", "event", row.Event)
 			if err = q.Deferred(ctx, row.Event); err != nil {
 				return err
 			}
 			break
 		}
+		audit.Outbox(row.Event, "", row.Subject, kindOfSubject(row.Subject), "published", 0)
 		if err = q.Published(ctx, row.Event); err != nil {
 			return err
 		}
@@ -171,6 +174,8 @@ func (g *Game) current(ctx context.Context, tx pgx.Tx, r *Run) error {
 	return nil
 }
 func transition(ctx context.Context, tx pgx.Tx, r *Run, status, reason string) error {
+	audit.Job(r.Job.JobId, bus.Name[r.Job.Kind], status, reason, r.Attempt, r.Job.InputId, int(r.Generation), r.Failures,
+		r.Job.Expected.GetSnapshot(), r.Job.Expected.GetAccessRevision(), r.Job.Expected.GetConfigRevision(), r.Job.Expected.GetInputRevision())
 	if status == "failed" || status == "superseded" {
 		metrics.JobsTerminal.WithLabelValues(bus.Name[r.Job.Kind], status, reason).Inc()
 	}
@@ -241,6 +246,8 @@ func (g *Game) start(ctx context.Context, in *pb.Begin) *pb.ContextReply {
 			return err
 		}
 		_, err = tx.Exec(ctx, `update job set status='active',current_attempt=$2,last_stream=$3,last_sequence=$4,last_delivery=$5,updated_at=now() where id=$1`, in.JobId, r.Attempt, in.StreamName, in.StreamSequence, in.DeliveryNo)
+		audit.Job(r.Job.JobId, bus.Name[r.Job.Kind], "active", "", r.Attempt, r.Job.InputId, int(r.Generation), r.Failures,
+			r.Job.Expected.GetSnapshot(), r.Job.Expected.GetAccessRevision(), r.Job.Expected.GetConfigRevision(), r.Job.Expected.GetInputRevision())
 		out = &pb.ContextReply{Code: bus.OK, Scope: &pb.Scope{JobId: in.JobId, AttemptId: r.Attempt, Grant: g.grant(r)}, Bound: r.Job.Expected, InputJson: input, ExpiresAtUnixMs: r.Job.ExpiresAtUnixMs}
 		return err
 	})

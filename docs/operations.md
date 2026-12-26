@@ -52,7 +52,27 @@ Engine: модель и worker
 
 ## Логирование
 
-Логи — структурный JSON в stderr с полями `time`, `level`, `msg`, `role`, `version` и техническими атрибутами (`event`, `job`, `update`, `kind`, `code`, `cycle`). Уровень задаётся `LOG_LEVEL` (debug|info|warn|error).
+Логи — структурный JSON в stderr с полями `time`, `level`, `msg`, `role`, `version` и техническими атрибутами. Уровень задаётся `LOG_LEVEL` (debug|info|warn|error).
+
+Аудит-события для разбора инцидентов (пакет `internal/audit`):
+
+- `tg_update` — update_id, chat_id, thread_id, user_id, msg_id, kind, command, outcome;
+- `pub_revision` — msg_id, rev, seq, origin, author_id, game_day, event, update_id, полный `body` публичного поста;
+- `thread_buffer` — thread_id, msg_id, author_id, update_id, длина (без текста);
+- `job_state` — job_id, kind, status, code, attempt_id, input_id, generation, failures, snapshot, access_revision, config_revision, input_revision;
+- `outbox_publish` — event_id, subject, kind, result;
+- `extraction_applied` — msg_id, rev, generation, effects, unresolved, summary эффектов;
+- `projection_rebuild` — generation, head, sources, reason;
+- `battle_event` / `battle_input` — battle_no, round, thread_id, status, стороны, msg_id/rev/side/author (без текста тактик);
+- `restricted_note` — note_id, rev, event, countries, audience_count, start/end day, arbiter (без текста секрета/заметки);
+- `delivery` — job_id, mode, status, parts, tg_msg_ids;
+- `npc_slot` — local_day, cycle, country, status, job_id, generation;
+- `llm_stage` — role, stage, job_id, attempt_id, result, code, duration_ms, prompt_tokens, completion_tokens, cost_usd, tools;
+- `llm_cost` — stage, токены, cost_usd, source;
+- `llm_tool` — stage, tool, result, args_bytes (без аргументов);
+- `command` — служебные команды и их безопасные параметры.
+
+По этим ID можно извлечь из БД любую запись (`pub_revision`, `job`, `battle_input`, `restricted_note`, `delivery`, `npc_slot`, `effect_set`, `snapshot`) и восстановить ход событий. Тела секретов, заметок, тактик и черновиков в лог не попадают — они отсутствуют в строках `restricted_note`/`battle_input`/черновика, а в `internal/audit` передаются только метаданные.
 
 Правила:
 - не логируются тела сообщений, тексты секретов, черновики, аргументы инструментов, токены и DSN;

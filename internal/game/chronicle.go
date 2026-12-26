@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
+
 	"github.com/jackc/pgx/v5"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
+	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
-	"strings"
 	"time"
 )
 
@@ -144,6 +147,7 @@ func (g *Game) appendPost(ctx context.Context, tx pgx.Tx, p Post) error {
 		event = "void"
 	}
 	metrics.Messages.WithLabelValues(p.Origin, event).Inc()
+	audit.PublicPost(p.ID, rev+1, head, p.Origin, strconv.FormatInt(p.User, 10), p.Day, event, p.Body, p.Update)
 	if outOfOrder || rev > 0 {
 		return g.rebuild(ctx, tx, head)
 	}
@@ -184,6 +188,7 @@ func (g *Game) rebuild(ctx context.Context, tx pgx.Tx, head int64) error {
 	if err != nil {
 		return err
 	}
+	audit.Rebuild(gen, head, len(metas), "edit_or_void")
 	if len(metas) == 0 {
 		return publishSnapshot(ctx, tx, head, state)
 	}
@@ -246,6 +251,11 @@ func (g *Game) apply(ctx context.Context, tx pgx.Tx, r *Run, v *pb.PublicResult)
 	if partial {
 		metrics.ExtractPartial.Inc()
 	}
+	summary := make([]string, 0, len(x.Effects))
+	for _, e := range x.Effects {
+		summary = append(summary, e.Subject+"."+e.Key+"="+e.Op+":"+e.Value)
+	}
+	audit.Extraction(m.Msg, m.Rev, r.Generation, len(x.Effects), len(x.Unresolved), strings.Join(summary, "; "))
 	state.Blocked = state.Blocked || partial
 	_, err = tx.Exec(ctx, `insert into effect_set(game_id,msg_id,rev,generation,input_hash,bundle,effects,unresolved) values(1,$1,$2,$3,$4,$5,$6,$7)`, m.Msg, m.Rev, r.Generation, fmt.Sprintf("%x", sha256.Sum256([]byte(s.Text))), bus.Bundle, append([]domain.Effect{}, x.Effects...), append([]string{}, x.Unresolved...))
 	if err != nil {

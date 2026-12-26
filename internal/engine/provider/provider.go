@@ -15,6 +15,7 @@ import (
 
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/schema"
+	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 )
 
@@ -112,7 +113,11 @@ func (t *costTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp.Body = io.NopCloser(bytes.NewReader(raw))
 	var env usageEnvelope
 	if json.Unmarshal(raw, &env) == nil {
-		metrics.RecordCost(metrics.Stage(req.Context()), env.Usage.PromptTokens, env.Usage.CompletionTokens, env.Usage.Cost)
+		stage := metrics.Stage(req.Context())
+		metrics.RecordCost(stage, env.Usage.PromptTokens, env.Usage.CompletionTokens, env.Usage.Cost)
+		if env.Usage.Cost > 0 {
+			audit.Cost(stage, env.Usage.PromptTokens, env.Usage.CompletionTokens, env.Usage.Cost, "provider")
+		}
 	}
 	return resp, nil
 }

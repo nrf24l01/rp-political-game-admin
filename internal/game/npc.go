@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
+	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
@@ -167,6 +168,7 @@ func (g *Game) startSlots(ctx context.Context) {
 			if _, err := tx.Exec(ctx, `update npc_slot set job_id=$4 where game_id=1 and local_day=$1 and cycle=$2 and country_code=$3`, s.day, s.cycle, s.country, job.JobId); err != nil {
 				return err
 			}
+			audit.NPC(s.day, s.cycle, s.country, "scheduled", job.JobId, int(generation), "")
 		}
 		return nil
 	})
@@ -230,6 +232,7 @@ func (g *Game) publishPrepared(ctx context.Context) {
 			return err
 		}
 		claimed = true
+		audit.NPC(day, 0, country, "sending", jobID, 0, "")
 		return nil
 	})
 	if err != nil || !claimed {
@@ -250,11 +253,14 @@ func (g *Game) publishPrepared(ctx context.Context) {
 		} else {
 			metrics.Error("delivery", "rejected")
 		}
+		audit.Delivery(jobID, "npc", status, 1, nil)
 		_, _ = g.DB.Exec(ctx, `update delivery set status=$2 where job_id=$1`, jobID, status)
 		_, _ = g.DB.Exec(ctx, `update npc_slot set status=$2 where job_id=$1`, jobID, status)
 		_, _ = g.DB.Exec(ctx, `update job set status=$2,error_code=$3,updated_at=now() where id=$1`, jobID, jobStatus, status)
 		return
 	}
+	metrics.NPCPosts.WithLabelValues("sent").Inc()
+	audit.NPC("", 0, "", "published", jobID, 0, "")
 	err = g.transaction(ctx, func(tx pgx.Tx) error {
 		if err := g.appendPost(ctx, tx, Post{ID: msg.ID, Body: msg.Text, Origin: "npc", Sent: msg.Sent}); err != nil {
 			return err

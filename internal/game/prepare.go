@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
+	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
@@ -344,6 +345,7 @@ func (g *Game) finishDelivery(r *Run, status string, ids []int64) {
 		mode = "answer"
 	}
 	metrics.Deliveries.WithLabelValues(mode, status).Inc()
+	audit.Delivery(r.Job.JobId, mode, status, len(ids), ids)
 	switch status {
 	case "unknown":
 		metrics.Error("delivery", "unknown_delivery")

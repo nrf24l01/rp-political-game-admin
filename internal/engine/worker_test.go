@@ -24,8 +24,9 @@ const testAckWait = 300 * time.Millisecond
 // inspect the broker while a workflow or delivery is still outstanding.
 type mockGame struct {
 	*bus.Bus
-	requests *nats.Subscription
-	grantTTL time.Duration
+	requests        *nats.Subscription
+	grantTTL        time.Duration
+	deliveryTimeout time.Duration
 }
 
 func setupGame(t *testing.T) *mockGame {
@@ -35,7 +36,7 @@ func setupGame(t *testing.T) *mockGame {
 	sub, err := g.NC.SubscribeSync("game.v1.>")
 	testkit.Must(t, err)
 	testkit.Must(t, g.NC.Flush())
-	return &mockGame{Bus: g, requests: sub, grantTTL: time.Minute}
+	return &mockGame{Bus: g, requests: sub, grantTTL: time.Minute, deliveryTimeout: testAckWait / 3}
 }
 
 func (g *mockGame) start(t *testing.T, work Workflow) *bus.Bus {
@@ -43,7 +44,7 @@ func (g *mockGame) start(t *testing.T, work Workflow) *bus.Bus {
 	b := testkit.Connect(t, g.NC.ConnectedUrl(), "engine")
 	w := newWorker(b, work)
 	w.heartbeat = testAckWait / 6
-	w.deliveryTimeout = testAckWait / 3
+	w.deliveryTimeout = g.deliveryTimeout
 	w.retryBase = 40 * time.Millisecond
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -198,6 +199,7 @@ func TestT06LostDeliveryReply(t *testing.T) {
 			if tc.kind == bus.Battle {
 				// The draft grant expires during delivery. Status needs only IDs.
 				g.grantTTL = 200 * time.Millisecond
+				g.deliveryTimeout = time.Second
 			}
 			const private = `{"text":"private"}`
 			g.start(t, func(_ context.Context, k pb.Kind, _ *pb.ContextReply) (*pb.PublicResult, []byte, error) {

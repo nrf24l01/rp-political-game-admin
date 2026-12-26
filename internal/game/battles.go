@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
+	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
@@ -48,6 +49,7 @@ func (g *Game) registerThread(ctx context.Context, tx pgx.Tx, thread int64, part
 		return nil, err
 	}
 	metrics.BattleRounds.WithLabelValues("opened").Inc()
+	audit.Battle(no, 1, thread, "opened", "open", partyA, partyB, 0)
 	return g.battle(ctx, tx, thread)
 }
 
@@ -85,6 +87,9 @@ func (g *Game) appendBattleInput(ctx context.Context, tx pgx.Tx, thread, msg, us
 		on conflict(game_id,thread_id,round_no,source_chat,msg_id,rev,part_no) do update set body=excluded.body,edited_at=excluded.edited_at
 		where battle_input.edited_at is null or excluded.edited_at >= battle_input.edited_at`,
 		thread, b.Round, msg, rev, g.Config.Chat, side, body, sent, edited, update, user)
+	if err == nil {
+		audit.BattleInput(thread, int64(b.Round), msg, rev, user, side, edited != nil)
+	}
 	return err
 }
 
@@ -136,6 +141,7 @@ func (g *Game) freezeRound(ctx context.Context, tx pgx.Tx, thread int64) (*pb.Jo
 		return nil, err
 	}
 	metrics.BattleRounds.WithLabelValues("frozen").Inc()
+	audit.Battle(b.No, b.Round, thread, "frozen", "frozen", b.PartyA, b.PartyB, count)
 	var head, access, config int64
 	if err := tx.QueryRow(ctx, `select head,access_revision,config_revision from game where id=1`).Scan(&head, &access, &config); err != nil {
 		return nil, err
@@ -262,6 +268,7 @@ func (g *Game) closeRound(ctx context.Context, thread int64) error {
 		tag, err := tx.Exec(ctx, `update battle set status='closed',closed_at=now() where game_id=1 and thread_id=$1 and status='open'`, thread)
 		if err == nil && tag.RowsAffected() > 0 {
 			metrics.BattleRounds.WithLabelValues("closed").Inc()
+			audit.Battle(0, 0, thread, "closed", "closed", "", "", 0)
 		}
 		return err
 	})
@@ -279,8 +286,9 @@ func (g *Game) nextRound(ctx context.Context, thread int64) (*battleRow, error) 
 			return err
 		}
 		out, err = g.battle(ctx, tx, thread)
-		if err == nil {
+		if err == nil && out != nil {
 			metrics.BattleRounds.WithLabelValues("opened").Inc()
+			audit.Battle(out.No, out.Round, thread, "opened", "open", out.PartyA, out.PartyB, 0)
 		}
 		return err
 	})

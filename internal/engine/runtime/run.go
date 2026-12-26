@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/schema"
+	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/bundle"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
@@ -85,7 +86,7 @@ func Run(ctx context.Context, m Model, stage string, input any, tools []Tool, va
 	for iter := 0; iter < l.Iterations; iter++ {
 		start := time.Now()
 		out, err := m.Generate(runCtx, msgs, infos)
-		observeModel(stage, start, out, err)
+		observeModel(runCtx, stage, start, out, err)
 		if err != nil {
 			return nil, ErrTemporary
 		}
@@ -101,12 +102,14 @@ func Run(ctx context.Context, m Model, stage string, input any, tools []Tool, va
 				key := call.Function.Name + "\x00" + call.Function.Arguments
 				if cached, ok := seen[key]; ok {
 					metrics.LLMToolCalls.WithLabelValues(stage, call.Function.Name, "cached").Inc()
+					audit.Tool(stage, call.Function.Name, "cached", len(call.Function.Arguments))
 					msgs = append(msgs, schema.ToolMessage(string(cached), call.ID))
 					continue
 				}
 				calls++
 				if calls > l.Calls {
 					metrics.LLMToolCalls.WithLabelValues(stage, call.Function.Name, "limit").Inc()
+					audit.Tool(stage, call.Function.Name, "limit", len(call.Function.Arguments))
 					exhausted = true
 					msgs = append(msgs, schema.ToolMessage(`{"error":"limit"}`, call.ID))
 					continue
@@ -114,6 +117,7 @@ func Run(ctx context.Context, m Model, stage string, input any, tools []Tool, va
 				tool := find(tools, call.Function.Name)
 				if tool == nil {
 					metrics.LLMToolCalls.WithLabelValues(stage, call.Function.Name, "forbidden").Inc()
+					audit.Tool(stage, call.Function.Name, "forbidden", len(call.Function.Arguments))
 					return nil, ErrInvalid
 				}
 				result, err := tool.Call(runCtx, json.RawMessage(call.Function.Arguments))
@@ -121,16 +125,20 @@ func Run(ctx context.Context, m Model, stage string, input any, tools []Tool, va
 					switch {
 					case errors.Is(err, ErrInvalid):
 						metrics.LLMToolCalls.WithLabelValues(stage, call.Function.Name, "invalid_arguments").Inc()
+						audit.Tool(stage, call.Function.Name, "invalid_arguments", len(call.Function.Arguments))
 						result = []byte(`{"error":"invalid_arguments"}`)
 					case errors.Is(err, ErrStale):
 						metrics.LLMToolCalls.WithLabelValues(stage, call.Function.Name, "stale").Inc()
+						audit.Tool(stage, call.Function.Name, "stale", len(call.Function.Arguments))
 						return nil, ErrStale
 					default:
 						metrics.LLMToolCalls.WithLabelValues(stage, call.Function.Name, "error").Inc()
+						audit.Tool(stage, call.Function.Name, "error", len(call.Function.Arguments))
 						return nil, ErrTemporary
 					}
 				} else {
 					metrics.LLMToolCalls.WithLabelValues(stage, call.Function.Name, "ok").Inc()
+					audit.Tool(stage, call.Function.Name, "ok", len(call.Function.Arguments))
 				}
 				if len(result) > 256<<10 {
 					return nil, ErrInvalid
@@ -150,7 +158,7 @@ func Run(ctx context.Context, m Model, stage string, input any, tools []Tool, va
 	msgs = append(msgs, schema.UserMessage("Лимит инструментов исчерпан. Новые вызовы невозможны. Верни только итоговый JSON по выданной схеме, используя уже полученные данные."))
 	start := time.Now()
 	out, err := m.Generate(runCtx, msgs, nil)
-	observeModel(stage, start, out, err)
+	observeModel(runCtx, stage, start, out, err)
 	if err != nil {
 		return nil, ErrTemporary
 	}
@@ -180,7 +188,7 @@ func finalize(ctx context.Context, m Model, stage string, input any, msgs []*sch
 	repairMsgs := []*schema.Message{schema.SystemMessage(repair.System), schema.UserMessage(repair.User)}
 	start := time.Now()
 	fixed, err := m.Generate(ctx, repairMsgs, nil)
-	observeModel(stage, start, fixed, err)
+	observeModel(ctx, stage, start, fixed, err)
 	if err != nil {
 		metrics.LLMRepairs.WithLabelValues(stage, "error").Inc()
 		return nil, ErrTemporary
@@ -222,7 +230,7 @@ func RepairOnce(ctx context.Context, m Model, stage string, input any, previous,
 	repair.System = stageSystem(repair.System, stage)
 	start := time.Now()
 	out, err := m.Generate(runCtx, []*schema.Message{schema.SystemMessage(repair.System), schema.UserMessage(repair.User)}, nil)
-	observeModel(stage, start, out, err)
+	observeModel(runCtx, stage, start, out, err)
 	if err != nil {
 		metrics.LLMRepairs.WithLabelValues(stage, "error").Inc()
 		return nil, ErrTemporary
@@ -280,18 +288,24 @@ func find(tools []Tool, name string) *Tool {
 	return nil
 }
 
-func observeModel(stage string, start time.Time, out *schema.Message, err error) {
-	metrics.LLMDuration.WithLabelValues(stage).Observe(time.Since(start).Seconds())
+func observeModel(ctx context.Context, stage string, start time.Time, out *schema.Message, err error) {
+	elapsed := time.Since(start)
+	metrics.LLMDuration.WithLabelValues(stage).Observe(elapsed.Seconds())
+	jobID, attemptID := audit.JobIDs(ctx)
 	if err != nil {
 		metrics.LLMCalls.WithLabelValues(stage, "error").Inc()
+		audit.Stage(stage, jobID, attemptID, "error", "provider", elapsed.Milliseconds(), 0, 0, 0, 0)
 		return
 	}
 	metrics.LLMCalls.WithLabelValues(stage, "ok").Inc()
+	var prompt, completion int
 	if out != nil && out.ResponseMeta != nil && out.ResponseMeta.Usage != nil {
 		u := out.ResponseMeta.Usage
+		prompt, completion = u.PromptTokens, u.CompletionTokens
 		metrics.LLMTokens.WithLabelValues(stage, "prompt").Add(float64(u.PromptTokens))
 		metrics.LLMTokens.WithLabelValues(stage, "completion").Add(float64(u.CompletionTokens))
 	}
+	audit.Stage(stage, jobID, attemptID, "ok", "", elapsed.Milliseconds(), prompt, completion, 0, 0)
 }
 
 // Usage returns token counts for technical metrics only.

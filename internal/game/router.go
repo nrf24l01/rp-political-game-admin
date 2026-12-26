@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
+	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
@@ -60,6 +61,7 @@ func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 	}
 	if duplicate {
 		metrics.TelegramUpdates.WithLabelValues("duplicate").Inc()
+		audit.Update(u.ID, u.Chat, u.Thread, u.User, u.ID, "update", "", "duplicate")
 	} else {
 		metrics.TelegramUpdates.WithLabelValues("applied").Inc()
 	}
@@ -83,15 +85,20 @@ func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, outs, edits *[]telegram.Out) error {
 	m := u.Message
 	if u.CallbackID != "" {
+		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "callback", u.Callback, "callback")
 		return g.callback(ctx, tx, u, edits)
 	}
 	if m.Bot {
+		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "bot", "", "ignored")
 		return nil
 	}
 	if m.Private {
+		cmd := firstToken(m.Text)
+		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "private", cmd, "routed")
 		return g.private(ctx, tx, m, outs)
 	}
 	if m.Chat != g.Config.Chat || m.Service {
+		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "foreign", "", "ignored")
 		return nil
 	}
 	var events int64
@@ -99,6 +106,7 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, outs, ed
 		return err
 	}
 	if strings.HasPrefix(strings.TrimSpace(m.Text), "/") {
+		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "group", firstToken(m.Text), "command")
 		return g.groupCommand(ctx, tx, m, events, outs)
 	}
 	if m.Unsupported && m.Text == "" {
@@ -114,6 +122,7 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, outs, ed
 		if !m.Edited.IsZero() {
 			edited = &m.Edited
 		}
+		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "battle", "", "input")
 		if err := g.appendBattleInput(ctx, tx, m.Thread, m.ID, m.User, "", m.Text, sent, edited, u.ID); err != nil {
 			if errors.Is(err, context.Canceled) {
 				return err
@@ -128,6 +137,7 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, outs, ed
 		if m.User == g.Config.Admin {
 			origin = "admin"
 		}
+		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "events", "", "public_post")
 		return g.appendPost(ctx, tx, Post{ID: m.ID, User: m.User, Update: u.ID, Body: m.Text, Origin: origin, Sent: m.Sent, Edited: m.Edited})
 	}
 	if m.Thread <= 0 {
@@ -145,6 +155,7 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, outs, ed
 	if !m.Edited.IsZero() {
 		edited = &m.Edited
 	}
+	audit.Buffer(m.Thread, m.ID, m.User, "buffered", u.ID, len([]rune(m.Text)))
 	_, err := tx.Exec(ctx, `insert into thread_buffer(game_id,thread_id,msg_id,author_id,body,sent_at,edited_at,expires_at,update_id)
 		values(1,$1,$2,$3,$4,$5,$6,$7,$8)
 		on conflict(game_id,thread_id,msg_id) do update set body=excluded.body,edited_at=excluded.edited_at,update_id=excluded.update_id
@@ -360,6 +371,14 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 }
 
 func u64(m telegram.Message) int64 { return m.ID }
+
+func firstToken(text string) string {
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
 
 func (g *Game) addEvent(ctx context.Context, tx pgx.Tx, thread int64, m telegram.Message) {
 	_, _ = tx.Exec(ctx, `insert into thread_name(thread_id,title) values($1,$2) on conflict do nothing`, thread, m.Topic)
@@ -598,6 +617,7 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 			return err
 		}
 		metrics.CorrectionsApplied.Inc()
+		audit.Command(0, m.Chat, 0, m.User, m.ID, "/correct", "applied", map[string]any{"msg_id": msg, "rev": rev, "subject": fields[3], "key": fields[4], "value": fields[5]})
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("correction_saved", menus.Data{"Msg": msg, "Rev": rev})})
 		return nil
 	case "/import_preview", "/import_commit":
@@ -741,10 +761,12 @@ func (g *Game) createSecret(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 	if err := tx.QueryRow(ctx, `select game_day::text from game where id=1`).Scan(&day); err != nil {
 		return err
 	}
+	noteID := uuid.NewString()
 	if _, err := tx.Exec(ctx, `insert into restricted_note(game_id,id,rev,start_day,end_day,audience,country_scopes,body,parties)
-		values(1,$1,1,$2,$3,$4,$5,$6,$7)`, uuid.NewString(), day, end, aud, countries, body, countries); err != nil {
+		values(1,$1,1,$2,$3,$4,$5,$6,$7)`, noteID, day, end, aud, countries, body, countries); err != nil {
 		return err
 	}
+	audit.Secret(noteID, 1, "created", countries, len(aud), day, until, false)
 	_, _ = tx.Exec(ctx, `update game set access_revision=access_revision+1 where id=1`)
 	metrics.Secrets.WithLabelValues("created").Inc()
 	names := make([]string, 0, len(aud))
@@ -783,10 +805,12 @@ func (g *Game) createNote(ctx context.Context, tx pgx.Tx, m telegram.Message, ar
 		return err
 	}
 	body := strings.Join(args[1:], " ")
+	noteID := uuid.NewString()
 	if _, err := tx.Exec(ctx, `insert into restricted_note(game_id,id,rev,start_day,audience,country_scopes,body,parties,arbiter)
-		values(1,$1,1,$2,$3,$4,$5,$6,true)`, uuid.NewString(), day, []int64{g.Config.Admin}, []string{}, body, parties); err != nil {
+		values(1,$1,1,$2,$3,$4,$5,$6,true)`, noteID, day, []int64{g.Config.Admin}, []string{}, body, parties); err != nil {
 		return err
 	}
+	audit.Secret(noteID, 1, "note_created", parties, 1, day, "", true)
 	_, _ = tx.Exec(ctx, `update game set access_revision=access_revision+1 where id=1`)
 	*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("note_saved")})
 	return nil
@@ -836,6 +860,7 @@ func (g *Game) importCmd(ctx context.Context, tx pgx.Tx, cmd string, chat int64,
 		*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_preview", menus.Data{"New": fresh, "Duplicate": dup})})
 		return nil
 	}
+	audit.Command(0, chat, 0, g.Config.Admin, 0, cmd, "applied", map[string]any{"items": len(items)})
 	count := 0
 	for _, it := range items {
 		if err := g.appendPost(ctx, tx, Post{ID: it.MsgID, User: it.Author, Body: it.Text, Origin: "import", Sent: it.Date}); err != nil {

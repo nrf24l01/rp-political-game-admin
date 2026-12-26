@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	js "github.com/nats-io/nats.go/jetstream"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
+	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	"google.golang.org/protobuf/proto"
@@ -186,6 +187,7 @@ func (w *worker) process(ctx context.Context, begin *pb.Begin) bool {
 		return false
 	}
 	model, release := context.WithTimeout(run, 10*time.Minute)
+	model = audit.WithJob(model, job.JobId, begin.AttemptId)
 	public, private, err := w.work(model, job.Kind, reply)
 	release()
 	<-w.slots
@@ -227,7 +229,7 @@ func (w *worker) process(ctx context.Context, begin *pb.Begin) bool {
 	if public != nil || len(private) == 0 || proto.Size(d) > bus.MaxPayload {
 		return w.fail(ctx, begin, ErrInvalid)
 	}
-	return w.deliver(run, begin, subject, d)
+	return w.deliver(ctx, expiry, begin, subject, d)
 }
 
 func terminal(code pb.Code) bool {
@@ -280,9 +282,15 @@ func (w *worker) status(ctx context.Context, begin *pb.Begin, code pb.Code) pb.C
 	return code
 }
 
-func (w *worker) deliver(ctx context.Context, begin *pb.Begin, subject string, d *pb.Deliver) bool {
+func (w *worker) deliver(ctx context.Context, expiry time.Time, begin *pb.Begin, subject string, d *pb.Deliver) bool {
 	for range 2 {
-		code := w.receipt(ctx, w.deliveryTimeout, subject, d)
+		// Expiry forbids another draft transmission, but a send already in
+		// progress still needs an ID-only Status check with its own deadline.
+		timeout := min(w.deliveryTimeout, time.Until(expiry))
+		if timeout <= 0 {
+			return false
+		}
+		code := w.receipt(ctx, timeout, subject, d)
 		switch code {
 		case bus.OK:
 			return true
