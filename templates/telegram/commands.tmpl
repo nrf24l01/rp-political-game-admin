@@ -1,0 +1,43 @@
+{{define "admin_started"}}Вы ведущий. Доступные действия: состояние игры, бои, секреты, расписание.{{end}}
+{{define "player_start"}}Вы участник. Публичные события читаются в ветке «События», вопросы можно задать здесь командой /ask.{{end}}
+{{define "bound_events"}}Ветка «{{if .Topic}}{{.Topic}}{{else}}События{{end}}» в группе «{{.Title}}» привязана.{{end}}
+{{define "ask_hint"}}Задайте вопрос в личной переписке с ботом.{{end}}
+{{define "ask_queued"}}Вопрос принят, ответ придёт в эту ветку.{{end}}
+{{define "battle_registered"}}B{{.No}} · {{if .PartyA}}{{.PartyA}}{{else}}сторона A{{end}} и {{if .PartyB}}{{.PartyB}}{{else}}сторона B{{end}} · раунд {{.Round}}{{end}}
+{{define "battle_bound"}}Ветка привязана к бою B{{.No}} · раунд {{.Round}}.{{end}}
+{{define "check_started"}}Расчёт B{{.No}} начат.{{end}}
+{{define "check_no_inputs"}}Для этого раунда нет доступных вводных{{end}}
+{{define "input_saved"}}Вводная сохранена.{{end}}
+{{define "round_started"}}Открыт раунд {{.Round}} боя B{{.No}}.{{end}}
+{{define "round_closed"}}Ветка боя закрыта.{{end}}
+{{define "secret_saved"}}Секрет сохранён. Аудитория: {{.Audience}}.{{if .Until}} Срок до {{.Until}}.{{else}} Бессрочно.{{end}}{{end}}
+{{define "secret_private"}}Команды /secret и /note работают только в личной переписке с ботом.{{end}}
+{{define "voided"}}Событие E{{.Msg}} отменено в истории.{{end}}
+{{define "status_line"}}E{{.Msg}}.{{.Rev}} · {{.State}}{{if .Changes}} · {{.Changes}} изменений{{end}}{{end}}
+{{define "status_saved"}}Сохранено{{end}}
+{{define "status_pending"}}Требуется разбор фрагмента{{end}}
+{{define "action_invalid"}}Действие недоступно или устарело.{{end}}
+{{define "menu_state"}}Состояние игры. День {{.Day}}. Голова {{.Head}}, готово {{.Ready}}. Ошибок: {{.Errors}}.{{end}}
+{{define "menu_battles"}}Бои:{{range .Battles}}
+B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{else}}
+боёв нет{{end}}{{end}}
+{{define "menu_secrets"}}Секретов в базе: {{.Count}}. Тексты видны только назначенной аудитории.{{end}}
+{{define "menu_schedule"}}Расписание: {{.Cycles}}, {{.TZ}}. Автопостинг: {{if .Enabled}}включён{{else}}выключен{{end}}.{{end}}
+{{define "reconcile_ok"}}Публикация сверена и учтена один раз.{{end}}
+{{define "import_preview"}}Выгрузка: новых {{.New}}, повторных {{.Duplicate}}.{{end}}
+{{define "import_done"}}Импортировано сообщений: {{.Count}}.{{end}}
+{{define "import_empty"}}Выгрузка не найдена.{{end}}
+{{define "bind_only_admin"}}Привязывать ветку может только ведущий.{{end}}
+{{define "need_reply"}}Ответьте этой командой на нужное сообщение.{{end}}
+{{define "resolve_only"}}Запускать расчёт может только ведущий.{{end}}
+{{define "battle_bound_needed"}}Сначала привяжите ветку командой /battle.{{end}}
+{{define "note_saved"}}Уточнение сохранено для раунда.{{end}}
+{{define "btn_state"}}Состояние игры{{end}}
+{{define "btn_battles"}}Бои{{end}}
+{{define "btn_secrets"}}Секреты{{end}}
+{{define "btn_schedule"}}Расписание{{end}}
+{{define "assistant_added"}}Помощник назначен. Он сможет вносить согласованные секреты и видеть только назначенные записи.{{end}}
+{{define "date_set"}}Игровой день: {{.Day}}.{{end}}
+{{define "country_assigned"}}Страна {{.Code}} передана игроку. Расписание для неё отключено.{{end}}
+{{define "country_paused"}}Публикации страны {{.Code}} приостановлены.{{end}}
+{{define "country_resumed"}}Публикации страны {{.Code}} возобновлены.{{end}}

@@ -1,0 +1,79 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"time"
+
+	"github.com/nrf24l01/rp-political-game-admin/internal/app"
+	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
+	"github.com/nrf24l01/rp-political-game-admin/internal/game"
+	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
+	"github.com/nrf24l01/rp-political-game-admin/internal/store"
+)
+
+func main() { app.Run("game", run) }
+
+func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)) error {
+	cfg, err := game.LoadConfig()
+	if err != nil {
+		return err
+	}
+	p, err := store.Open(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	g := game.New(p, b, cfg)
+	if err := g.Init(ctx); err != nil {
+		return err
+	}
+	client := telegram.New(app.Env("TELEGRAM_BASE_URL", "https://api.telegram.org"), os.Getenv("TELEGRAM_BOT_TOKEN"))
+	g.Messenger = client
+	ready(func(c context.Context) bool { return p.Ping(c) == nil })
+
+	errs := make(chan error, 2)
+	go func() { errs <- g.Serve(ctx) }()
+	go func() {
+		errs <- client.Poll(ctx, func(c context.Context, u telegram.Update) error {
+			if err := g.Handle(c, u); err != nil {
+				slog.Warn("update_deferred", "update", u.ID)
+				return err
+			}
+			return nil
+		})
+	}()
+	go background(ctx, g)
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-errs:
+		if err == nil || errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return err
+	}
+}
+
+func background(ctx context.Context, g *game.Game) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	npc := time.NewTicker(5 * time.Second)
+	defer npc.Stop()
+	clean := time.NewTicker(time.Minute)
+	defer clean.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			_ = g.PublishOutbox(ctx)
+		case <-npc.C:
+			g.TickNPC(ctx)
+		case <-clean.C:
+			g.Cleanup(ctx)
+		}
+	}
+}

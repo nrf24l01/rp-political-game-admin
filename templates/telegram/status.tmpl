@@ -1,0 +1,27 @@
+{{define "status_done"}}Разобрано{{end}}
+{{define "status_partial"}}Сохранено, часть сведений требует разбора{{end}}
+{{define "alert_failed"}}Задание не выполнено. Код: {{.Reason}}.{{end}}
+{{define "alert_stale"}}Вводные изменились. Повторный запуск доступен через /resolve.{{end}}
+{{define "answer"}}{{.Text}}
+{{if .Refs}}
+Источники: {{join .Refs ", "}}{{end}}{{end}}
+{{define "battle"}}{{.Report.Summary}}
+{{range .Report.Sides}}
+Сторона {{.Side}}.
+Выполнено: {{if .Achieved}}{{join .Achieved "; "}}{{else}}нет подтверждённых пунктов{{end}}.
+Не выполнено: {{if .Failed}}{{join .Failed "; "}}{{else}}нет данных{{end}}.
+Прорывы: {{if .Breakthrough}}{{join .Breakthrough "; "}}{{else}}не подтверждены{{end}}.
+Потери:
+{{range .Losses}}· {{.Pool}} ({{.Category}}, {{.Unit}}): {{if .Min}}{{.Min}}..{{.Max}}{{else}}неизвестно{{end}} — {{.Basis}}
+{{else}}· сведений о потерях нет
+{{end}}{{end}}
+Ущерб объектам:
+{{range .Report.Damage}}· {{.Asset}} ({{.Owner}}): {{.State}}
+{{else}}· сведений об ущербе нет
+{{end}}
+Изменения контроля:
+{{range .Report.Changes}}· {{.Region}}: {{.Before}} → {{.After}}
+{{else}}· изменений нет
+{{end}}
+Ограничения: {{if .Report.Caveats}}{{join .Report.Caveats "; "}}{{else}}нет{{end}}
+{{end}}

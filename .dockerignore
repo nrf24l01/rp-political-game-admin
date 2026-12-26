@@ -1,0 +1,12 @@
+# Only Go sources and their embedded assets belong in the build context.
+**
+!go.mod
+!go.sum
+!cmd/
+!contracts/
+!internal/
+!templates/
+**/*_test.go
+**/.env*
+**/*.key
+**/*.pem

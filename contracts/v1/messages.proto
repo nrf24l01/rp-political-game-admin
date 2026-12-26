@@ -1,0 +1,138 @@
+syntax = "proto3";
+package world1936.v1;
+option go_package = "github.com/nrf24l01/rp-political-game-admin/contracts/v1;worldv1";
+
+// NATS subjects and ACK rules are specified in section 10.
+// All int64 Telegram identifiers and credentials stay in Game.
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+  KIND_EXTRACT = 1;
+  KIND_NPC = 2;
+  KIND_BATTLE = 3;
+  KIND_ANSWER = 4;
+}
+enum Code {
+  CODE_UNSPECIFIED = 0;
+  CODE_OK = 1;
+  CODE_RETRY = 2;
+  CODE_STALE = 3;
+  CODE_DONE = 4;
+  CODE_UNKNOWN_DELIVERY = 5;
+  CODE_REJECTED = 6;
+  CODE_IN_FLIGHT = 7;
+}
+message Versions {
+  uint64 snapshot = 1;
+  uint64 access_revision = 2;
+  uint64 input_revision = 3;
+  uint64 config_revision = 4;
+}
+// Persistent. No question text, telegram payload, tool result, secret, draft or grant.
+message Job {
+  string job_id = 1;
+  string game_id = 2;
+  Kind kind = 3;
+  Versions expected = 4;
+  string input_id = 5;
+  int64 expires_at_unix_ms = 6;
+  string bundle_version = 7;
+}
+// Core NATS only. delivery_no comes from JetStream metadata, never the model.
+message Begin {
+  string job_id = 1;
+  string attempt_id = 2;
+  uint64 delivery_no = 3;
+  string stream_name = 4;
+  uint64 stream_sequence = 5;
+  Job job = 6;
+}
+message Scope {
+  string job_id = 1;
+  string attempt_id = 2;
+  bytes grant = 3;
+}
+message ContextReply {
+  Code code = 1;
+  Scope scope = 2;
+  Versions bound = 3;
+  bytes input_json = 4;
+  int64 expires_at_unix_ms = 5;
+}
+message Read {
+  Scope scope = 1;
+  oneof query {
+    State state = 2;
+    Search search = 3;
+    Sources sources = 4;
+    Plans plans = 5;
+    Battles battles = 6;
+    MapQuery geography = 7;
+    RestrictedChoice restrictions = 8;
+  }
+}
+message State { repeated string subjects = 1; repeated string keys = 2; }
+message Search { string query = 1; repeated string entities = 2; optional string cursor = 3; }
+message Sources { repeated string ids = 1; }
+message Plans {}
+message Battles { repeated string parties = 1; optional string region = 2; }
+message MapQuery { repeated string places = 1; }
+message RestrictedChoice {} // private backend operation, no LLM tool
+message ReadReply {
+  Code code = 1;
+  uint64 snapshot = 2;
+  bytes page_json = 3;
+}
+// Only these public workflow results may enter the results stream.
+message PublicResult {
+  string result_id = 1;
+  string job_id = 2;
+  string attempt_id = 3;
+  Versions bound = 4;
+  string bundle_version = 5;
+  oneof result {
+    Extraction extraction = 6;
+    PublicPost npc = 7;
+  }
+}
+message Extraction {
+  repeated Effect effects = 1;
+  repeated string unresolved = 2;
+}
+message Effect {
+  string subject = 1;
+  string key = 2;
+  string op = 3;
+  string value = 4;
+  string quote = 5;
+  optional string at = 6;
+}
+message PublicPost {
+  string text = 1;
+  repeated string refs = 2;
+  string thread = 3;
+  string action = 4;
+  string kind = 5;
+  optional string cause_ref = 6;
+  repeated Requirement requires = 7;
+}
+message Requirement { string subject = 1; string key = 2; string value = 3; }
+// Ephemeral request/reply only. Routing and formatting are controlled by Game.
+message Deliver {
+  Scope scope = 1;
+  Versions bound = 2;
+  oneof payload {
+    bytes battle_json = 3;
+    bytes answer_json = 4;
+  }
+}
+message Receipt {
+  Code code = 1;
+  string job_id = 2;
+  string attempt_id = 3;
+}
+message Status { string job_id = 1; string attempt_id = 2; }
+message Fail {
+  string job_id = 1;
+  string attempt_id = 2;
+  string reason_code = 3; // allowlist, never raw exception text
+}
