@@ -14,7 +14,7 @@
 | 07 | Уникальная фраза секрета вне публичных путей | `TestSection00` (маркеры в JetStream), `TestSecretsNeverEnterPublicTools` |
 | 08 | Отзыв/смена доступа во время расчёта | `TestRevocationInvalidatesAttempt08` |
 | 09 | Предложение — не договор; пост 11:00 виден в 11:05 | `TestWorldSharedOffer09`, `TestScheduleSixteen` |
-| 10 | NPC: причина смены курса, повтор, досрочное завершение | `internal/engine/workflows_test.go`, `internal/domain` (requires/cause) |
+| 10 | NPC: причина смены курса, повтор, досрочное завершение | `internal/engine/workflows/workflows_test.go`, `internal/domain` (requires/cause) |
 | 11 | Повтор update и импорта — одна версия/операция | `TestRevisions11`, `TestT05RebuildOrder` |
 | 12 | Исправление старой численности и отсутствие отрицательного остатка | `TestWorldReplayLosses11And12`, `TestT05RebuildOrder` |
 | 13 | 120 потерь при 100 человеках отклонены | `TestBattleRejectsExcessLosses13` |

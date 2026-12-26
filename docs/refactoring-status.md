@@ -32,7 +32,7 @@
 | R09 | да | `TestFrozenRoundDoesNotConfirmSaved`, `TestDeliveryIntentRecordsOutcome`, `TestSection00` |
 | R10 | да | `TestPrivateFirstWordDoesNotEnterLogs`, `TestSecretsNeverEnterPublicTools`, smoke-маркеры |
 | R11 | да | `pending → sending → sent/rejected/unknown`, повтор без слепой отправки |
-| R12 | да | `TestScheduleSixteen`, `TestNPCSlotIdempotent`, `TestAssignCancelsPreparedSlots` |
+| R12 | да | `internal/game/unit_test.go::TestScheduleSixteen`, `internal/game/battles_test.go::TestNPCSlotIdempotent`, `TestAssignCancelsPreparedSlots` |
 | R13 | да | smoke: остановка провайдера → `/ready` 503 → восстановление 200; отказы БД/NATS/401/429 |
 | R14 | да | `make verify`, `make docker-verify` |
 | R15 | механизм | `deploy/pin-release.sh` + release-PR по digest; до первого релиза `compose.yaml` использует `latest` как bootstrap (нет прав `write:packages` в этой среде) |
