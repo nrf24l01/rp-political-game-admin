@@ -8,6 +8,8 @@ telegram:
   bot_token: ""
   base_url: https://api.telegram.org
   reactions: false
+  # Only for an isolated HTTP mock in tests. Never enable in production.
+  allow_insecure_base_url: false
 
 game:
   timezone: Europe/Moscow

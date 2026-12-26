@@ -58,7 +58,7 @@ func ForGame(f *File) (Game, error) {
 		return c, &Error{Code: "config.invalid", Field: "telegram.base_url", Hint: "an absolute http(s) URL"}
 	}
 	local := u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"
-	if u.Scheme != "https" && !local {
+	if u.Scheme != "https" && !local && !f.Telegram.AllowInsecureBaseURL {
 		return c, &Error{Code: "config.invalid", Field: "telegram.base_url", Hint: "HTTPS is required except for a local test endpoint"}
 	}
 	c = Game{

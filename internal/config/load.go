@@ -32,10 +32,11 @@ func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 func (d Duration) Std() time.Duration { return time.Duration(d) }
 
 type Telegram struct {
-	AdminUserID int64  `yaml:"admin_user_id"`
-	BotToken    Secret `yaml:"bot_token"`
-	BaseURL     string `yaml:"base_url"`
-	Reactions   bool   `yaml:"reactions"`
+	AdminUserID          int64  `yaml:"admin_user_id"`
+	BotToken             Secret `yaml:"bot_token"`
+	BaseURL              string `yaml:"base_url"`
+	Reactions            bool   `yaml:"reactions"`
+	AllowInsecureBaseURL bool   `yaml:"allow_insecure_base_url"`
 	// GameChatID is no longer used. It is detected only to emit a migration hint.
 	GameChatID int64 `yaml:"game_chat_id"`
 }
