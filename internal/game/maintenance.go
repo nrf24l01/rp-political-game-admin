@@ -10,6 +10,7 @@ func (g *Game) TickNPC(ctx context.Context) { g.tickNPC(ctx) }
 
 // Cleanup performs retention and reconciliation without calling AI or Telegram.
 func (g *Game) Cleanup(ctx context.Context) {
+	g.sweepIntents(ctx)
 	_, _ = g.DB.Exec(ctx, `delete from thread_buffer where expires_at<=now()`)
 	if tag, err := g.DB.Exec(ctx, `delete from question_input where expires_at<=now()`); err == nil && tag.RowsAffected() > 0 {
 		metrics.Questions.WithLabelValues("expired").Add(float64(tag.RowsAffected()))

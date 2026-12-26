@@ -191,6 +191,9 @@ func background(ctx context.Context, g *game.Game) {
 			if err := g.PublishOutbox(ctx); err != nil {
 				metrics.Error("nats", "publish")
 			}
+			if err := g.DeliverPending(ctx); err != nil {
+				metrics.Error("db", "internal")
+			}
 		case <-npc.C:
 			g.TickNPC(ctx)
 		case <-clean.C:
