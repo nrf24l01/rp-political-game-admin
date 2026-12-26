@@ -172,3 +172,18 @@ func TestExecCallsOutsidePostgres(t *testing.T) {
 }
 
 var _ = ast.File{}
+
+// TestTelegramDTOConfinement allows Bot API DTOs only in the wire adapter and
+// the root inbound adapter; operation packages must use narrow ports.
+func TestTelegramDTOConfinement(t *testing.T) {
+	for _, p := range packages(t) {
+		if len(forbidden(p.imports, module+"internal/telegram")) == 0 {
+			continue
+		}
+		allowed := p.path == "internal/game" || strings.HasPrefix(p.path, "internal/telegram") ||
+			p.path == "cmd" || strings.HasPrefix(p.path, "cmd/")
+		if !allowed {
+			t.Errorf("%s imports Telegram DTOs", strings.TrimPrefix(p.name, module))
+		}
+	}
+}
