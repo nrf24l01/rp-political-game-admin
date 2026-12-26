@@ -40,6 +40,17 @@
     "AG8": ["agreement8", "AG8", "портовые сборы"],
     "ES": ["Испания", "ES"],
     "PT": ["Португалия", "PT"],
+    "PL": ["Польша", "PL"],
+    "CN": ["Китай", "CN"],
+    "AU": ["Австралия", "AU"],
+    "CA": ["Канада", "CA"],
+    "BR": ["Бразилия", "BR"],
+    "AR": ["Аргентина", "AR"],
+    "NL": ["Нидерланды", "NL"],
+    "BE": ["Бельгия", "BE"],
+    "TR": ["Турция", "TR"],
+    "IR": ["Иран", "IR"],
+    "MX": ["Мексика", "MX"],
     "GB": ["Британия", "Великобритания", "GB"],
     "DE": ["Германия", "DE"],
     "JP": ["Япония", "JP"]
@@ -49,8 +60,10 @@
     {"subject": "G", "key": "control", "value": "B", "since": "1936-05-01", "ref": "SC.G", "quote": "Сценарий: город G контролирует сторона B."},
     {"subject": "M", "key": "control", "value": "B", "since": "1936-05-01", "ref": "SC.M", "quote": "Сценарий: мост M контролирует сторона B."},
     {"subject": "unit42", "key": "personnel", "value": "100", "unit": "people", "since": "1936-05-01", "ref": "SC.unit42", "quote": "Сценарий: в unit42 сто человек."},
+    {"subject": "factory9", "key": "state", "value": "operational", "since": "1936-05-01", "ref": "SC.factory9", "quote": "Сценарий: завод 9 работает в обычном режиме."},
     {"subject": "GB.cabinet", "key": "prime_minister", "value": "GB.reed", "since": "1936-01-01", "ref": "SC.GB", "quote": "Сценарий: премьер-министр Британии Артур Рид."},
     {"subject": "ES.ports", "key": "stage", "value": "preparation", "since": "1936-05-20", "ref": "SC.ES", "quote": "Сценарий: программа обновления портов на стадии подготовки."},
+    {"subject": "ES.ports", "key": "promised_by", "value": "1936-09-01", "since": "1936-05-20", "ref": "SC.ports", "quote": "Сценарий: программа обновления портов, срок завершения — 1936-09-01."},
     {"subject": "AG8", "key": "parties", "value": "ES,PT", "since": "1936-05-20", "ref": "SC.AG8", "quote": "Сценарий: Испания и Португалия обсуждают портовые сборы."}
   ]
 }

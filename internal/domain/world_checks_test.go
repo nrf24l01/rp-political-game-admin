@@ -1,10 +1,16 @@
-//go:build geocontract
-
-// These checks describe the stricter historical-catalogue contract. They are
-// kept outside the default suite because data/geography-macau.json is not part
-// of the distribution; run them with:
+// These checks describe the historical-catalogue contract. They run in the
+// default suite: the catalogue fixture lives in data/geography-macau.json, so
+// there is no reason to hide the contract behind a build tag.
 //
-//	go test -tags geocontract ./internal/domain
+// The contract they pin:
+//   - every country of the scenario resolves from its title to its code;
+//   - a scenario rejects duplicates, an empty profile, a negative player,
+//     unknown neighbours, blank sources/aliases and overlapping facts;
+//   - a catalogue entry carries a link, a valid period, a known kind and no
+//     collision with the scenario;
+//   - evidence is grounded in the quote it cites, one loss belongs to one
+//     episode, a backdated statement never rewrites the present, and a person
+//     keeps one stable ID.
 package domain
 
 import (

@@ -75,9 +75,11 @@ func distinct(d *json.Decoder, depth int) bool {
 	}
 	return err == nil
 }
-func Validate(name string, data []byte) error {
-	s := compiled[name]
-	if s == nil || len(data) > 900<<10 || !utf8.Valid(data) {
+
+// shape rejects duplicate object keys, trailing data and invalid UTF-8 before a
+// document is decoded: encoding/json silently merges duplicate keys.
+func shape(data []byte) error {
+	if !utf8.Valid(data) {
 		return ErrInvalid
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -85,6 +87,16 @@ func Validate(name string, data []byte) error {
 		return ErrInvalid
 	}
 	if _, err := dec.Token(); err != io.EOF {
+		return ErrInvalid
+	}
+	return nil
+}
+func Validate(name string, data []byte) error {
+	s := compiled[name]
+	if s == nil || len(data) > 900<<10 {
+		return ErrInvalid
+	}
+	if shape(data) != nil {
 		return ErrInvalid
 	}
 	obj, err := js.UnmarshalJSON(bytes.NewReader(data))

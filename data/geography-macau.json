@@ -1,0 +1,16 @@
+{
+  "version": "geography-macau-training-v1",
+  "fictional": true,
+  "notice": "Учебная запись каталога: период, границы и объекты условны. Источник — правила каталога, а не историческое исследование; запись не описывает реальные события.",
+  "places": [
+    {
+      "id": "MACAU",
+      "names": ["Макао", "macau"],
+      "from": "1936-01-01",
+      "until": "1936-12-31",
+      "source": "https://github.com/nrf24l01/rp-political-game-admin/blob/main/docs/geography.md",
+      "kind": "port",
+      "facilities": ["причал"]
+    }
+  ]
+}
