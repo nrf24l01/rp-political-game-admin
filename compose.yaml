@@ -40,9 +40,7 @@ services:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
 
   game:
-    build:
-      context: .
-      target: game
+    image: ${GAME_IMAGE:-ghcr.io/nrf24l01/rp-political-game-admin/game:latest}
     restart: unless-stopped
     networks: [database, bus, providers]
     depends_on:
@@ -71,9 +69,7 @@ services:
     healthcheck: *app-health
 
   engine:
-    build:
-      context: .
-      target: engine
+    image: ${ENGINE_IMAGE:-ghcr.io/nrf24l01/rp-political-game-admin/engine:latest}
     restart: unless-stopped
     networks: [bus, providers]
     depends_on:

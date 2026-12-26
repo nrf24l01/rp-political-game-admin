@@ -46,8 +46,12 @@ func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)
 		return err
 	}
 	ready(func(c context.Context) bool {
-		_, err := b.Consumers[bus.Extract].Info(c)
-		return err == nil
+		for _, kind := range bus.Kinds {
+			if _, err := b.Consumers[kind].Info(c); err != nil {
+				return false
+			}
+		}
+		return true
 	})
 	return engine.Run(ctx, b, (&engine.Service{Model: model, Bus: b}).Workflow)
 }

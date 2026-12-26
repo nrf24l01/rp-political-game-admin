@@ -40,7 +40,13 @@ func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)
 	metrics.RegisterProjectStats(g.ProjectStats)
 	client := telegram.New(cfg.BaseURL, os.Getenv("TELEGRAM_BOT_TOKEN"))
 	g.Messenger = client
-	ready(func(c context.Context) bool { return p.Ping(c) == nil })
+	ready(func(c context.Context) bool {
+		if p.Ping(c) != nil {
+			return false
+		}
+		var one int
+		return p.QueryRow(c, `select 1 from game where id=1`).Scan(&one) == nil
+	})
 
 	errs := make(chan error, 2)
 	go func() { errs <- g.Serve(ctx) }()

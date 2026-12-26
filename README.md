@@ -9,7 +9,7 @@ git clone https://github.com/nrf24l01/rp-political-game-admin.git
 cd rp-political-game-admin
 cp config.yml.example config.yml
 vim config.yml
-docker compose up -d --build
+docker compose up -d
 ```
 
 `config.yml` добавлен в `.gitignore` и в образ не вшивается — она монтируется в контейнеры. Токены и ключи остаются только у вас на сервере. `config.yml.example` — шаблон для копирования.
@@ -25,7 +25,7 @@ docker compose up -d --build
 
 Никаких `.env` и `export` не требуется. PostgreSQL/NATS поднимаются с локальными внутренними дефолтами и не публикуют порты; для смены их паролей можно отредактировать `compose.yaml` или экспортировать переменные окружения.
 
-Для локального теста без реального Telegram/LLM: `TEST_MODE=true docker compose up -d --build` (используется тестовый контур без внешней сети).
+Обычный `compose.yaml` скачивает готовые образы из GHCR (`ghcr.io/nrf24l01/rp-political-game-admin/game:latest` и `engine:latest`) — сборка не нужна. Для разработки из исходников используйте `docker compose -f compose.dev.yaml up -d --build`. Для локального теста без реального Telegram/LLM: `TEST_MODE=true docker compose -f compose.dev.yaml up -d --build` (используется тестовый контур без внешней сети). Для отката/фиксации версии задайте `GAME_IMAGE`/`ENGINE_IMAGE` с тегом коммита.
 
 Порты наружу не публикуются. Healthcheck: внутри контейнеров `GET http://127.0.0.1:8000/ping`.
 
