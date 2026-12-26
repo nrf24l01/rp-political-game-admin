@@ -19,7 +19,7 @@ import (
 func main() {
 	cfg, err := game.LoadConfig()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "invalid_config")
+		fmt.Fprintln(os.Stderr, "config_error:", err)
 		os.Exit(1)
 	}
 	app.Run("game", cfg.LogLevel, func(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)) error {

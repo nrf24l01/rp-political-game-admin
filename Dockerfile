@@ -11,15 +11,16 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM alpine:3.23@sha256:85fe1e81d6758c208f3e1eed4338a1997e19d4be002d4dd32d3100c9a8c010a0 AS runtime
 WORKDIR /app
-RUN apk add --no-cache ca-certificates tzdata curl \
+RUN apk add --no-cache ca-certificates tzdata curl su-exec \
     && addgroup -S app && adduser -S -G app -H app
-USER app
+COPY --chown=root:root deploy/entrypoint.sh /usr/local/bin/rp1936-entrypoint
+RUN chmod 0755 /usr/local/bin/rp1936-entrypoint
 EXPOSE 8000
 
 FROM runtime AS game
 COPY --from=build /out/game /app/game
-ENTRYPOINT ["/app/game"]
+ENTRYPOINT ["/usr/local/bin/rp1936-entrypoint", "/app/game"]
 
 FROM runtime AS engine
 COPY --from=build /out/engine /app/engine
-ENTRYPOINT ["/app/engine"]
+ENTRYPOINT ["/usr/local/bin/rp1936-entrypoint", "/app/engine"]

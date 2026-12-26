@@ -5,6 +5,17 @@
 - `config.yml` (монтируется в `/app/config.yml`, путь можно переопределить `CONFIG_PATH`) — все настройки приложения: Telegram ID/base_url/reactions, часовой пояс, путь сценария, циклы/шаг/окно/буфер, LLM endpoint/model/timeout/reasoning_effort/тарифы/deadlines, уровень логов.
 - Переменные окружения (без `.env`-файла, передаются через `export`/оркестратор) — только deploy-параметры и секреты: `POSTGRES_*`, `DATABASE_URL`, `NATS_URL` и `NATS_*_USER/PASSWORD`, `TELEGRAM_BOT_TOKEN`, `LLM_API_KEY`, `TEST_MODE`, `GAME_IMAGE`/`ENGINE_IMAGE`. Для локального `compose.yaml` без переменных действуют тестовые дефолты.
 
+## Конфигурация контейнеров
+
+Перед первым запуском обязательно создайте локальный файл конфигурации:
+
+```bash
+cp config.yml.example config.yml
+vim config.yml
+```
+
+`config.yml` в `.gitignore` и не входит в образ. Entrypoint читает его (в том числе с правами `600`), копирует в `/run/rp1936/config.yml` с владельцем `app` и запускает процесс уже от пользователя `app`. Если файла нет или YAML неверен, сервис завершается с понятным `config_error: ...`, а не общим `invalid_config`.
+
 ## Запуск
 `docker compose up -d --build`. Четыре сервиса: game, engine, postgres, nats. Данные — в отдельных томах `postgres-data` и `jetstream-data`. Game применяет миграции Goose под advisory lock до polling.
 

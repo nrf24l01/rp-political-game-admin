@@ -18,7 +18,7 @@ import (
 func main() {
 	cfg, err := config.Load()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "invalid_config")
+		fmt.Fprintln(os.Stderr, "config_error:", err)
 		os.Exit(1)
 	}
 	app.Run("engine", cfg.Logging.Level, func(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)) error {

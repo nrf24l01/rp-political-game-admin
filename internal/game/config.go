@@ -51,7 +51,10 @@ func LoadConfig() (Config, error) {
 
 	id, key, _ := strings.Cut(token, ":")
 	c.BotID, _ = strconv.ParseInt(id, 10, 64)
-	if c.Admin <= 0 || c.BotID <= 0 || key == "" {
+	if c.BotID <= 0 || key == "" {
+		return c, errors.New("missing_telegram_bot_token (set telegram.bot_token in config.yml or TELEGRAM_BOT_TOKEN)")
+	}
+	if c.Admin <= 0 {
 		return c, invalid
 	}
 	return c, nil

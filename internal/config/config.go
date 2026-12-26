@@ -89,13 +89,19 @@ func LoadFrom(path string) (File, error) {
 	var f File
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return f, err
+		if errors.Is(err, os.ErrNotExist) {
+			return f, errors.New("config_file_not_found:" + path)
+		}
+		if errors.Is(err, os.ErrPermission) {
+			return f, errors.New("config_file_permission_denied:" + path)
+		}
+		return f, errors.New("config_file_unreadable:" + path)
 	}
 	if len(raw) > 1<<20 {
 		return f, errors.New("config_too_large")
 	}
 	if err := yaml.Unmarshal(raw, &f); err != nil {
-		return f, err
+		return f, errors.New("invalid_yaml_config (check indentation and copy config.yml.example)")
 	}
 	if f.NPC.Countries != nil {
 		for i, c := range f.NPC.Countries {
