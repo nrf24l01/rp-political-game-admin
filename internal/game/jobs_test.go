@@ -27,7 +27,10 @@ func TestT01T02Outbox(t *testing.T) {
 	testkit.Must(t, tx.Commit(ctx))
 	s := testkit.Server(t)
 	b := testkit.Connect(t, s.ClientURL(), "game")
-	g := New(p, b, Config{})
+	g, err := New(p, b, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	// T01: the origin and outbox survive an unavailable broker.
 	b.NC.Close()
 	_ = g.PublishOutbox(ctx) // deferred, not lost

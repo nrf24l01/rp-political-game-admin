@@ -1,14 +1,25 @@
-# Only Go sources and their embedded assets belong in the build context.
+# Only build inputs belong in the context. Runtime secrets, local configuration,
+# databases, dumps and tools are never available to a build.
 **
 !go.mod
 !go.sum
+!Makefile
 !cmd/
 !contracts/
 !internal/
-!templates/
-**/*_test.go
+!deploy/
+!tests/
+!data/
+!config.yml.example
+**/*_test.go.bak
 **/.env*
 **/*.key
 **/*.pem
+**/*.dump
 
-!deploy/entrypoint.sh
+# Everything below is outside the allow-list above.
+data/import.json
+data/local/
+config.yml
+config.dev.yml
+config.local.yml

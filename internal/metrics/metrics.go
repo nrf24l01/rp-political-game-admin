@@ -24,6 +24,9 @@ var (
 	TelegramUpdates = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rp_admin_telegram_updates_total", Help: "Telegram updates by outcome.",
 	}, []string{"result"})
+	TelegramIntents = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rp_admin_telegram_intents_total", Help: "Recoverable reply intents by outcome.",
+	}, []string{"result"})
 	Messages = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rp_admin_messages_total", Help: "Public revisions recorded by origin and event.",
 	}, []string{"origin", "event"})
@@ -127,7 +130,7 @@ var (
 func init() {
 	Registry.MustRegister(
 		BuildInfo,
-		TelegramUpdates, Messages, JobsEnqueued, JobsTerminal, Deliveries, NPCPosts,
+		TelegramUpdates, TelegramIntents, Messages, JobsEnqueued, JobsTerminal, Deliveries, NPCPosts,
 		BattleRounds, Secrets, Questions, QuestionLatency, ImportMessages,
 		OutboxPublishFailures, NATSEvents, ExtractPartial, CorrectionsApplied,
 		LLMCalls, LLMDuration, LLMTokens, LLMRepairs, LLMToolCalls, LLMFailures,

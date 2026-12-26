@@ -15,7 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
-	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
+	"github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
 	"github.com/nrf24l01/rp-political-game-admin/internal/testkit"
 	"google.golang.org/protobuf/proto"
 )
@@ -38,15 +38,19 @@ func (f *fakeMessenger) Send(_ context.Context, out telegram.Out) (telegram.Mess
 	return telegram.Message{ID: int64(1000 + len(f.sent)), Chat: out.Chat, Thread: out.Thread, Text: out.Text, Sent: time.Now()}, nil
 }
 func (f *fakeMessenger) React(context.Context, int64, int64, string) error { return nil }
+func (f *fakeMessenger) Ack(context.Context, string) error                 { return nil }
 
 func setup(t *testing.T) (*Game, *bus.Bus) {
 	t.Helper()
 	p, _ := testkit.Database(t)
 	s := testkit.Server(t)
 	b := testkit.Connect(t, s.ClientURL(), "game")
-	g := New(p, b, Config{Admin: 900, Chat: -100, BotID: 42, TZ: "UTC", Cycles: []string{"11:00", "19:00"}, Step: 5 * time.Minute, Window: 15 * time.Minute, Buffer: 48 * time.Hour, Scenario: "../../data/scenario.json"})
+	g, err := New(p, b, Config{Admin: 900, BotID: 42, TZ: "UTC", Cycles: []string{"11:00", "19:00"}, Step: 5 * time.Minute, Window: 15 * time.Minute, Buffer: 48 * time.Hour, Scenario: "../../data/scenario.json"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	testkit.Must(t, g.Init(t.Context()))
-	_, err := p.Exec(t.Context(), `update game set events_thread=10, admin_dm=900 where id=1`)
+	_, err = p.Exec(t.Context(), `update game set tg_chat=-100, events_thread=10, admin_dm=900 where id=1`)
 	testkit.Must(t, err)
 	g.Messenger = &fakeMessenger{}
 	return g, b

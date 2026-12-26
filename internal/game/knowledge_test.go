@@ -28,7 +28,10 @@ func knowledgeDB(t *testing.T, kind pb.Kind, country string) knowledgeFixture {
 	t.Helper()
 	ctx := t.Context()
 	db, _ := testkit.Database(t)
-	g := New(db, nil, Config{Scenario: "../../data/scenario.json", TZ: "UTC", Chat: -99234567, Admin: 99234568})
+	g, err := New(db, nil, Config{Scenario: "../../data/scenario.json", TZ: "UTC", Admin: 99234568})
+	if err != nil {
+		t.Fatal(err)
+	}
 	testkit.Must(t, g.Init(ctx))
 	tx, err := db.Begin(ctx)
 	testkit.Must(t, err)

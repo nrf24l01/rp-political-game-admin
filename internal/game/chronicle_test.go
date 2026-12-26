@@ -13,7 +13,10 @@ import (
 func TestRevisions11(t *testing.T) {
 	ctx := t.Context()
 	p, _ := testkit.Database(t)
-	g := New(p, nil, Config{Admin: 1, Chat: -1, TZ: "UTC", Scenario: "../../data/scenario.json"})
+	g, err := New(p, nil, Config{Admin: 1, TZ: "UTC", Scenario: "../../data/scenario.json"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	testkit.Must(t, g.Init(ctx))
 	testkit.Must(t, g.Init(ctx))
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {

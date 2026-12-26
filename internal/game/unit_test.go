@@ -6,7 +6,7 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
+	"github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
 )
 
 func TestScheduleSixteen(t *testing.T) {

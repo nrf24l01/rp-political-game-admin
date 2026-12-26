@@ -42,7 +42,7 @@ func (g *Game) Init(ctx context.Context) error {
 	g.Hooks = Hooks{Prepare: g.prepare, Apply: g.apply, Current: g.check, Read: g.tool, Reserve: g.reserve, Notify: g.notify}
 	return g.transaction(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `insert into game(id,tg_chat,events_thread,admin_user,tz,game_day,config)
-   values(1,$1,0,$2,$3,$4,$5) on conflict(id) do nothing`, g.Config.Chat, g.Config.Admin, g.Config.TZ, s.Day, map[string]string{"version": s.Version})
+   values(1,0,0,$1,$2,$3,$4) on conflict(id) do nothing`, g.Config.Admin, g.Config.TZ, s.Day, map[string]string{"version": s.Version})
 		if err != nil {
 			return err
 		}

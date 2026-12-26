@@ -1,4 +1,4 @@
-//go:build integration || e2e || live
+//go:build integration || e2e || live || upgrade
 
 // Package testkit creates fresh PostgreSQL schemas and real file-backed JetStream servers.
 package testkit
@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
-	"github.com/nrf24l01/rp-political-game-admin/internal/store"
+	"github.com/nrf24l01/rp-political-game-admin/internal/postgres"
 	"os"
 	"testing"
 	"time"
@@ -35,7 +35,7 @@ func Database(t *testing.T) (*pgxpool.Pool, string) {
 		}
 	})
 	dsn := base + "&search_path=" + schema
-	db, err := store.Open(ctx, dsn)
+	db, err := postgres.Open(ctx, dsn)
 	Must(t, err)
 	t.Cleanup(db.Close)
 	return db, dsn

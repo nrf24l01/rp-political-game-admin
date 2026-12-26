@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,42 +15,51 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
-	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
-	menus "github.com/nrf24l01/rp-political-game-admin/templates/telegram"
+	"github.com/nrf24l01/rp-political-game-admin/internal/postgres"
+	"github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
+	"github.com/nrf24l01/rp-political-game-admin/internal/telegram/handlers"
+	menus "github.com/nrf24l01/rp-political-game-admin/internal/telegram/views"
 )
 
 // Handle processes one Telegram update inside a single game-locked transaction.
-// User text is never interpreted as an authorization token.
+// User text is never interpreted as an authorization token. Replies are recorded
+// as delivery intents in that transaction and sent only after commit.
 func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 	if g.Messenger == nil {
 		return errors.New("messenger_missing")
 	}
-	// The private delivery channel is verified before battles are enabled.
-	if m := u.Message; m.Private && !m.Bot && m.User == g.Config.Admin && strings.HasPrefix(strings.TrimSpace(m.Text), "/start") {
-		var seen bool
-		if err := g.DB.QueryRow(ctx, `select exists(select 1 from tg_seen where bot_id=$1 and update_id=$2)`, g.Config.BotID, u.ID).Scan(&seen); err == nil && !seen {
-			if _, err := g.Messenger.Send(ctx, telegram.Out{Chat: m.Chat, Text: menus.Text("admin_started")}); err != nil {
-				return err
-			}
-		}
-	}
 	metrics.TelegramUpdates.WithLabelValues("received").Inc()
-	var outs []telegram.Out
-	var edits []telegram.Out
+	// A local import file is read before the game lock, never inside it.
+	var imp *importFile
+	var impErr error
+	if isImportCommand(u.Message.Text, u.Message.Private) {
+		imp, impErr = g.readImport()
+	}
+	var outs, edits []telegram.Out
 	duplicate := false
 	err := g.transaction(ctx, func(tx pgx.Tx) error {
 		outs = nil
 		edits = nil
-		tag, err := tx.Exec(ctx, `insert into tg_seen(bot_id,update_id) values($1,$2) on conflict do nothing`, g.Config.BotID, u.ID)
+		fresh, err := g.repo.MarkSeen(ctx, tx, g.Config.BotID, u.ID)
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() == 0 {
+		if !fresh {
 			duplicate = true
 			return nil
 		}
-		return g.route(ctx, tx, u, &outs, &edits)
+		if err := g.route(ctx, tx, u, imp, impErr, &outs, &edits); err != nil {
+			return err
+		}
+		items := make([]postgres.Intent, 0, len(outs)+len(edits))
+		for _, out := range outs {
+			items = append(items, postgres.Intent{Chat: out.Chat, Thread: out.Thread, ReplyTo: out.Reply, Edit: out.Edit, Body: out.Text})
+		}
+		for _, out := range edits {
+			items = append(items, postgres.Intent{Chat: out.Chat, Thread: out.Thread, ReplyTo: out.Reply, Edit: out.Edit, Body: out.Text})
+		}
+		return g.repo.AddIntents(ctx, tx, g.Config.BotID, u.ID, items)
 	})
 	if err != nil {
 		metrics.TelegramUpdates.WithLabelValues("error").Inc()
@@ -65,27 +72,26 @@ func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 	} else {
 		metrics.TelegramUpdates.WithLabelValues("applied").Inc()
 	}
-	for _, out := range outs {
-		if _, err := g.Messenger.Send(ctx, out); err != nil {
-			if errors.Is(err, telegram.ErrRejected) {
-				continue
-			}
-			return err
+	// A callback is always answered, even when the action was refused, so the
+	// client spinner stops. This is not a game action.
+	if u.CallbackID != "" {
+		if err := g.Messenger.Ack(ctx, u.CallbackID); err != nil {
+			metrics.Error("telegram", "unknown")
 		}
 	}
-	for _, e := range edits {
-		_, _ = g.Messenger.Send(ctx, e)
-	}
-	if len(edits) == 0 && false {
-		_ = outs
+	// Sending happens outside the transaction. A transport failure is recorded
+	// as an intent outcome and never replays the game action.
+	if err := g.deliverUpdate(ctx, u.ID); err != nil {
+		metrics.Error("db", "internal")
+		return err
 	}
 	return nil
 }
 
-func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, outs, edits *[]telegram.Out) error {
+func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, imp *importFile, impErr error, outs, edits *[]telegram.Out) error {
 	m := u.Message
 	if u.CallbackID != "" {
-		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "callback", u.Callback, "callback")
+		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "callback", "callback", "callback")
 		return g.callback(ctx, tx, u, edits)
 	}
 	if m.Bot {
@@ -93,18 +99,18 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, outs, ed
 		return nil
 	}
 	if m.Private {
-		cmd := firstToken(m.Text)
-		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "private", cmd, "routed")
-		return g.private(ctx, tx, m, outs)
+		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "private", commandName(m.Text), "routed")
+		return g.private(ctx, tx, m, imp, impErr, outs)
 	}
 	if m.Service {
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "service", "", "ignored")
 		return nil
 	}
-	var chatID, events int64
-	if err := tx.QueryRow(ctx, `select tg_chat,events_thread from game where id=1`).Scan(&chatID, &events); err != nil {
+	st, err := g.repo.State(ctx, tx)
+	if err != nil {
 		return err
 	}
+	chatID, events := st.Chat, st.Events
 	cmd := stripBotCommand(firstToken(m.Text))
 	if m.User == g.Config.Admin {
 		if cmd == "/reg" {
@@ -119,7 +125,7 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, outs, ed
 		return nil
 	}
 	if strings.HasPrefix(strings.TrimSpace(m.Text), "/") {
-		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "group", firstToken(m.Text), "command")
+		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "group", commandName(m.Text), "command")
 		return g.groupCommand(ctx, tx, m, events, outs)
 	}
 	if m.Unsupported && m.Text == "" {
@@ -129,21 +135,29 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, outs, ed
 		return nil
 	}
 	// A registered battle accepts inputs only while its round is open.
-	if _, err := g.battle(ctx, tx, m.Thread); err == nil {
+	battle, battleErr := g.battle(ctx, tx, m.Thread)
+	if battleErr != nil && !errors.Is(battleErr, pgx.ErrNoRows) {
+		// A database failure is not "no battle": never index this text as an event.
+		return battleErr
+	}
+	if battleErr == nil {
 		sent := m.Sent
 		var edited *time.Time
 		if !m.Edited.IsZero() {
 			edited = &m.Edited
 		}
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "battle", "", "input")
-		if err := g.appendBattleInput(ctx, tx, m.Thread, m.ID, m.User, "", m.Text, sent, edited, u.ID); err != nil {
-			if errors.Is(err, context.Canceled) {
-				return err
-			}
-			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Text: menus.Text("input_saved")})
+		err := g.appendBattleInput(ctx, tx, m.Thread, m.ID, m.User, "", m.Text, sent, edited, u.ID)
+		switch {
+		case err == nil:
 			return nil
+		case errors.Is(err, ErrRoundFrozen):
+			// A frozen round is a user-visible state, not a successful save.
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Text: menus.Text("round_frozen", menus.Data{"Round": battle.Round})})
+			return nil
+		default:
+			return err
 		}
-		return nil
 	}
 	if m.Thread == events && events != 0 {
 		origin := "player"
@@ -156,8 +170,8 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, outs, ed
 	if m.Thread <= 0 {
 		return nil
 	}
-	var excluded bool
-	if err := tx.QueryRow(ctx, `select exists(select 1 from excluded_thread where thread_id=$1)`, m.Thread).Scan(&excluded); err != nil {
+	excluded, err := g.repo.IsExcludedThread(ctx, tx, m.Thread)
+	if err != nil {
 		return err
 	}
 	if excluded || g.Config.Buffer == 0 {
@@ -169,12 +183,7 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, outs, ed
 		edited = &m.Edited
 	}
 	audit.Buffer(m.Thread, m.ID, m.User, "buffered", u.ID, len([]rune(m.Text)))
-	_, err := tx.Exec(ctx, `insert into thread_buffer(game_id,thread_id,msg_id,author_id,body,sent_at,edited_at,expires_at,update_id)
-		values(1,$1,$2,$3,$4,$5,$6,$7,$8)
-		on conflict(game_id,thread_id,msg_id) do update set body=excluded.body,edited_at=excluded.edited_at,update_id=excluded.update_id
-		where thread_buffer.edited_at is null or excluded.edited_at >= thread_buffer.edited_at`,
-		m.Thread, m.ID, m.User, m.Text, m.Sent, edited, expires, u.ID)
-	return err
+	return g.repo.PutBuffer(ctx, tx, m.Thread, m.ID, m.User, m.Text, m.Sent, edited, expires, u.ID)
 }
 
 func (g *Game) reply(out *[]telegram.Out, m telegram.Message, text string) {
@@ -200,16 +209,14 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			g.reply(outs, m, menus.Text("bind_only_admin"))
 			return nil
 		}
-		var title, topic string
-		_ = tx.QueryRow(ctx, `select coalesce((select title from thread_name where thread_id=$1),'')`, m.Thread).Scan(&topic)
-		title = m.Title
-		if _, err := tx.Exec(ctx, `update game set events_thread=$1,config_revision=config_revision+1 where id=1`, m.Thread); err != nil {
+		topic, _ := g.repo.ThreadTitle(ctx, tx, m.Thread)
+		title := m.Title
+		if err := g.repo.SetEventsThread(ctx, tx, m.Thread); err != nil {
 			return err
 		}
 		g.reply(outs, m, menus.Text("bound_events", menus.Data{"Topic": topic, "Title": title}))
-		var dm int64
-		if err := tx.QueryRow(ctx, `select coalesce(admin_dm,0) from game where id=1`).Scan(&dm); err == nil && dm != 0 {
-			*outs = append(*outs, telegram.Out{Chat: dm, Text: menus.Text("bound_events", menus.Data{"Topic": topic, "Title": title})})
+		if st, err := g.repo.State(ctx, tx); err == nil && st.AdminDM != 0 {
+			*outs = append(*outs, telegram.Out{Chat: st.AdminDM, Text: menus.Text("bound_events", menus.Data{"Topic": topic, "Title": title})})
 		}
 		g.addEvent(ctx, tx, events, m)
 		return nil
@@ -218,17 +225,15 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			g.reply(outs, m, menus.Text("need_reply"))
 			return nil
 		}
-		var rev int
-		var changes int
-		if err := tx.QueryRow(ctx, `select coalesce(max(rev),0) from pub_revision where game_id=1 and msg_id=$1`, m.Reply).Scan(&rev); err != nil {
+		rev, err := g.repo.LastRevision(ctx, tx, m.Reply)
+		if err != nil {
 			return err
 		}
 		if rev == 0 {
 			g.reply(outs, m, menus.Text("status_saved"))
 			return nil
 		}
-		var unresolved int
-		_ = tx.QueryRow(ctx, `select coalesce(jsonb_array_length(effects),0),coalesce(jsonb_array_length(unresolved),0) from effect_set where game_id=1 and msg_id=$1 and rev=$2 order by generation desc limit 1`, m.Reply, rev).Scan(&changes, &unresolved)
+		changes, unresolved, _ := g.repo.EffectCounts(ctx, tx, m.Reply, rev)
 		state := "status_saved"
 		if changes > 0 {
 			state = "status_done"
@@ -239,7 +244,7 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 		g.reply(outs, m, menus.Text("status_line", menus.Data{"Msg": m.Reply, "Rev": rev, "State": menus.Text(state), "Changes": changes}))
 		return nil
 	case "/ask":
-		if m.Chat == g.Config.Chat && m.Thread == events {
+		if m.Thread == events && events != 0 {
 			g.reply(outs, m, menus.Text("ask_hint"))
 			return nil
 		}
@@ -299,9 +304,8 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			}
 			if _, err := g.freezeRound(ctx, tx, m.Thread); err != nil {
 				if err.Error() == "no_inputs" {
-					var dm int64
-					if e := tx.QueryRow(ctx, `select coalesce(admin_dm,0) from game where id=1`).Scan(&dm); e == nil && dm != 0 {
-						*outs = append(*outs, telegram.Out{Chat: dm, Text: menus.Text("check_no_inputs")})
+					if st, e := g.repo.State(ctx, tx); e == nil && st.AdminDM != 0 {
+						*outs = append(*outs, telegram.Out{Chat: st.AdminDM, Text: menus.Text("check_no_inputs")})
 					}
 					return nil
 				}
@@ -361,9 +365,11 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			g.reply(outs, m, menus.Text("resolve_only"))
 			return nil
 		}
-		var gameChat int64
-		_ = tx.QueryRow(ctx, `select tg_chat from game where id=1`).Scan(&gameChat)
-		if m.Target == nil || m.Target.Chat != gameChat || m.Target.Thread != m.Thread {
+		bound, err := g.repo.State(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if m.Target == nil || m.Target.Chat != bound.Chat || m.Target.Thread != m.Thread {
 			g.reply(outs, m, menus.Text("action_invalid"))
 			return nil
 		}
@@ -373,16 +379,9 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 		if err := g.appendPost(ctx, tx, Post{ID: target.ID, Body: target.Text, Origin: origin, Sent: target.Sent, Day: ""}); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `update delivery set status='sent',sent_at=now()
-			where status in ('sending','unknown') and public_text=$1 and job_id in (
-				select j.id from job j join npc_slot s on s.job_id=j.id
-				where (j.meta->>'Thread')::bigint=$2)`, target.Text, m.Thread); err != nil {
+		if err := g.repo.ReconcileSent(ctx, tx, target.Text, m.Thread); err != nil {
 			return err
 		}
-		_, _ = tx.Exec(ctx, `update npc_slot set status='sent' where job_id in (
-			select job_id from delivery where status='sent' and public_text=$1)`, target.Text)
-		_, _ = tx.Exec(ctx, `update job set status='done',updated_at=now() where id in (
-			select job_id from delivery where status='sent' and public_text=$1)`, target.Text)
 		g.reply(outs, m, menus.Text("reconcile_ok"))
 		return nil
 	case "/secret", "/note":
@@ -395,17 +394,11 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 
 func u64(m telegram.Message) int64 { return m.ID }
 
-func stripBotCommand(cmd string) string {
-	if i := strings.Index(cmd, "@"); i >= 0 {
-		return cmd[:i]
-	}
-	return cmd
-}
+func stripBotCommand(cmd string) string { return handlers.StripBotSuffix(cmd) }
 
 func (g *Game) groupChat(ctx context.Context, tx pgx.Tx) (int64, error) {
-	var chat int64
-	err := tx.QueryRow(ctx, `select tg_chat from game where id=1`).Scan(&chat)
-	return chat, err
+	st, err := g.repo.State(ctx, tx)
+	return st.Chat, err
 }
 
 // registerGroup registers the forum/group (and, when sent inside a topic, that
@@ -415,19 +408,22 @@ func (g *Game) registerGroup(ctx context.Context, tx pgx.Tx, u telegram.Update, 
 		g.reply(outs, m, menus.Text("forbidden"))
 		return nil
 	}
-	var oldChat, oldEvents int64
-	_ = tx.QueryRow(ctx, `select tg_chat,events_thread from game where id=1`).Scan(&oldChat, &oldEvents)
+	old, err := g.repo.State(ctx, tx)
+	if err != nil {
+		return err
+	}
+	oldChat, oldEvents := old.Chat, old.Events
 	events := oldEvents
 	if m.Thread > 0 {
 		events = m.Thread
 	} else if oldChat != 0 && oldChat != m.Chat {
 		events = 0
 	}
-	if _, err := tx.Exec(ctx, `update game set tg_chat=$1,events_thread=$2,config_revision=config_revision+1 where id=1`, m.Chat, events); err != nil {
+	if err := g.repo.BindGroup(ctx, tx, m.Chat, events); err != nil {
 		return err
 	}
 	if m.Thread > 0 {
-		_, _ = tx.Exec(ctx, `insert into thread_name(thread_id,title) values($1,$2) on conflict(thread_id) do update set title=excluded.title`, m.Thread, firstNonEmptyStr(m.Topic, "События"))
+		_ = g.repo.PutThreadName(ctx, tx, m.Thread, firstNonEmptyStr(m.Topic, "События"), true)
 	}
 	topic := m.Topic
 	if m.Thread > 0 && topic == "" {
@@ -440,12 +436,11 @@ func (g *Game) registerGroup(ctx context.Context, tx pgx.Tx, u telegram.Update, 
 		text = menus.Text("bound_events", menus.Data{"Title": m.Title, "Topic": topic})
 	}
 	g.reply(outs, m, text)
-	var dm int64
-	_ = tx.QueryRow(ctx, `select coalesce(admin_dm,0) from game where id=1`).Scan(&dm)
+	dm, _ := g.repo.AdminDMLookup(ctx, tx)
 	if dm != 0 && dm != m.Chat {
 		*outs = append(*outs, telegram.Out{Chat: dm, Text: text})
 	}
-	audit.Command(u.ID, m.Chat, m.Thread, m.User, m.ID, firstToken(m.Text), "applied", map[string]any{"group_registered": m.Chat, "events_thread": events})
+	audit.Command(u.ID, m.Chat, m.Thread, m.User, m.ID, commandName(m.Text), "applied", map[string]any{"group_registered": m.Chat, "events_thread": events})
 	return nil
 }
 
@@ -456,49 +451,27 @@ func firstNonEmptyStr(v, def string) string {
 	return v
 }
 
-func firstToken(text string) string {
-	fields := strings.Fields(text)
-	if len(fields) == 0 {
-		return ""
-	}
-	return fields[0]
-}
+func firstToken(text string) string { return handlers.FirstToken(text) }
+
+func commandName(text string) string { return handlers.CommandName(text) }
 
 func (g *Game) addEvent(ctx context.Context, tx pgx.Tx, thread int64, m telegram.Message) {
-	_, _ = tx.Exec(ctx, `insert into thread_name(thread_id,title) values($1,$2) on conflict do nothing`, thread, m.Topic)
+	_ = g.repo.PutThreadName(ctx, tx, thread, m.Topic, false)
 }
 
 func (g *Game) moveBuffer(ctx context.Context, tx pgx.Tx, thread int64) error {
-	rows, err := tx.Query(ctx, `select msg_id,author_id,body,sent_at,coalesce(edited_at,sent_at),update_id from thread_buffer
-		where game_id=1 and thread_id=$1 and expires_at>now() order by sent_at,msg_id`, thread)
+	items, err := g.repo.BufferedMessages(ctx, tx, thread)
 	if err != nil {
 		return err
 	}
-	type row struct {
-		msg, author, update int64
-		body                string
-		sent, edited        time.Time
-	}
-	var items []row
-	for rows.Next() {
-		var r row
-		if err := rows.Scan(&r.msg, &r.author, &r.body, &r.sent, &r.edited, &r.update); err != nil {
-			rows.Close()
-			return err
-		}
-		items = append(items, r)
-	}
-	rows.Close()
 	for _, r := range items {
-		parts := splitSides(r.body)
-		for i, p := range parts {
-			if err := g.appendPart(ctx, tx, thread, r.msg, r.author, p.side, p.text, r.sent, r.edited, r.update, i); err != nil {
+		for i, p := range splitSides(r.Body) {
+			if err := g.appendPart(ctx, tx, thread, r.Msg, r.Author, p.side, p.text, r.Sent, r.Edited, r.Update, i); err != nil {
 				return err
 			}
 		}
 	}
-	_, err = tx.Exec(ctx, `delete from thread_buffer where game_id=1 and thread_id=$1 and expires_at>now()`, thread)
-	return err
+	return g.repo.DeleteBuffered(ctx, tx, thread)
 }
 
 type sidePart struct{ side, text string }
@@ -548,17 +521,15 @@ func splitSides(body string) []sidePart {
 }
 
 func (g *Game) appendPart(ctx context.Context, tx pgx.Tx, thread, msg, author int64, side, body string, sent, edited time.Time, update int64, part int) error {
-	// Insert with explicit part number; appendBattleInput uses part 0.
 	b, err := g.battle(ctx, tx, thread)
 	if err != nil {
 		return err
 	}
 	if b.Status != "open" {
-		return errors.New("round_frozen")
+		return ErrRoundFrozen
 	}
 	if side == "" {
-		var code string
-		if err := tx.QueryRow(ctx, `select code from country where game_id=1 and player_id=$1 limit 1`, author).Scan(&code); err == nil {
+		if code, err := g.repo.InputAuthorCountry(ctx, tx, author); err == nil {
 			switch code {
 			case b.PartyA:
 				side = "A"
@@ -570,35 +541,35 @@ func (g *Game) appendPart(ctx context.Context, tx pgx.Tx, thread, msg, author in
 	if side == "" {
 		side = "unknown"
 	}
-	var rev int64
-	if err := tx.QueryRow(ctx, `select coalesce(max(rev),0)+1 from battle_input where game_id=1 and thread_id=$1 and round_no=$2 and msg_id=$3`, thread, b.Round, msg).Scan(&rev); err != nil {
+	rev, err := g.repo.NextBattleInputRev(ctx, tx, thread, b.Round, msg)
+	if err != nil {
 		return err
 	}
-	var sourceChat int64
-	_ = tx.QueryRow(ctx, `select tg_chat from game where id=1`).Scan(&sourceChat)
-	_, err = tx.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,sent_at,edited_at,update_id,author_id)
-		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, thread, b.Round, msg, rev, sourceChat, part, side, body, sent, edited, update, author)
-	return err
+	st, err := g.repo.State(ctx, tx)
+	if err != nil {
+		return err
+	}
+	return g.repo.InsertBattlePart(ctx, tx, thread, b.Round, msg, rev, st.Chat, part, side, body, sent, edited, update, author)
 }
 
 func (g *Game) enqueueAnswer(ctx context.Context, tx pgx.Tx, chat, thread, user int64, body string) error {
-	var head int64
-	var day string
-	if err := tx.QueryRow(ctx, `select head,game_day::text from game where id=1`).Scan(&head, &day); err != nil {
+	st, err := g.repo.State(ctx, tx)
+	if err != nil {
 		return err
 	}
+	head, day := st.Head, st.Day
 	id := uuid.NewString()
-	if _, err := tx.Exec(ctx, `insert into question_input(id,game_id,chat_id,thread_id,user_id,body,expires_at) values($1,1,$2,$3,$4,$5,now()+interval '1 hour')`, id, chat, thread, user, body); err != nil {
+	if err := g.repo.AddQuestion(ctx, tx, id, chat, thread, user, body); err != nil {
 		return err
 	}
-	_, err := enqueueWithInput(ctx, tx, bus.Answer, id, id, 1, &pb.Versions{Snapshot: uint64(head)}, Meta{Day: day, Target: user, Thread: thread}, time.Now().Add(time.Hour))
+	_, err = enqueueWithInput(ctx, tx, bus.Answer, id, id, 1, &pb.Versions{Snapshot: uint64(head)}, Meta{Day: day, Target: user, Thread: thread}, time.Now().Add(time.Hour))
 	if err == nil {
 		metrics.Questions.WithLabelValues("asked").Inc()
 	}
 	return err
 }
 
-func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs *[]telegram.Out) error {
+func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, imp *importFile, impErr error, outs *[]telegram.Out) error {
 	fields := strings.Fields(m.Text)
 	if len(fields) == 0 {
 		return nil
@@ -606,8 +577,7 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 	cmd := fields[0]
 	isAdmin := m.User == g.Config.Admin
 	if !isAdmin {
-		var assistant bool
-		_ = tx.QueryRow(ctx, `select exists(select 1 from assistant where user_id=$1)`, m.User).Scan(&assistant)
+		assistant, _ := g.repo.IsAssistant(ctx, tx, m.User)
 		if assistant && cmd == "/secret" {
 			isAdmin = true
 		}
@@ -623,7 +593,7 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
 			return nil
 		}
-		if _, err := tx.Exec(ctx, `insert into assistant(user_id) values($1) on conflict do nothing`, id); err != nil {
+		if err := g.repo.AddAssistant(ctx, tx, id); err != nil {
 			return err
 		}
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("assistant_added")})
@@ -633,7 +603,10 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 		return nil
 	case "/start", "/menu":
 		if isAdmin {
-			_, _ = tx.Exec(ctx, `update game set admin_dm=$1 where id=1`, m.Chat)
+			if current, err := g.repo.AdminDMLookup(ctx, tx); err == nil && current == 0 {
+				*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("admin_started")})
+			}
+			_ = g.repo.SetAdminDM(ctx, tx, m.Chat)
 		}
 		*outs = append(*outs, g.mainMenu(ctx, tx, m.User, m.Chat, 0))
 		return nil
@@ -686,8 +659,8 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 			return nil
 		}
 		quote := strings.Join(fields[6:], " ")
-		var body string
-		if err := tx.QueryRow(ctx, `select body from pub_revision where game_id=1 and msg_id=$1 and rev=$2`, msg, rev).Scan(&body); err != nil || !strings.Contains(body, quote) {
+		body, err := g.repo.PostBody(ctx, tx, msg, rev)
+		if err != nil || !strings.Contains(body, quote) {
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
 			return nil
 		}
@@ -696,11 +669,11 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 		if err != nil {
 			return err
 		}
-		var generation, head int64
-		if err := tx.QueryRow(ctx, `update game set head=head+1 where id=1 returning head,generation`).Scan(&head, &generation); err != nil {
+		head, generation, err := g.repo.AdvanceHead(ctx, tx)
+		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `insert into correction(msg_id,rev,generation,data) values($1,$2,$3,$4)`, msg, rev, generation, data); err != nil {
+		if err := g.repo.AddCorrection(ctx, tx, msg, rev, generation, data); err != nil {
 			return err
 		}
 		if err := g.rebuild(ctx, tx, head); err != nil {
@@ -715,7 +688,7 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("forbidden")})
 			return nil
 		}
-		return g.importCmd(ctx, tx, cmd, m.Chat, outs)
+		return g.importCmd(ctx, tx, cmd, m.Chat, imp, impErr, outs)
 	case "/date":
 		if !isAdmin || len(fields) < 2 {
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("forbidden")})
@@ -725,8 +698,8 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
 			return nil
 		}
-		var head int64
-		if err := tx.QueryRow(ctx, `update game set game_day=$1,head=head+1,config_revision=config_revision+1 where id=1 returning head`, fields[1]).Scan(&head); err != nil {
+		head, err := g.repo.SetDay(ctx, tx, fields[1])
+		if err != nil {
 			return err
 		}
 		if err := g.rebuild(ctx, tx, head); err != nil {
@@ -744,15 +717,12 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
 			return nil
 		}
-		code := strings.ToUpper(fields[1])
-		tag, err := tx.Exec(ctx, `update country set player_id=$2,npc_order=null where game_id=1 and code=$1`, code, user)
-		if err != nil || tag.RowsAffected() == 0 {
-			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
+		res, err := g.assignPlayer(ctx, tx, m.User, fields[1], user)
+		if err != nil {
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text(assignErrorKey(err))})
 			return nil
 		}
-		_, _ = tx.Exec(ctx, `update npc_slot set status='cancelled' where game_id=1 and country_code=$1 and status in ('waiting','prepared')`, code)
-		_, _ = tx.Exec(ctx, `update game set config_revision=config_revision+1 where id=1`)
-		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("country_assigned", menus.Data{"Code": code})})
+		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("country_assigned", menus.Data{"Code": res.Code})})
 		return nil
 	case "/pause", "/resume":
 		if !isAdmin || len(fields) < 2 {
@@ -760,11 +730,11 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 			return nil
 		}
 		active := cmd == "/resume"
-		code := strings.ToUpper(fields[1])
-		if _, err := tx.Exec(ctx, `update country set active=$2 where game_id=1 and code=$1`, code, active); err != nil {
-			return err
+		code := normalizeCountry(fields[1])
+		if err := g.setCountryActive(ctx, tx, m.User, code, active); err != nil {
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text(countryErrorKey(err))})
+			return nil
 		}
-		_, _ = tx.Exec(ctx, `update game set config_revision=config_revision+1 where id=1`)
 		name := "country_paused"
 		if active {
 			name = "country_resumed"
@@ -776,7 +746,7 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("forbidden")})
 			return nil
 		}
-		if _, err := tx.Exec(ctx, `update game set enabled_at=now(),config_revision=config_revision+1 where id=1 and enabled_at is null`); err != nil {
+		if err := g.repo.SetScheduleEnabled(ctx, tx, true); err != nil {
 			return err
 		}
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("menu_schedule", menus.Data{"Cycles": strings.Join(g.Config.Cycles, ", "), "TZ": g.Config.TZ, "Enabled": true})})
@@ -824,8 +794,8 @@ func (g *Game) createSecret(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
 		return nil
 	}
-	var startDay string
-	if err := tx.QueryRow(ctx, `select game_day::text from game where id=1`).Scan(&startDay); err != nil {
+	startDay, err := g.repo.Day(ctx, tx)
+	if err != nil {
 		return err
 	}
 	if until != "" && until <= startDay {
@@ -838,30 +808,21 @@ func (g *Game) createSecret(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 	}
 	aud := []int64{g.Config.Admin}
 	aud = append(aud, users...)
-	rows, err := tx.Query(ctx, `select distinct player_id from country where game_id=1 and code=any($1) and player_id is not null`, countries)
+	players, err := g.repo.PlayerCountries(ctx, tx, countries)
 	if err != nil {
 		return err
 	}
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		aud = append(aud, id)
-	}
-	rows.Close()
-	var day string
-	if err := tx.QueryRow(ctx, `select game_day::text from game where id=1`).Scan(&day); err != nil {
+	aud = append(aud, players...)
+	day, err := g.repo.Day(ctx, tx)
+	if err != nil {
 		return err
 	}
 	noteID := uuid.NewString()
-	if _, err := tx.Exec(ctx, `insert into restricted_note(game_id,id,rev,start_day,end_day,audience,country_scopes,body,parties)
-		values(1,$1,1,$2,$3,$4,$5,$6,$7)`, noteID, day, end, aud, countries, body, countries); err != nil {
+	if err := g.repo.AddSecret(ctx, tx, noteID, day, end, aud, countries, body); err != nil {
 		return err
 	}
 	audit.Secret(noteID, 1, "created", countries, len(aud), day, until, false)
-	_, _ = tx.Exec(ctx, `update game set access_revision=access_revision+1 where id=1`)
+	_ = g.repo.BumpAccess(ctx, tx)
 	metrics.Secrets.WithLabelValues("created").Inc()
 	names := make([]string, 0, len(aud))
 	for _, id := range aud {
@@ -882,8 +843,8 @@ func (g *Game) createNote(ctx context.Context, tx pgx.Tx, m telegram.Message, ar
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
 		return nil
 	}
-	var pa, pb *string
-	if err := tx.QueryRow(ctx, `select party_a,party_b from battle where game_id=1 and battle_no=$1 order by round_no desc limit 1`, code).Scan(&pa, &pb); err != nil {
+	_, pa, pb, err := g.repo.BattleParties(ctx, tx, code)
+	if err != nil {
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
 		return nil
 	}
@@ -894,73 +855,41 @@ func (g *Game) createNote(ctx context.Context, tx pgx.Tx, m telegram.Message, ar
 	if pb != nil {
 		parties = append(parties, *pb)
 	}
-	var day string
-	if err := tx.QueryRow(ctx, `select game_day::text from game where id=1`).Scan(&day); err != nil {
+	day, err := g.repo.Day(ctx, tx)
+	if err != nil {
 		return err
 	}
 	body := strings.Join(args[1:], " ")
 	noteID := uuid.NewString()
-	if _, err := tx.Exec(ctx, `insert into restricted_note(game_id,id,rev,start_day,audience,country_scopes,body,parties,arbiter)
-		values(1,$1,1,$2,$3,$4,$5,$6,true)`, noteID, day, []int64{g.Config.Admin}, []string{}, body, parties); err != nil {
+	if err := g.repo.AddNote(ctx, tx, noteID, day, []int64{g.Config.Admin}, body, parties); err != nil {
 		return err
 	}
 	audit.Secret(noteID, 1, "note_created", parties, 1, day, "", true)
-	_, _ = tx.Exec(ctx, `update game set access_revision=access_revision+1 where id=1`)
+	_ = g.repo.BumpAccess(ctx, tx)
 	*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("note_saved")})
 	return nil
 }
 
-type importItem struct {
-	MsgID  int64     `json:"msg_id"`
-	Author int64     `json:"author"`
-	Date   time.Time `json:"date"`
-	Text   string    `json:"text"`
-}
-
-func (g *Game) importData() ([]importItem, error) {
-	path := filepath.Join(filepath.Dir(g.Config.Scenario), "import.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var items []importItem
-	if err := json.Unmarshal(data, &items); err != nil || len(items) > 10000 {
-		return nil, errors.New("invalid_import")
-	}
-	return items, nil
-}
-
-func (g *Game) importCmd(ctx context.Context, tx pgx.Tx, cmd string, chat int64, outs *[]telegram.Out) error {
-	items, err := g.importData()
-	if err != nil {
+func (g *Game) importCmd(ctx context.Context, tx pgx.Tx, cmd string, chat int64, imp *importFile, impErr error, outs *[]telegram.Out) error {
+	if impErr != nil || imp == nil {
 		*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_empty")})
 		return nil
 	}
 	if cmd == "/import_preview" {
-		fresh, dup := 0, 0
-		for _, it := range items {
-			var exists bool
-			if err := tx.QueryRow(ctx, `select exists(select 1 from pub_revision where game_id=1 and msg_id=$1)`, it.MsgID).Scan(&exists); err != nil {
-				return err
-			}
-			if exists {
-				dup++
-				metrics.ImportMessages.WithLabelValues("duplicate").Inc()
-			} else {
-				fresh++
-				metrics.ImportMessages.WithLabelValues("new").Inc()
-			}
-		}
-		*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_preview", menus.Data{"New": fresh, "Duplicate": dup})})
-		return nil
-	}
-	audit.Command(0, chat, 0, g.Config.Admin, 0, cmd, "applied", map[string]any{"items": len(items)})
-	count := 0
-	for _, it := range items {
-		if err := g.appendPost(ctx, tx, Post{ID: it.MsgID, User: it.Author, Body: it.Text, Origin: "import", Sent: it.Date}); err != nil {
+		fresh, duplicate, err := g.importPreview(ctx, tx, imp)
+		if err != nil {
 			return err
 		}
-		count++
+		*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_preview", menus.Data{"New": fresh, "Duplicate": duplicate})})
+		return nil
+	}
+	count, err := g.importCommit(ctx, tx, imp, imp.Hash)
+	if errors.Is(err, ErrConflict) {
+		*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_conflict")})
+		return nil
+	}
+	if err != nil {
+		return err
 	}
 	*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_done", menus.Data{"Count": count})})
 	return nil
@@ -970,13 +899,11 @@ func (g *Game) callback(ctx context.Context, tx pgx.Tx, u telegram.Update, edits
 	if u.Callback == "" {
 		return nil
 	}
-	var command string
-	var version int64
-	err := tx.QueryRow(ctx, `delete from action where token=$1::uuid and user_id=$2 and chat_id=$3 and expires_at>now()
-		returning command,version`, u.Callback, u.User, u.Chat).Scan(&command, &version)
+	act, err := g.repo.TakeAction(ctx, tx, u.Callback, u.User, u.Chat)
 	if err != nil {
 		return nil
 	}
+	command, version := act.Command, act.Version
 	if version != g.configVersion(ctx, tx) {
 		menu := g.mainMenu(ctx, tx, u.User, u.Chat, u.ID)
 		menu.Text = menus.Text("action_invalid") + "\n" + menu.Text

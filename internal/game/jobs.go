@@ -15,7 +15,8 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
-	"github.com/nrf24l01/rp-political-game-admin/internal/store/db"
+	"github.com/nrf24l01/rp-political-game-admin/internal/postgres"
+	"github.com/nrf24l01/rp-political-game-admin/internal/postgres/db"
 	"google.golang.org/protobuf/proto"
 	"log/slog"
 	"time"
@@ -23,6 +24,7 @@ import (
 
 type Game struct {
 	DB        *pgxpool.Pool
+	repo      *postgres.Repo
 	Bus       *bus.Bus
 	Config    Config
 	Now       func() time.Time
@@ -43,10 +45,14 @@ type Hooks struct {
 	Notify  func(string, string)
 }
 
-func New(p *pgxpool.Pool, b *bus.Bus, c Config) *Game {
-	g := &Game{DB: p, Bus: b, Config: c, Now: time.Now}
-	rand.Read(g.key[:])
-	return g
+// New wires the game service. A failure to seed the HMAC key stops startup
+// instead of silently producing a predictable grant.
+func New(p *pgxpool.Pool, b *bus.Bus, c Config) (*Game, error) {
+	g := &Game{DB: p, repo: postgres.NewRepo(p), Bus: b, Config: c, Now: time.Now}
+	if _, err := rand.Read(g.key[:]); err != nil {
+		return nil, fmt.Errorf("hmac_seed: %w", err)
+	}
+	return g, nil
 }
 
 type Meta struct {
@@ -128,12 +134,7 @@ func (g *Game) PublishOutbox(ctx context.Context) error {
 
 // Lock order everywhere: game, job, then the domain rows. Never call Telegram inside.
 func (g *Game) transaction(ctx context.Context, fn func(pgx.Tx) error) error {
-	return pgx.BeginFunc(ctx, g.DB, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "select id from game where id=1 for update"); err != nil {
-			return err
-		}
-		return fn(tx)
-	})
+	return g.repo.InTx(ctx, fn)
 }
 func load(ctx context.Context, tx pgx.Tx, id string) (*Run, error) {
 	r := &Run{Job: new(pb.Job)}

@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
-	"time"
 
 	"github.com/nrf24l01/rp-political-game-admin/internal/app"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
@@ -16,42 +16,61 @@ import (
 )
 
 func main() {
-	cfg, err := config.Load()
+	if len(os.Args) > 1 && os.Args[1] == "check-config" {
+		os.Exit(checkConfig())
+	}
+	f, err := config.Load()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "config_error:", err)
-		os.Exit(1)
+		os.Exit(config.ExitCode(err))
 	}
-	app.Run("engine", cfg.Logging.Level, func(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)) error {
-		return run(ctx, b, ready, cfg)
+	cfg, err := config.ForEngine(f)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "config_error:", err)
+		os.Exit(config.ExitCode(err))
+	}
+	app.Run("engine", cfg.LogLevel, func(ctx context.Context, l *app.Lifecycle) error {
+		return run(ctx, l, cfg)
 	})
 }
 
-func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool), cfg config.File) error {
-	timeout := cfg.LLM.Timeout.Std()
-	if timeout <= 0 {
-		timeout = 240 * time.Second
-	}
-	metrics.SetCostTariffs(cfg.LLM.CostInputPer1M, cfg.LLM.CostOutputPer1M)
-	deadlines := make(map[string]time.Duration, len(cfg.LLM.StageDeadlines))
-	for stage, d := range cfg.LLM.StageDeadlines {
-		deadlines[stage] = d.Std()
-	}
-	runtime.ConfigureDeadlines(deadlines)
-	apiKey := os.Getenv("LLM_API_KEY")
-	if apiKey == "" {
-		apiKey = cfg.LLM.APIKey
-	}
-	model, err := provider.NewConfigured(cfg.LLM.BaseURL, apiKey, cfg.LLM.Model, timeout, cfg.LLM.ReasoningEffort)
+// checkConfig validates only Engine's slice. It does not call the provider and
+// does not print the key.
+func checkConfig() int {
+	f, err := config.Load()
 	if err != nil {
-		return err
+		fmt.Fprintln(os.Stderr, "config_error:", err)
+		return config.ExitCode(err)
 	}
-	ready(func(c context.Context) bool {
+	if _, err := config.ForEngine(f); err != nil {
+		fmt.Fprintln(os.Stderr, "config_error:", err)
+		return config.ExitCode(err)
+	}
+	fmt.Println("config_ok role=engine", config.Describe(f))
+	return 0
+}
+
+func run(ctx context.Context, l *app.Lifecycle, cfg config.Engine) error {
+	metrics.SetCostTariffs(cfg.LLM.CostInputPer1M, cfg.LLM.CostOutputPer1M)
+	runtime.ConfigureDeadlines(cfg.LLM.StageDeadlines)
+
+	model, err := provider.NewConfigured(cfg.LLM.BaseURL, cfg.LLM.APIKey.Reveal(), cfg.LLM.Model,
+		cfg.LLM.Timeout, cfg.LLM.ReasoningEffort)
+	if err != nil {
+		return app.Fail("provider.invalid_config", false, err)
+	}
+
+	l.Register("consumers", func(c context.Context) error {
 		for _, kind := range bus.Kinds {
-			if _, err := b.Consumers[kind].Info(c); err != nil {
-				return false
+			consumer, ok := l.Bus.Consumers[kind]
+			if !ok {
+				return errors.New("missing_consumer")
+			}
+			if _, err := consumer.Info(c); err != nil {
+				return errors.New("consumer_unavailable")
 			}
 		}
-		return true
+		return nil
 	})
-	return engine.Run(ctx, b, (&engine.Service{Model: model, Bus: b}).Workflow)
+	return engine.Run(ctx, l.Bus, (&engine.Service{Model: model, Bus: l.Bus}).Workflow)
 }

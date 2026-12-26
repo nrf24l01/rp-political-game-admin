@@ -6,61 +6,162 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/nrf24l01/rp-political-game-admin/internal/app"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
+	"github.com/nrf24l01/rp-political-game-admin/internal/config"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game"
-	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
-	"github.com/nrf24l01/rp-political-game-admin/internal/store"
+	"github.com/nrf24l01/rp-political-game-admin/internal/postgres"
+	client "github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
 )
 
 func main() {
-	cfg, err := game.LoadConfig()
+	if len(os.Args) > 1 && os.Args[1] == "check-config" {
+		os.Exit(checkConfig())
+	}
+	f, err := config.Load()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "config_error:", err)
-		os.Exit(1)
+		os.Exit(config.ExitCode(err))
 	}
-	app.Run("game", cfg.LogLevel, func(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)) error {
-		return run(ctx, b, ready, cfg)
+	cfg, err := config.ForGame(f)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "config_error:", err)
+		os.Exit(config.ExitCode(err))
+	}
+	app.Run("game", cfg.LogLevel, func(ctx context.Context, l *app.Lifecycle) error {
+		return run(ctx, l, cfg)
 	})
 }
 
-func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool), cfg game.Config) error {
-	p, err := store.Open(ctx, os.Getenv("DATABASE_URL"))
+// checkConfig validates only Game's slice of config.yml. It never starts
+// polling, migrations, registration or prints secret values.
+func checkConfig() int {
+	f, err := config.Load()
 	if err != nil {
-		return err
+		fmt.Fprintln(os.Stderr, "config_error:", err)
+		return config.ExitCode(err)
 	}
-	defer p.Close()
-	g := game.New(p, b, cfg)
+	cfg, err := config.ForGame(f)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "config_error:", err)
+		return config.ExitCode(err)
+	}
+	if err := config.ValidateScenario(cfg.Scenario); err != nil {
+		fmt.Fprintln(os.Stderr, "config_error:", err)
+		return config.ExitCode(err)
+	}
+	fmt.Println("config_ok role=game", config.Describe(f))
+	return 0
+}
+
+func run(ctx context.Context, l *app.Lifecycle, cfg config.Game) error {
+	dsn, err := config.DatabaseURL()
+	if err != nil {
+		return app.Fail("config.required", false, err)
+	}
+	if err := config.ValidateScenario(cfg.Scenario); err != nil {
+		return app.Fail(config.CodeOf(err), false, err)
+	}
+	pool, err := postgres.Open(ctx, dsn)
+	if err != nil {
+		return app.Fail("database.unavailable", true, err)
+	}
+	l.OnShutdown(func(context.Context) error { pool.Close(); return nil })
+
+	g, err := game.New(pool, l.Bus, cfg)
+	if err != nil {
+		return app.Fail("game.init_failed", false, err)
+	}
 	if err := g.Init(ctx); err != nil {
-		return err
+		return app.Fail("database.init_failed", false, err)
 	}
 	metrics.RegisterProjectStats(g.ProjectStats)
-	client := telegram.New(cfg.BaseURL, os.Getenv("TELEGRAM_BOT_TOKEN"))
-	g.Messenger = client
-	ready(func(c context.Context) bool {
-		if p.Ping(c) != nil {
-			return false
+
+	tg := client.New(cfg.BaseURL, cfg.Token.Reveal())
+	g.Messenger = tg
+
+	// One startup identity check. A transport failure is recoverable: polling
+	// retries and readiness reports the dependency as degraded. A rejection is a
+	// configuration error and stops the process.
+	var botOK atomic.Bool
+	checkIdentity := func(c context.Context) error {
+		me, err := tg.GetMe(c)
+		if err != nil {
+			botOK.Store(false)
+			return err
+		}
+		if me.ID != cfg.BotID {
+			botOK.Store(false)
+			return errors.New("bot identity does not match token")
+		}
+		botOK.Store(true)
+		return nil
+	}
+	startup, cancelStartup := context.WithTimeout(ctx, 10*time.Second)
+	err = checkIdentity(startup)
+	cancelStartup()
+	if errors.Is(err, client.ErrRejected) {
+		return app.Fail("telegram.unauthorized", false, err)
+	}
+	if err != nil {
+		slog.Warn("telegram_degraded", "code", "telegram.unavailable")
+	}
+
+	l.Register("database", func(c context.Context) error {
+		if err := pool.Ping(c); err != nil {
+			return errors.New("unavailable")
 		}
 		var one int
-		return p.QueryRow(c, `select 1 from game where id=1`).Scan(&one) == nil
+		if err := pool.QueryRow(c, `select 1 from game where id=1`).Scan(&one); err != nil {
+			return errors.New("game_row_unavailable")
+		}
+		return nil
 	})
+	l.Register("telegram", func(context.Context) error {
+		if !botOK.Load() {
+			return errors.New("unavailable")
+		}
+		return nil
+	})
+	go func() {
+		tick := time.NewTicker(30 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				c, cancel := context.WithTimeout(ctx, 5*time.Second)
+				if err := checkIdentity(c); err != nil {
+					slog.Warn("telegram_degraded", "code", "telegram.unavailable")
+				}
+				cancel()
+			}
+		}
+	}()
 
-	errs := make(chan error, 2)
+	// Migrate the admin DM only through an authenticated private update. Readiness
+	// does not depend on message frequency.
+	errs := make(chan error, 3)
 	go func() { errs <- g.Serve(ctx) }()
 	go func() {
-		errs <- client.Poll(ctx, func(c context.Context, u telegram.Update) error {
+		errs <- tg.Poll(ctx, func(c context.Context, u client.Update) error {
 			if err := g.Handle(c, u); err != nil {
 				metrics.Error("game", "internal")
 				slog.Warn("update_deferred", "update", u.ID)
+				l.Degrade("telegram", "update_failed")
 				return err
 			}
+			l.Recover("telegram")
 			return nil
 		})
 	}()
 	go background(ctx, g)
+
 	select {
 	case <-ctx.Done():
 		return nil
@@ -68,7 +169,10 @@ func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)
 		if err == nil || errors.Is(err, context.Canceled) {
 			return nil
 		}
-		return err
+		if errors.Is(err, client.ErrRejected) {
+			return app.Fail("telegram.unauthorized", false, err)
+		}
+		return app.Fail("game.failed", true, err)
 	}
 }
 
@@ -84,7 +188,9 @@ func background(ctx context.Context, g *game.Game) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			_ = g.PublishOutbox(ctx)
+			if err := g.PublishOutbox(ctx); err != nil {
+				metrics.Error("nats", "publish")
+			}
 		case <-npc.C:
 			g.TickNPC(ctx)
 		case <-clean.C:
@@ -92,3 +198,5 @@ func background(ctx context.Context, g *game.Game) {
 		}
 	}
 }
+
+var _ = bus.Jobs

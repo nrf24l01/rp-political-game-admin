@@ -46,7 +46,7 @@ func TestConfigFromYAML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Admin != 5 || c.Chat != 0 || c.BotID != 42 || c.Step != 5*time.Minute || c.Window != 15*time.Minute ||
+	if c.Admin != 5 || c.BotID != 42 || c.Step != 5*time.Minute || c.Window != 15*time.Minute ||
 		c.Buffer != 48*time.Hour || c.Cycles[0] != "11:00" || c.TZ != "UTC" || c.LogLevel != "debug" {
 		t.Fatalf("unexpected config: %+v", c)
 	}
@@ -87,5 +87,8 @@ func TestConfigBotTokenFromYAML(t *testing.T) {
 	}
 	if c.BotID != 77 {
 		t.Fatalf("bot id=%d", c.BotID)
+	}
+	if c.Token.Reveal() != "77:from-yaml" {
+		t.Fatal("token was not resolved from YAML")
 	}
 }

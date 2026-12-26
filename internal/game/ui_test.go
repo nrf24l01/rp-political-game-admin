@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
+	"github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
 	"github.com/nrf24l01/rp-political-game-admin/internal/testkit"
 )
 
@@ -177,7 +177,10 @@ func TestGroupRegistrationViaReg(t *testing.T) {
 	p, _ := testkit.Database(t)
 	s := testkit.Server(t)
 	b := testkit.Connect(t, s.ClientURL(), "game")
-	g := New(p, b, Config{Admin: 900, Chat: 0, BotID: 42, TZ: "UTC", Cycles: []string{"11:00", "19:00"}, Step: 5 * time.Minute, Window: 15 * time.Minute, Buffer: 48 * time.Hour, Scenario: "../../data/scenario.json"})
+	g, err := New(p, b, Config{Admin: 900, BotID: 42, TZ: "UTC", Cycles: []string{"11:00", "19:00"}, Step: 5 * time.Minute, Window: 15 * time.Minute, Buffer: 48 * time.Hour, Scenario: "../../data/scenario.json"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	testkit.Must(t, g.Init(t.Context()))
 	g.Messenger = &fakeMessenger{}
 	ctx := t.Context()

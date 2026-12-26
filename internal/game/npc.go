@@ -11,9 +11,9 @@ import (
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
-	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
-	menus "github.com/nrf24l01/rp-political-game-admin/templates/telegram"
+	"github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
+	menus "github.com/nrf24l01/rp-political-game-admin/internal/telegram/views"
 )
 
 type slotPlan struct {

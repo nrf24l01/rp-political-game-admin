@@ -13,14 +13,15 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
-	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
-	menus "github.com/nrf24l01/rp-political-game-admin/templates/telegram"
+	"github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
+	menus "github.com/nrf24l01/rp-political-game-admin/internal/telegram/views"
 )
 
 type Messenger interface {
 	Send(context.Context, telegram.Out) (telegram.Message, error)
 	React(context.Context, int64, int64, string) error
+	Ack(context.Context, string) error
 }
 
 func (g *Game) notify(code, reason string) {

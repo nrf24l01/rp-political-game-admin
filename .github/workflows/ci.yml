@@ -1,100 +1,125 @@
-name: CI and GHCR images
+name: CI, candidate images and promotion
 
-# Runs on every push to main (including changes to this workflow) and manually.
-# Tests must pass before the game/engine images are pushed to GHCR.
 on:
   push:
-    branches:
-      - main
-    paths:
-      - "**"
-      - ".github/workflows/ci.yml"
+    branches: [main]
   pull_request:
-    branches:
-      - main
-    paths:
-      - "**"
-      - ".github/workflows/ci.yml"
+    branches: [main]
   workflow_dispatch:
-
-permissions:
-  contents: read
-  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
-  GO_VERSION_FILE: go.mod
+  REPO: ${{ github.repository }}
 
 jobs:
-  test:
-    name: Verify (format, vet, race, integration, e2e)
+  verify:
+    name: Verify (generation, lint, race, integration, e2e, upgrade)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
         with:
-          go-version-file: ${{ env.GO_VERSION_FILE }}
+          go-version-file: go.mod
           cache: true
           cache-dependency-path: go.sum
-
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
-      - name: Install code generators
+      - name: Install protoc and generators
         run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
           go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.9
           go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.32.0
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
       - name: Build
         run: make build
-
-      - name: Verify
+      - name: Full gate
         run: make verify
 
-  images:
-    name: Build and push ${{ matrix.service }} to GHCR
-    runs-on: ubuntu-latest
-    needs:
-      - test
+  publish:
+    name: Publish candidate pair by commit SHA
+    needs: verify
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    strategy:
-      fail-fast: false
-      matrix:
-        service: [game, engine]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Set lowercase repository name and short SHA
-        run: |
-          echo "REPO_NAME=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
-          echo "IMAGE_TAG=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v4
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build both targets and push immutable tags
+        env:
+          REPO_LC: ${{ github.repository }}
+        run: |
+          repo=$(echo "$REPO_LC" | tr '[:upper:]' '[:lower:]')
+          for target in game engine; do
+            docker build -f deploy/Dockerfile --target "$target" \
+              --build-arg VERSION="${GITHUB_SHA}" \
+              --cache-from "type=gha,scope=$target" --cache-to "type=gha,mode=max,scope=$target" \
+              -t "ghcr.io/$repo/$target:${GITHUB_SHA}" .
+            docker push "ghcr.io/$repo/$target:${GITHUB_SHA}"
+          done
 
-      - name: Build and push ${{ matrix.service }} image
-        uses: docker/build-push-action@v7
+  smoke:
+    name: Smoke the published pair
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/login-action@v4
         with:
-          context: .
-          target: ${{ matrix.service }}
-          push: true
-          tags: |
-            ghcr.io/${{ env.REPO_NAME }}/${{ matrix.service }}:latest
-            ghcr.io/${{ env.REPO_NAME }}/${{ matrix.service }}:${{ env.IMAGE_TAG }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run one-compose smoke on the published pair
+        env:
+          REPO_LC: ${{ github.repository }}
+        run: |
+          repo=$(echo "$REPO_LC" | tr '[:upper:]' '[:lower:]')
+          export GAME_IMAGE="ghcr.io/$repo/game:${GITHUB_SHA}"
+          export ENGINE_IMAGE="ghcr.io/$repo/engine:${GITHUB_SHA}"
+          export SMOKE_USE_ENV_IMAGES=1
+          docker pull "$GAME_IMAGE"
+          docker pull "$ENGINE_IMAGE"
+          sh tests/smoke/run.sh
+
+  promote:
+    name: Promote verified pair to latest
+    needs: smoke
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Retag both images only after the pair passed smoke
+        env:
+          REPO_LC: ${{ github.repository }}
+        run: |
+          repo=$(echo "$REPO_LC" | tr '[:upper:]' '[:lower:]')
+          for target in game engine; do
+            docker buildx imagetools create \
+              -t "ghcr.io/$repo/$target:latest" \
+              "ghcr.io/$repo/$target:${GITHUB_SHA}"
+          done

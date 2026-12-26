@@ -1,9 +1,21 @@
-1936-agent/
+# Local configuration and secrets
+config.yml
+config.dev.yml
+config.local.yml
 .env
+.env.*
+
+# Local game data and user imports
+data/import.json
+data/local/
+
+# Build and tooling artefacts
 bin/
 .tools/
 *.dump
-
-# Local secrets and instance configuration (copy config.yml.example)
-config.yml
-config.local.yml
+*.sql.gz
+*.tar.gz
+*.swp
+*~
+test-results/
+coverage.out

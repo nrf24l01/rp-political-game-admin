@@ -12,9 +12,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
-	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
-	menus "github.com/nrf24l01/rp-political-game-admin/templates/telegram"
+	"github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
+	menus "github.com/nrf24l01/rp-political-game-admin/internal/telegram/views"
 )
 
 type uiState struct {
@@ -29,49 +29,51 @@ type uiButton struct {
 }
 
 func (g *Game) saveUI(ctx context.Context, tx pgx.Tx, user int64, st uiState) error {
-	data, _ := json.Marshal(st.Data)
-	_, err := tx.Exec(ctx, `insert into ui_state(user_id,flow,step,data,expires_at,updated_at)
-		values($1,$2,$3,$4,now()+interval '1 hour',now())
-		on conflict(user_id) do update set flow=excluded.flow,step=excluded.step,data=excluded.data,expires_at=excluded.expires_at,updated_at=now()`,
-		user, st.Flow, st.Step, data)
-	return err
+	data, err := json.Marshal(st.Data)
+	if err != nil {
+		return err
+	}
+	return g.repo.SaveUI(ctx, tx, user, st.Flow, st.Step, data)
 }
 
 func (g *Game) loadUI(ctx context.Context, tx pgx.Tx, user int64) (uiState, bool, error) {
-	var st uiState
-	var data []byte
-	err := tx.QueryRow(ctx, `select flow,step,data,expires_at from ui_state where user_id=$1`, user).Scan(&st.Flow, &st.Step, &data, &st.Expires)
+	row, err := g.repo.LoadUI(ctx, tx, user)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return st, false, nil
+		return uiState{}, false, nil
 	}
 	if err != nil {
-		return st, false, err
+		return uiState{}, false, err
 	}
+	st := uiState{Flow: row.Flow, Step: row.Step, Expires: row.Expires, Data: map[string]string{}}
 	if time.Now().After(st.Expires) {
-		_, _ = tx.Exec(ctx, `delete from ui_state where user_id=$1`, user)
-		return st, false, nil
+		_ = g.repo.ClearUI(ctx, tx, user)
+		return uiState{}, false, nil
 	}
-	st.Data = map[string]string{}
-	if len(data) > 0 {
-		_ = json.Unmarshal(data, &st.Data)
+	if len(row.Data) > 0 {
+		if err := json.Unmarshal(row.Data, &st.Data); err != nil {
+			// A corrupt wizard must be dropped, not silently treated as empty.
+			_ = g.repo.ClearUI(ctx, tx, user)
+			return uiState{}, false, nil
+		}
 	}
 	return st, true, nil
 }
 
 func (g *Game) clearUI(ctx context.Context, tx pgx.Tx, user int64) {
-	_, _ = tx.Exec(ctx, `delete from ui_state where user_id=$1`, user)
+	_ = g.repo.ClearUI(ctx, tx, user)
 }
 
 func (g *Game) configVersion(ctx context.Context, tx pgx.Tx) int64 {
-	var v int64
-	_ = tx.QueryRow(ctx, `select config_revision from game where id=1`).Scan(&v)
+	v, err := g.repo.ConfigRevision(ctx, tx)
+	if err != nil {
+		return 0
+	}
 	return v
 }
 
 func (g *Game) actionToken(ctx context.Context, tx pgx.Tx, user, chat, version int64, command string) string {
 	token := uuid.NewString()
-	if _, err := tx.Exec(ctx, `insert into action(token,user_id,chat_id,version,expires_at,command)
-		values($1,$2,$3,$4,now()+interval '1 hour',$5)`, token, user, chat, version, command); err != nil {
+	if err := g.repo.AddAction(ctx, tx, token, user, chat, version, command); err != nil {
 		return ""
 	}
 	return token
@@ -116,23 +118,15 @@ func (g *Game) menuSection(ctx context.Context, tx pgx.Tx, user, chat, edit int6
 	back := [][]uiButton{{btn("btn_back", "menu:main"), btn("btn_cancel", "menu:main")}}
 	switch section {
 	case "battles":
-		rows, err := tx.Query(ctx, `select b.battle_no,b.round_no,b.status,
-			(select count(*) from battle_input bi where bi.game_id=b.game_id and bi.thread_id=b.thread_id and bi.round_no=b.round_no)
-			from battle b where b.game_id=1 order by b.battle_no desc, b.round_no desc limit 10`)
+		battles, err := g.repo.BattleList(ctx, tx, 10)
 		if err != nil {
 			return nil, err
 		}
-		defer rows.Close()
 		var textList []menus.Data
 		var btnRows [][]uiButton
-		for rows.Next() {
-			var no, round, inputs int
-			var status string
-			if err := rows.Scan(&no, &round, &status, &inputs); err != nil {
-				return nil, err
-			}
-			textList = append(textList, menus.Data{"No": no, "Round": round, "Status": status, "Inputs": inputs})
-			btnRows = append(btnRows, []uiButton{{text: fmt.Sprintf("B%d · раунд %d · %s", no, round, status), command: fmt.Sprintf("battle:%d", no)}})
+		for _, b := range battles {
+			textList = append(textList, menus.Data{"No": b.No, "Round": b.Round, "Status": b.Status, "Inputs": b.Inputs})
+			btnRows = append(btnRows, []uiButton{{text: fmt.Sprintf("B%d · раунд %d · %s", b.No, b.Round, b.Status), command: fmt.Sprintf("battle:%d", b.No)}})
 		}
 		text := menus.Text("menu_battles", menus.Data{"Battles": textList})
 		btnRows = append(btnRows, back...)
@@ -140,48 +134,32 @@ func (g *Game) menuSection(ctx context.Context, tx pgx.Tx, user, chat, edit int6
 	case "battle":
 		return nil, errors.New("battle_requires_id")
 	case "secrets":
-		var count int
-		_ = tx.QueryRow(ctx, `select count(*) from restricted_note where game_id=1 and not disabled`).Scan(&count)
-		rows, _ := tx.Query(ctx, `select left(id::text,8),coalesce(array_to_string(parties,', '),''),coalesce(end_day::text,''),arbiter
-			from restricted_note where game_id=1 and not disabled order by start_day desc,id limit 8`)
+		count, _ := g.repo.SecretsCount(ctx, tx)
+		notes, _ := g.repo.SecretList(ctx, tx, 8)
 		var list []menus.Data
-		if rows != nil {
-			for rows.Next() {
-				var id, parties, end string
-				var arbiter bool
-				if rows.Scan(&id, &parties, &end, &arbiter) == nil {
-					list = append(list, menus.Data{"ID": id, "Parties": parties, "Until": end, "Arbiter": arbiter})
-				}
-			}
-			rows.Close()
+		for _, n := range notes {
+			list = append(list, menus.Data{"ID": n.ID, "Parties": n.Parties, "Until": n.Until, "Arbiter": n.Arbiter})
 		}
 		text := menus.Text("menu_secrets", menus.Data{"Count": count}) + "\n" + menus.Text("menu_secrets_list", menus.Data{"Notes": list})
 		btnRows := [][]uiButton{{btn("btn_add_secret", "flow:secret")}, back[0]}
 		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, text, btnRows)}, nil
 	case "schedule":
-		var enabled bool
-		_ = tx.QueryRow(ctx, `select enabled_at is not null from game where id=1`).Scan(&enabled)
+		state, _ := g.repo.State(ctx, tx)
+		enabled := state.Enabled
 		text := menus.Text("menu_schedule", menus.Data{"Cycles": strings.Join(g.Config.Cycles, ", "), "TZ": g.Config.TZ, "Enabled": enabled})
 		btnRows := [][]uiButton{{btn("btn_schedule_on", "schedule:on"), btn("btn_schedule_off", "schedule:off")}, {btn("btn_countries", "menu:players")}, back[0]}
 		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, text, btnRows)}, nil
 	case "players":
-		rows, err := tx.Query(ctx, `select code,title,coalesce(player_id,0),active,npc_order is not null,npc_enabled from country where game_id=1 order by npc_order nulls last, code`)
+		countries, err := g.repo.CountryList(ctx, tx)
 		if err != nil {
 			return nil, err
 		}
-		defer rows.Close()
 		var list []menus.Data
 		var btnRows [][]uiButton
 		var row []uiButton
-		for rows.Next() {
-			var code, title string
-			var player int64
-			var active, npc, npcEnabled bool
-			if err := rows.Scan(&code, &title, &player, &active, &npc, &npcEnabled); err != nil {
-				return nil, err
-			}
-			list = append(list, menus.Data{"Code": code, "Title": title, "Player": player, "Active": active, "NPC": npc, "Enabled": npcEnabled})
-			row = append(row, uiButton{text: code, command: "country:" + code})
+		for _, c := range countries {
+			list = append(list, menus.Data{"Code": c.Code, "Title": c.Title, "Player": c.Player, "Active": c.Active, "NPC": c.NPC, "Enabled": c.NPCEnabled})
+			row = append(row, uiButton{text: c.Code, command: "country:" + c.Code})
 			if len(row) == 4 {
 				btnRows = append(btnRows, row)
 				row = nil
@@ -203,29 +181,19 @@ func (g *Game) menuSection(ctx context.Context, tx pgx.Tx, user, chat, edit int6
 		}
 		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text(key), back)}, nil
 	case "events":
-		rows, err := tx.Query(ctx, `select body from (
-			select distinct on (msg_id) msg_id,rev,body,seq,voided from pub_revision where game_id=1 order by msg_id,rev desc
-		) r where not voided order by seq desc limit 5`)
+		bodies, err := g.repo.EventsPreview(ctx, tx, 5)
 		if err != nil {
 			return nil, err
 		}
-		defer rows.Close()
 		var posts []menus.Data
-		for rows.Next() {
-			var body string
-			if err := rows.Scan(&body); err != nil {
-				return nil, err
-			}
+		for _, body := range bodies {
 			posts = append(posts, menus.Data{"Preview": truncateRunes(body, 220)})
 		}
 		rowsText := menus.Text("menu_events", menus.Data{"Posts": posts})
 		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, rowsText, back)}, nil
 	default: // state
-		var day string
-		var head, ready int64
-		var errs int
-		_ = tx.QueryRow(ctx, `select game_day::text,head,ready,(select count(*) from job where status='failed') from game where id=1`).Scan(&day, &head, &ready, &errs)
-		text := menus.Text("menu_state", menus.Data{"Day": day, "Head": head, "Ready": ready, "Errors": errs})
+		ms, _ := g.repo.MenuState(ctx, tx)
+		text := menus.Text("menu_state", menus.Data{"Day": ms.Day, "Head": ms.Head, "Ready": ms.Ready, "Errors": ms.FailedJobs})
 		btnRows := [][]uiButton{
 			{{text: "−1 день", command: "date:shift:-1"}, {text: "+1 день", command: "date:shift:1"}, btn("btn_set_date", "flow:date")},
 			{btn("btn_import_check", "import:preview"), btn("btn_import_commit", "import:commit")},
@@ -244,22 +212,16 @@ func truncateRunes(s string, n int) string {
 }
 
 func (g *Game) battleDetail(ctx context.Context, tx pgx.Tx, user, chat, edit, no int64) ([]telegram.Out, error) {
-	var thread int64
-	var round, inputs int
-	var status, a, b string
-	err := tx.QueryRow(ctx, `select b.thread_id,b.round_no,b.status,coalesce(b.party_a,''),coalesce(b.party_b,''),
-		(select count(*) from battle_input bi where bi.game_id=b.game_id and bi.thread_id=b.thread_id and bi.round_no=b.round_no)
-		from battle b where b.game_id=1 and b.battle_no=$1 order by b.round_no desc limit 1`, no).
-		Scan(&thread, &round, &status, &a, &b, &inputs)
+	d, err := g.repo.BattleDetail(ctx, tx, no)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("invalid"), [][]uiButton{{btn("btn_back", "menu:battles")}})}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	text := menus.Text("battle_detail", menus.Data{"No": no, "Round": round, "Status": status, "Inputs": inputs, "Thread": thread})
+	text := menus.Text("battle_detail", menus.Data{"No": no, "Round": d.Round, "Status": d.Status, "Inputs": d.Inputs, "Thread": d.Thread})
 	var rows [][]uiButton
-	switch status {
+	switch d.Status {
 	case "open":
 		rows = append(rows, []uiButton{btn("btn_resolve", fmt.Sprintf("battle:%d:resolve", no))})
 	case "frozen":
@@ -274,20 +236,17 @@ func (g *Game) battleDetail(ctx context.Context, tx pgx.Tx, user, chat, edit, no
 }
 
 func (g *Game) countryDetail(ctx context.Context, tx pgx.Tx, user, chat, edit int64, code string) ([]telegram.Out, error) {
-	var title string
-	var player int64
-	var active, npc, npcEnabled bool
-	err := tx.QueryRow(ctx, `select title,coalesce(player_id,0),active,npc_order is not null,npc_enabled from country where game_id=1 and code=$1`, code).Scan(&title, &player, &active, &npc, &npcEnabled)
+	c, err := g.repo.CountryDetail(ctx, tx, code)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("invalid"), [][]uiButton{{btn("btn_back", "menu:players")}})}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	text := menus.Text("country_detail", menus.Data{"Code": code, "Title": title, "Player": player, "Active": active, "NPC": npc, "Enabled": npcEnabled})
+	text := menus.Text("country_detail", menus.Data{"Code": code, "Title": c.Title, "Player": c.Player, "Active": c.Active, "NPC": c.NPC, "Enabled": c.NPCEnabled})
 	var rows [][]uiButton
-	if player == 0 && npc {
-		if npcEnabled {
+	if c.Player == 0 && c.NPC {
+		if c.NPCEnabled {
 			rows = append(rows, []uiButton{btn("btn_npc_off", "country:"+code+":npcoff")})
 		} else {
 			rows = append(rows, []uiButton{btn("btn_npc_on", "country:"+code+":npcon")})
@@ -463,8 +422,7 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 				st.Step = "text"
 			case "30", "90":
 				days, _ := strconv.Atoi(parts[2])
-				var today string
-				_ = tx.QueryRow(ctx, `select game_day::text from game where id=1`).Scan(&today)
+				today, _ := g.repo.Day(ctx, tx)
 				t, _ := time.Parse("2006-01-02", today)
 				st.Data["until"] = t.AddDate(0, 0, days).Format("2006-01-02")
 				st.Step = "text"
@@ -483,8 +441,7 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 	case "date":
 		if parts[1] == "shift" {
 			delta, _ := strconv.Atoi(parts[2])
-			var day string
-			_ = tx.QueryRow(ctx, `select game_day::text from game where id=1`).Scan(&day)
+			day, _ := g.repo.Day(ctx, tx)
 			t, _ := time.Parse("2006-01-02", day)
 			day = t.AddDate(0, 0, delta).Format("2006-01-02")
 			if err := g.setGameDay(ctx, tx, day); err != nil {
@@ -502,12 +459,11 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 		extra := []telegram.Out{}
 		gameChat, _ := g.groupChat(ctx, tx)
 		if action != "" {
-			var thread int64
-			var status string
-			err := tx.QueryRow(ctx, `select thread_id,status from battle where game_id=1 and battle_no=$1 order by round_no desc limit 1`, no).Scan(&thread, &status)
+			handle, err := g.repo.BattleHandle(ctx, tx, no)
 			if err != nil {
 				return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("invalid"), [][]uiButton{{btn("btn_back", "menu:battles")}})}, nil
 			}
+			thread, status := handle.Thread, handle.Status
 			switch action {
 			case "resolve":
 				var err error
@@ -551,65 +507,45 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 		if len(parts) >= 3 {
 			switch parts[2] {
 			case "pause", "resume":
-				active := parts[2] == "resume"
-				if _, err := tx.Exec(ctx, `update country set active=$2 where game_id=1 and code=$1`, code, active); err != nil {
-					return nil, err
+				if err := g.setCountryActive(ctx, tx, user, code, parts[2] == "resume"); err != nil {
+					return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text(countryErrorKey(err)), [][]uiButton{{btn("btn_back", "menu:players")}})}, nil
 				}
-				_, _ = tx.Exec(ctx, `update game set config_revision=config_revision+1 where id=1`)
 			case "npcon", "npcoff":
-				enabled := parts[2] == "npcon"
-				tag, err := tx.Exec(ctx, `update country set npc_enabled=$2 where game_id=1 and code=$1 and player_id is null and npc_order is not null`, code, enabled)
-				if err != nil {
-					return nil, err
+				if _, err := g.setNPCEnabled(ctx, tx, user, code, parts[2] == "npcon"); err != nil {
+					return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text(countryErrorKey(err)), [][]uiButton{{btn("btn_back", "menu:players")}})}, nil
 				}
-				if tag.RowsAffected() == 0 {
-					return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("invalid"), [][]uiButton{{btn("btn_back", "menu:players")}})}, nil
-				}
-				if !enabled {
-					if _, err := tx.Exec(ctx, `update npc_slot set status='cancelled' where game_id=1 and country_code=$1 and status in ('waiting','prepared')`, code); err != nil {
-						return nil, err
-					}
-				}
-				_, _ = tx.Exec(ctx, `update game set config_revision=config_revision+1 where id=1`)
-				audit.Command(0, chat, 0, user, edit, "country:"+code+":"+parts[2], "applied", map[string]any{"country": code, "npc_enabled": enabled})
 			}
 		}
 		return g.countryDetail(ctx, tx, user, chat, edit, code)
 	case "schedule":
 		switch parts[1] {
 		case "on":
-			_, _ = tx.Exec(ctx, `update game set enabled_at=now(),config_revision=config_revision+1 where id=1 and enabled_at is null`)
+			_ = g.repo.SetScheduleEnabled(ctx, tx, true)
 		case "off":
-			_, _ = tx.Exec(ctx, `update game set enabled_at=null,config_revision=config_revision+1 where id=1`)
+			_ = g.repo.SetScheduleEnabled(ctx, tx, false)
 		}
 		return g.menuSection(ctx, tx, user, chat, edit, "schedule")
 	case "import":
-		items, err := g.importData()
+		imp, err := g.readImport()
 		if err != nil {
 			return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("import_empty"), [][]uiButton{{btn("btn_back", "menu:import")}})}, nil
 		}
 		if parts[1] == "preview" {
-			fresh, dup := 0, 0
-			for _, it := range items {
-				var exists bool
-				if err := tx.QueryRow(ctx, `select exists(select 1 from pub_revision where game_id=1 and msg_id=$1)`, it.MsgID).Scan(&exists); err != nil {
-					return nil, err
-				}
-				if exists {
-					dup++
-				} else {
-					fresh++
-				}
-			}
-			text := menus.Text("import_preview", menus.Data{"New": fresh, "Duplicate": dup})
-			return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, text, [][]uiButton{{btn("btn_import_commit", "import:commit"), btn("btn_back", "menu:import")}})}, nil
-		}
-		for _, it := range items {
-			if err := g.appendPost(ctx, tx, Post{ID: it.MsgID, User: it.Author, Body: it.Text, Origin: "import", Sent: it.Date}); err != nil {
+			fresh, duplicate, err := g.importPreview(ctx, tx, imp)
+			if err != nil {
 				return nil, err
 			}
+			text := menus.Text("import_preview", menus.Data{"New": fresh, "Duplicate": duplicate})
+			return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, text, [][]uiButton{{btn("btn_import_commit", "import:commit"), btn("btn_back", "menu:import")}})}, nil
 		}
-		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("import_done", menus.Data{"Count": len(items)}), [][]uiButton{{btn("btn_back", "menu:import")}})}, nil
+		count, err := g.importCommit(ctx, tx, imp, imp.Hash)
+		if errors.Is(err, ErrConflict) {
+			return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("import_conflict"), [][]uiButton{{btn("btn_back", "menu:import")}})}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("import_done", menus.Data{"Count": count}), [][]uiButton{{btn("btn_back", "menu:import")}})}, nil
 	}
 	return []telegram.Out{g.mainMenu(ctx, tx, user, chat, edit)}, nil
 }
@@ -693,11 +629,11 @@ func (g *Game) handlePrivateText(ctx context.Context, tx pgx.Tx, m telegram.Mess
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("assign_prompt", menus.Data{"Code": code})})
 			return nil
 		}
-		if _, err := tx.Exec(ctx, `update country set player_id=$2,npc_order=null where game_id=1 and code=$1`, code, user); err != nil {
-			return err
+		if _, err := g.assignPlayer(ctx, tx, m.User, code, user); err != nil {
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text(assignErrorKey(err))})
+			g.clearUI(ctx, tx, m.User)
+			return nil
 		}
-		_, _ = tx.Exec(ctx, `update npc_slot set status='cancelled' where game_id=1 and country_code=$1 and status in ('waiting','prepared')`, code)
-		_, _ = tx.Exec(ctx, `update game set config_revision=config_revision+1 where id=1`)
 		g.clearUI(ctx, tx, m.User)
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("assign_ok", menus.Data{"Code": code, "User": user})})
 		if detail, err := g.countryDetail(ctx, tx, m.User, m.Chat, 0, code); err == nil {
@@ -711,8 +647,8 @@ func (g *Game) saveSecret(ctx context.Context, tx pgx.Tx, admin int64, countries
 	if len(countries) == 0 || strings.TrimSpace(body) == "" {
 		return "", ErrInvalid
 	}
-	var day string
-	if err := tx.QueryRow(ctx, `select game_day::text from game where id=1`).Scan(&day); err != nil {
+	day, err := g.repo.Day(ctx, tx)
+	if err != nil {
 		return "", err
 	}
 	if until != "" {
@@ -725,26 +661,17 @@ func (g *Game) saveSecret(ctx context.Context, tx pgx.Tx, admin int64, countries
 		end = &until
 	}
 	aud := []int64{admin}
-	rows, err := tx.Query(ctx, `select distinct player_id from country where game_id=1 and code=any($1) and player_id is not null`, countries)
+	players, err := g.repo.PlayerCountries(ctx, tx, countries)
 	if err != nil {
 		return "", err
 	}
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return "", err
-		}
-		aud = append(aud, id)
-	}
-	rows.Close()
+	aud = append(aud, players...)
 	noteID := uuid.NewString()
-	if _, err := tx.Exec(ctx, `insert into restricted_note(game_id,id,rev,start_day,end_day,audience,country_scopes,body,parties)
-		values(1,$1,1,$2,$3,$4,$5,$6,$7)`, noteID, day, end, aud, countries, body, countries); err != nil {
+	if err := g.repo.AddSecret(ctx, tx, noteID, day, end, aud, countries, body); err != nil {
 		return "", err
 	}
 	audit.Secret(noteID, 1, "created", countries, len(aud), day, until, false)
-	_, _ = tx.Exec(ctx, `update game set access_revision=access_revision+1 where id=1`)
+	_ = g.repo.BumpAccess(ctx, tx)
 	metrics.Secrets.WithLabelValues("created").Inc()
 	names := make([]string, 0, len(aud))
 	for _, id := range aud {
@@ -754,9 +681,8 @@ func (g *Game) saveSecret(ctx context.Context, tx pgx.Tx, admin int64, countries
 }
 
 func (g *Game) saveNote(ctx context.Context, tx pgx.Tx, admin int64, no int64, body string) (int, error) {
-	var pa, pb *string
-	var round int
-	if err := tx.QueryRow(ctx, `select round_no,party_a,party_b from battle where game_id=1 and battle_no=$1 order by round_no desc limit 1`, no).Scan(&round, &pa, &pb); err != nil {
+	round, pa, pb, err := g.repo.BattleParties(ctx, tx, no)
+	if err != nil {
 		return 0, err
 	}
 	parties := []string{}
@@ -766,23 +692,22 @@ func (g *Game) saveNote(ctx context.Context, tx pgx.Tx, admin int64, no int64, b
 	if pb != nil {
 		parties = append(parties, *pb)
 	}
-	var day string
-	if err := tx.QueryRow(ctx, `select game_day::text from game where id=1`).Scan(&day); err != nil {
+	day, err := g.repo.Day(ctx, tx)
+	if err != nil {
 		return 0, err
 	}
 	noteID := uuid.NewString()
-	if _, err := tx.Exec(ctx, `insert into restricted_note(game_id,id,rev,start_day,audience,country_scopes,body,parties,arbiter)
-		values(1,$1,1,$2,$3,$4,$5,$6,true)`, noteID, day, []int64{admin}, []string{}, body, parties); err != nil {
+	if err := g.repo.AddNote(ctx, tx, noteID, day, []int64{admin}, body, parties); err != nil {
 		return 0, err
 	}
 	audit.Secret(noteID, 1, "note_created", parties, 1, day, "", true)
-	_, _ = tx.Exec(ctx, `update game set access_revision=access_revision+1 where id=1`)
+	_ = g.repo.BumpAccess(ctx, tx)
 	return round, nil
 }
 
 func (g *Game) setGameDay(ctx context.Context, tx pgx.Tx, day string) error {
-	var head int64
-	if err := tx.QueryRow(ctx, `update game set game_day=$1,head=head+1,config_revision=config_revision+1 where id=1 returning head`, day).Scan(&head); err != nil {
+	head, err := g.repo.SetDay(ctx, tx, day)
+	if err != nil {
 		return err
 	}
 	return g.rebuild(ctx, tx, head)

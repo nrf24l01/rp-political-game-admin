@@ -59,7 +59,7 @@ func (g *Game) appendBattleInput(ctx context.Context, tx pgx.Tx, thread, msg, us
 		return err
 	}
 	if b.Status != "open" {
-		return errors.New("round_frozen")
+		return ErrRoundFrozen
 	}
 	if b.PartyA != "" || b.PartyB != "" {
 		if side == "" {
