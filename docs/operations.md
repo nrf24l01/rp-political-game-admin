@@ -107,6 +107,12 @@ docker compose pull
 docker compose up -d --wait
 ```
 
+CI публикует пару образов с неизменяемым тегом commit SHA, прогоняет smoke и
+открывает release-PR, который заменяет ссылки в `compose.yaml` на
+`game@sha256:…` и `engine@sha256:…` (файл `release.txt` фиксирует версию).
+После merge обычный `git pull --ff-only` получает уже проверенную пару.
+`latest` не является путём деплоя: две отдельные retag-операции не атомарны.
+
 `game` применяет миграции Goose под advisory lock до polling. Схема только
 вперёд: `001_core.sql` не редактируется, различия закрывает
 `002_reconcile_legacy.sql`. Несовместимый тип колонки останавливает

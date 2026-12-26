@@ -63,26 +63,29 @@ make generate
 ## Структура
 
 ```text
-cmd/{game,engine}          точки сборки зависимостей
-internal/config            типизированная конфигурация и секреты
-internal/app               жизненный цикл, пробы, остановка
-internal/domain            чистые правила и схемы
-internal/game              операции, права, транзакции, состояние мастеров
-internal/telegram/client   Bot API (единственный адаптер)
-internal/telegram/handlers разбор команд
-internal/telegram/views    шаблоны и кнопки
-internal/postgres          пул, миграции, SQL и типизированные операции
-internal/bus               протокол NATS
-internal/engine            worker, workflow, runtime, provider, bundle
-internal/audit, metrics    наблюдаемость
-internal/testkit           схемы БД и встроенный NATS для тестов
+cmd/{game,engine}                    точки сборки зависимостей
+internal/config                      типизированная конфигурация и секреты
+internal/app                         жизненный цикл, пробы, остановка
+internal/domain                      чистые правила, сценарий, доказательства, схемы
+internal/game                        входящий Telegram-адаптер и композиция
+internal/game/{administration,battles,chronicle,countries,delivery,jobs,knowledge,schedule,secrets}
+internal/telegram/{client,handlers,views}
+internal/postgres                    пул, миграции, sqlc и весь SQL
+internal/bus                         протокол NATS
+internal/engine                      фасад
+internal/engine/{worker,workflows,runtime,provider,bundle}
+internal/audit, internal/metrics, internal/testkit
 tests/{e2e,live,upgrade,smoke,testdata}
 ```
 
-Проверка направлений зависимостей — `internal/architecture`: domain не
-импортирует pgx/NATS/Eino/Telegram, engine не импортирует хранилище и
-Telegram, пакеты `internal/telegram/*` не импортируют хранилище, а
-`router.go`/`ui.go` не содержат SQL.
+`internal/architecture` проверяет все пакеты:
+
+- `domain` не импортирует pgx/NATS/Eino/Telegram/хранилище;
+- `engine/**` не импортирует БД и Telegram;
+- `telegram/**` не импортирует хранилище;
+- `internal/game/**` не импортирует Bot API DTO и шаблоны кнопок;
+- SQL-текст и вызовы `Query/Exec` существуют только в `internal/postgres`;
+- `internal/game/jobs` получает `Prepare/Apply/Read/Reserve/Current` как явные обязательные зависимости.
 
 ## Добавление миграции
 
@@ -90,16 +93,3 @@ Telegram, пакеты `internal/telegram/*` не импортируют хра�
 2. Никогда не редактируйте уже выпущенные миграции.
 3. Проверка: `make upgrade` (пустая схема, старая схема, несовместимый тип).
 4. Для новой таблицы — операция и тест, которые её используют.
-
-## Спецификационные проверки исторического каталога
-
-`internal/domain/world_checks_test.go` описывает более строгий контракт
-исторического атласа и требует `data/geography-macau.json`, которого нет в
-поставке. Файл сохранён под тегом:
-
-```bash
-go test -tags geocontract ./internal/domain
-```
-
-Это отдельная задача исторического каталога; основной набор зелёный не
-означает её решения.

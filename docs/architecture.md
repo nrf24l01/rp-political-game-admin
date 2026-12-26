@@ -34,14 +34,15 @@ Telegram ──► game ──► PostgreSQL
 | `engine` | protobuf, runtime, provider | PostgreSQL, Telegram, отправка пользователю |
 | `bus` | кодирование, маршрутизация, лимиты | правила боя, доступ к истории |
 
-Проверяется тестом `internal/architecture`. Дополнительно тест запрещает
-SQL в `internal/game/router.go` и `internal/game/ui.go`: весь SQL находится в
-`internal/postgres`.
+Проверяется тестом `internal/architecture` для всех пакетов: запрещённые
+импорты, отсутствие SQL-текста и вызовов `Query/Exec` вне `internal/postgres`,
+явные зависимости `game/jobs`.
 
 ## Один Compose
 
 `compose.yaml` — единственный файл запуска. Четыре сервиса, два GHCR-образа,
-ноль опубликованных портов. Инфраструктурные пароли генерируются при первом
+ноль опубликованных портов. Проверенная пара закрепляется по digest release-PR
+(`deploy/pin-release.sh`); последовательное обновление `latest` не используется. Инфраструктурные пароли генерируются при первом
 старте в отдельные тома; каждая роль видит только свой секрет. Подробности —
 [docs/operations.md](operations.md).
 
@@ -74,6 +75,13 @@ SQL в `internal/game/router.go` и `internal/game/ui.go`: весь SQL нахо
 
 Повтор update, результата или импорта не создаёт второго игрового действия.
 Закрытый раунд отвечает отдельным состоянием, а не «сохранено».
+
+## Движок
+
+`internal/engine/worker` управляет pull/ACK/NAK и heartbeat;
+`internal/engine/workflows` выбирает стадии; `internal/engine/runtime` хранит
+неизменяемый `Config` с лимитами, дедлайнами и тарифами; `provider` отвечает
+только за HTTP. Глобального `ConfigureDeadlines` больше нет.
 
 ## Схема данных
 
