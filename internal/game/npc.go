@@ -54,7 +54,7 @@ func (g *Game) tickNPC(ctx context.Context) {
 	now := clock().In(loc)
 	// Empty placeholders keep each country's original five-minute offset when a
 	// neighbour is paused; the code, not a new ordinal, identifies the slot.
-	rows, err := g.DB.Query(ctx, `select code,npc_order,active from country where game_id=1 and player_id is null order by npc_order`)
+	rows, err := g.DB.Query(ctx, `select code,npc_order,active,npc_enabled from country where game_id=1 and player_id is null and npc_order is not null order by npc_order`)
 	if err != nil {
 		return
 	}
@@ -62,12 +62,12 @@ func (g *Game) tickNPC(ctx context.Context) {
 	for rows.Next() {
 		var code string
 		var order int
-		var active bool
-		if rows.Scan(&code, &order, &active) == nil && order > 0 {
+		var active, enabled bool
+		if rows.Scan(&code, &order, &active, &enabled) == nil && order > 0 {
 			for len(codes) < order-1 {
 				codes = append(codes, "")
 			}
-			if active {
+			if active && enabled {
 				codes = append(codes, code)
 			} else {
 				codes = append(codes, "")
@@ -97,6 +97,12 @@ func (g *Game) tickNPC(ctx context.Context) {
 		metrics.Error("db", "internal")
 		slog.Warn("npc_missed_update_failed")
 	}
+	if _, err := g.DB.Exec(ctx, `update npc_slot s set status='cancelled' where s.game_id=1 and s.status='waiting'
+		and exists (select 1 from country c where c.game_id=s.game_id and c.code=s.country_code
+			and (c.player_id is not null or not c.npc_enabled or c.npc_order is null))`); err != nil {
+		metrics.Error("db", "internal")
+		slog.Warn("npc_cancel_disabled_failed")
+	}
 	g.startSlots(ctx)
 	g.publishPrepared(ctx)
 }
@@ -122,7 +128,7 @@ func (g *Game) startSlots(ctx context.Context) {
 		_ = thread
 		rows, err := tx.Query(ctx, `select local_day::text,cycle,country_code from npc_slot s
 			where game_id=1 and status='waiting' and due_at<=now() and due_at>now()-make_interval(secs => $1)
-			and exists (select 1 from country c where c.game_id=s.game_id and c.code=s.country_code and c.active and c.player_id is null)
+			and exists (select 1 from country c where c.game_id=s.game_id and c.code=s.country_code and c.active and c.npc_enabled and c.player_id is null and c.npc_order is not null)
 			for update skip locked limit 1`, g.Config.Window.Seconds())
 		if err != nil {
 			return err
@@ -147,7 +153,9 @@ func (g *Game) startSlots(ctx context.Context) {
 		rows.Close()
 		for _, s := range slots {
 			var player *int64
-			if err := tx.QueryRow(ctx, `select player_id from country where game_id=1 and code=$1 and active`, s.country).Scan(&player); err != nil || player != nil {
+			var npcOrder *int
+			var npcEnabled bool
+			if err := tx.QueryRow(ctx, `select player_id,npc_order,npc_enabled from country where game_id=1 and code=$1 and active`, s.country).Scan(&player, &npcOrder, &npcEnabled); err != nil || player != nil || npcOrder == nil || !npcEnabled {
 				_, _ = tx.Exec(ctx, `update npc_slot set status='cancelled' where game_id=1 and local_day=$1 and cycle=$2 and country_code=$3`, s.day, s.cycle, s.country)
 				continue
 			}
@@ -213,8 +221,9 @@ func (g *Game) publishPrepared(ctx context.Context) {
 			return nil
 		}
 		var player *int64
-		var active bool
-		if err := tx.QueryRow(ctx, `select player_id,active from country where game_id=1 and code=$1`, country).Scan(&player, &active); err != nil || player != nil || !active {
+		var active, npcEnabled bool
+		var npcOrder *int
+		if err := tx.QueryRow(ctx, `select player_id,active,npc_order,npc_enabled from country where game_id=1 and code=$1`, country).Scan(&player, &active, &npcOrder, &npcEnabled); err != nil || player != nil || !active || npcOrder == nil || !npcEnabled {
 			_, _ = tx.Exec(ctx, `update npc_slot set status='cancelled' where job_id=$1`, jobID)
 			_, _ = tx.Exec(ctx, `update delivery set status='superseded' where job_id=$1`, jobID)
 			_, _ = tx.Exec(ctx, `update job set status='superseded',error_code='stale',updated_at=now() where id=$1`, jobID)

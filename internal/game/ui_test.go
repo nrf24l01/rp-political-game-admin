@@ -5,6 +5,7 @@ package game
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
@@ -113,5 +114,61 @@ func TestAdminSecretWizardAndBattleButtons(t *testing.T) {
 	testkit.Must(t, g.DB.QueryRow(ctx, `select body from question_input limit 1`).Scan(&qBody))
 	if qBody != "Есть ли охрана на R7?" {
 		t.Fatalf("question=%q", qBody)
+	}
+}
+
+func TestAdminTogglesNPCCountry(t *testing.T) {
+	g, _ := setup(t)
+	ctx := t.Context()
+	admin := telegram.Update{ID: 1, Message: telegram.Message{ID: 10, Chat: 900, User: 900, Private: true}}
+	var detail telegram.Out
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		outs, err := g.countryDetail(ctx, tx, 900, 900, 0, "ES")
+		if err != nil {
+			return err
+		}
+		detail = outs[0]
+		if !strings.Contains(detail.Text, "включены") {
+			t.Fatalf("ES not enabled by default: %q", detail.Text)
+		}
+		return nil
+	}))
+	// Turn the neural network off for ES from the button.
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		_, err := g.runAction(ctx, tx, admin, "country:ES:npcoff")
+		return err
+	}))
+	var enabled bool
+	testkit.Must(t, g.DB.QueryRow(ctx, `select npc_enabled from country where code='ES'`).Scan(&enabled))
+	if enabled {
+		t.Fatal("ES still enabled")
+	}
+	// Disabled country gets no due slot and its old waiting slots are cancelled.
+	g.Now = func() time.Time { return time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC) }
+	_, err := g.DB.Exec(ctx, `update game set enabled_at=now()`)
+	testkit.Must(t, err)
+	_, err = g.DB.Exec(ctx, `insert into npc_slot(game_id,local_day,cycle,country_code,due_at,status,generation)
+		values(1,'2036-01-01',0,'ES',now(),'waiting',0)`)
+	testkit.Must(t, err)
+	g.TickNPC(ctx)
+	var esSlots int
+	testkit.Must(t, g.DB.QueryRow(ctx, `select count(*) from npc_slot where country_code='ES' and status in ('waiting','prepared','active','sending')`).Scan(&esSlots))
+	if esSlots != 0 {
+		t.Fatalf("disabled ES got scheduled slots: %d", esSlots)
+	}
+	// Enable it back: it can be scheduled again.
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		_, err := g.runAction(ctx, tx, admin, "country:ES:npcon")
+		return err
+	}))
+	testkit.Must(t, g.DB.QueryRow(ctx, `select npc_enabled from country where code='ES'`).Scan(&enabled))
+	if !enabled {
+		t.Fatal("ES not re-enabled")
+	}
+	// A player country cannot be toggled.
+	var playerCountry int
+	testkit.Must(t, g.DB.QueryRow(ctx, `select count(*) from country where code='GB' and npc_order is null`).Scan(&playerCountry))
+	if playerCountry != 1 {
+		t.Fatal("GB must stay a player country")
 	}
 }

@@ -19,6 +19,7 @@ type Config struct {
 	Step, Window, Buffer        time.Duration
 	Scenario, BaseURL, LogLevel string
 	Reactions                   bool
+	NPCCountries                []string // nil = all scenario NPC countries; empty = none
 }
 
 // LoadConfig reads application settings from config.yml (CONFIG_PATH overrides
@@ -41,6 +42,9 @@ func LoadConfig() (Config, error) {
 	c.Window = f.Schedule.Window.Std()
 	c.Buffer = f.Schedule.TopicBufferTTL.Std()
 	c.LogLevel = f.Logging.Level
+	if f.NPC.Countries != nil {
+		c.NPCCountries = append([]string{}, f.NPC.Countries...)
+	}
 
 	id, key, _ := strings.Cut(os.Getenv("TELEGRAM_BOT_TOKEN"), ":")
 	c.BotID, _ = strconv.ParseInt(id, 10, 64)

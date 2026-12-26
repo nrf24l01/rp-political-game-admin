@@ -205,8 +205,9 @@ func (g *Game) check(ctx context.Context, tx pgx.Tx, r *Run) error {
 			return ErrStale
 		}
 		var player *int64
-		var active bool
-		if err := tx.QueryRow(ctx, `select player_id,active from country where game_id=1 and code=$1`, r.Meta.Country).Scan(&player, &active); err != nil || player != nil || !active {
+		var active, npcEnabled bool
+		var npcOrder *int
+		if err := tx.QueryRow(ctx, `select player_id,active,npc_order,npc_enabled from country where game_id=1 and code=$1`, r.Meta.Country).Scan(&player, &active, &npcOrder, &npcEnabled); err != nil || player != nil || !active || npcOrder == nil || !npcEnabled {
 			return ErrStale
 		}
 	case bus.Battle:

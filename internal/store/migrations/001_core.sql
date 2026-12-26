@@ -9,7 +9,7 @@ CREATE TABLE game (
 );
 CREATE TABLE country (
  game_id bigint REFERENCES game, code text, title text NOT NULL, player_id bigint,
- npc_order smallint, active boolean NOT NULL DEFAULT true, profile jsonb, PRIMARY KEY(game_id,code),
+ npc_order smallint, active boolean NOT NULL DEFAULT true, npc_enabled boolean NOT NULL DEFAULT true, profile jsonb, PRIMARY KEY(game_id,code),
  UNIQUE(game_id,npc_order), CHECK (player_id IS NULL OR npc_order IS NULL)
 );
 CREATE TABLE tg_seen (bot_id bigint, update_id bigint, received_at timestamptz NOT NULL DEFAULT now(),

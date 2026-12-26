@@ -165,7 +165,7 @@ func (g *Game) menuSection(ctx context.Context, tx pgx.Tx, user, chat, edit int6
 		btnRows := [][]uiButton{{btn("btn_schedule_on", "schedule:on"), btn("btn_schedule_off", "schedule:off")}, {btn("btn_countries", "menu:players")}, back[0]}
 		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, text, btnRows)}, nil
 	case "players":
-		rows, err := tx.Query(ctx, `select code,title,coalesce(player_id,0),active from country where game_id=1 order by npc_order nulls last, code`)
+		rows, err := tx.Query(ctx, `select code,title,coalesce(player_id,0),active,npc_order is not null,npc_enabled from country where game_id=1 order by npc_order nulls last, code`)
 		if err != nil {
 			return nil, err
 		}
@@ -176,11 +176,11 @@ func (g *Game) menuSection(ctx context.Context, tx pgx.Tx, user, chat, edit int6
 		for rows.Next() {
 			var code, title string
 			var player int64
-			var active bool
-			if err := rows.Scan(&code, &title, &player, &active); err != nil {
+			var active, npc, npcEnabled bool
+			if err := rows.Scan(&code, &title, &player, &active, &npc, &npcEnabled); err != nil {
 				return nil, err
 			}
-			list = append(list, menus.Data{"Code": code, "Title": title, "Player": player, "Active": active})
+			list = append(list, menus.Data{"Code": code, "Title": title, "Player": player, "Active": active, "NPC": npc, "Enabled": npcEnabled})
 			row = append(row, uiButton{text: code, command: "country:" + code})
 			if len(row) == 4 {
 				btnRows = append(btnRows, row)
@@ -276,20 +276,28 @@ func (g *Game) battleDetail(ctx context.Context, tx pgx.Tx, user, chat, edit, no
 func (g *Game) countryDetail(ctx context.Context, tx pgx.Tx, user, chat, edit int64, code string) ([]telegram.Out, error) {
 	var title string
 	var player int64
-	var active bool
-	err := tx.QueryRow(ctx, `select title,coalesce(player_id,0),active from country where game_id=1 and code=$1`, code).Scan(&title, &player, &active)
+	var active, npc, npcEnabled bool
+	err := tx.QueryRow(ctx, `select title,coalesce(player_id,0),active,npc_order is not null,npc_enabled from country where game_id=1 and code=$1`, code).Scan(&title, &player, &active, &npc, &npcEnabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("invalid"), [][]uiButton{{btn("btn_back", "menu:players")}})}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	text := menus.Text("country_detail", menus.Data{"Code": code, "Title": title, "Player": player, "Active": active})
-	rows := [][]uiButton{
-		{btn("btn_pause", "country:"+code+":pause"), btn("btn_resume", "country:"+code+":resume")},
-		{btn("btn_assign", "flow:assign:"+code)},
-		{btn("btn_back", "menu:players"), btn("btn_main", "menu:main")},
+	text := menus.Text("country_detail", menus.Data{"Code": code, "Title": title, "Player": player, "Active": active, "NPC": npc, "Enabled": npcEnabled})
+	var rows [][]uiButton
+	if player == 0 && npc {
+		if npcEnabled {
+			rows = append(rows, []uiButton{btn("btn_npc_off", "country:"+code+":npcoff")})
+		} else {
+			rows = append(rows, []uiButton{btn("btn_npc_on", "country:"+code+":npcon")})
+		}
 	}
+	rows = append(rows,
+		[]uiButton{btn("btn_pause", "country:"+code+":pause"), btn("btn_resume", "country:"+code+":resume")},
+		[]uiButton{btn("btn_assign", "flow:assign:"+code)},
+		[]uiButton{btn("btn_back", "menu:players"), btn("btn_main", "menu:main")},
+	)
 	return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, text, rows)}, nil
 }
 
@@ -547,6 +555,22 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 					return nil, err
 				}
 				_, _ = tx.Exec(ctx, `update game set config_revision=config_revision+1 where id=1`)
+			case "npcon", "npcoff":
+				enabled := parts[2] == "npcon"
+				tag, err := tx.Exec(ctx, `update country set npc_enabled=$2 where game_id=1 and code=$1 and player_id is null and npc_order is not null`, code, enabled)
+				if err != nil {
+					return nil, err
+				}
+				if tag.RowsAffected() == 0 {
+					return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("invalid"), [][]uiButton{{btn("btn_back", "menu:players")}})}, nil
+				}
+				if !enabled {
+					if _, err := tx.Exec(ctx, `update npc_slot set status='cancelled' where game_id=1 and country_code=$1 and status in ('waiting','prepared')`, code); err != nil {
+						return nil, err
+					}
+				}
+				_, _ = tx.Exec(ctx, `update game set config_revision=config_revision+1 where id=1`)
+				audit.Command(0, chat, 0, user, edit, "country:"+code+":"+parts[2], "applied", map[string]any{"country": code, "npc_enabled": enabled})
 			}
 		}
 		return g.countryDetail(ctx, tx, user, chat, edit, code)

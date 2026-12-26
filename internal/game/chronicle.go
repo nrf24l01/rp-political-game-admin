@@ -54,19 +54,35 @@ func (g *Game) Init(ctx context.Context) error {
 			if !match {
 				return errors.New("installation_mismatch")
 			}
+			// NPC country list is managed by the admin in Telegram after start;
+			// config.yml is only the initial default for a fresh installation.
 			return nil
 		}
 		if _, err = tx.Exec(ctx, `insert into scenario(version,data) values($1,$2)`, s.Version, s); err != nil {
 			return err
 		}
-		n := 0
+		npcList, err := g.npcCountryList()
+		if err != nil {
+			return err
+		}
+		orderMap := map[string]int{}
+		enabled := map[string]bool{}
+		for i, code := range npcList {
+			orderMap[code] = i + 1
+			enabled[code] = true
+		}
 		for _, c := range s.Countries {
 			var order *int
+			on := false
 			if c.Player == 0 {
-				n++
-				order = &n
+				if n, ok := orderMap[c.Code]; ok {
+					v := n
+					order = &v
+					on = true
+				}
 			}
-			if _, err = tx.Exec(ctx, `insert into country(game_id,code,title,player_id,npc_order,profile) values(1,$1,$2,nullif($3::bigint,0),$4,$5)`, c.Code, c.Title, c.Player, order, map[string]string{"text": c.Profile}); err != nil {
+			if _, err = tx.Exec(ctx, `insert into country(game_id,code,title,player_id,npc_order,active,npc_enabled,profile)
+				values(1,$1,$2,nullif($3::bigint,0),$4,true,$5,$6)`, c.Code, c.Title, c.Player, order, on, map[string]string{"text": c.Profile}); err != nil {
 				return err
 			}
 		}
@@ -82,6 +98,40 @@ func (g *Game) Init(ctx context.Context) error {
 		return publishSnapshot(ctx, tx, 0, state)
 	})
 }
+
+// npcCountryList returns the configured NPC countries in schedule order.
+// nil config means all scenario NPC countries; an empty list disables NPC.
+func (g *Game) npcCountryList() ([]string, error) {
+	byCode := map[string]domain.Country{}
+	var all []string
+	for _, c := range g.Scenario.Countries {
+		byCode[c.Code] = c
+		if c.Player == 0 {
+			all = append(all, c.Code)
+		}
+	}
+	if g.Config.NPCCountries == nil {
+		return all, nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(g.Config.NPCCountries))
+	for _, code := range g.Config.NPCCountries {
+		c, ok := byCode[code]
+		if !ok {
+			return nil, errors.New("unknown_npc_country:" + code)
+		}
+		if c.Player != 0 {
+			return nil, errors.New("npc_country_is_player:" + code)
+		}
+		if seen[code] {
+			continue
+		}
+		seen[code] = true
+		out = append(out, code)
+	}
+	return out, nil
+}
+
 func publishSnapshot(ctx context.Context, tx pgx.Tx, head int64, state projection) error {
 	var day string
 	if err := tx.QueryRow(ctx, `update game set ready=$1,blocked=$2 where id=1 and head>=$1 and ready<=$1 returning game_day::text`, head, state.Blocked).Scan(&day); err != nil {

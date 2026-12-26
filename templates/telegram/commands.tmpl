@@ -50,9 +50,9 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{end}}{{else}}Пока нет публичных сообщений.{{end}}{{end}}
 {{define "menu_import"}}Импорт истории из подготовленной выгрузки. Сначала проверьте количество новых и повторных сообщений.{{end}}
 {{define "menu_players"}}Страны и игроки:{{range .Countries}}
-{{.Code}} · {{.Title}} · {{if .Player}}игрок {{.Player}}{{else}}{{if .Active}}NPC{{else}}пауза{{end}}{{end}}{{end}}{{end}}
+{{.Code}} · {{.Title}} · {{if .Player}}игрок {{.Player}}{{else}}{{if .NPC}}{{if .Enabled}}{{if .Active}}NPC{{else}}пауза{{end}}{{else}}нейросеть выкл.{{end}}{{else}}не NPC{{end}}{{end}}{{end}}{{end}}
 {{define "country_detail"}}{{.Code}} · {{.Title}}
-{{if .Player}}Игрок: {{.Player}}{{else}}{{if .Active}}NPC, публикации включены{{else}}Публикации приостановлены{{end}}{{end}}{{end}}
+{{if .Player}}Игрок: {{.Player}}{{else}}{{if .NPC}}{{if .Enabled}}{{if .Active}}NPC, публикации включены{{else}}Публикации приостановлены{{end}}{{else}}Нейросеть за эту страну выключена.{{end}}{{else}}Страна не входит в список NPC-стран сценария.{{end}}{{end}}{{end}}
 {{define "battle_detail"}}B{{.No}} · раунд {{.Round}} · {{.Status}}
 Вводных: {{.Inputs}}. Ветка: {{.Thread}}.{{end}}
 {{define "secret_wizard"}}Новый секрет.
@@ -105,3 +105,6 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{define "menu_secrets_list"}}{{if .Notes}}{{range .Notes}}
 • {{.ID}} · {{if .Arbiter}}уточнение{{else}}{{if .Parties}}{{.Parties}}{{else}}личное{{end}}{{end}}{{if .Until}} · до {{.Until}}{{end}}{{end}}{{else}}Записей нет.{{end}}{{end}}
 {{define "check_running"}}Расчёт этого раунда уже выполняется.{{end}}
+
+{{define "btn_npc_off"}}Выключить нейросеть{{end}}
+{{define "btn_npc_on"}}Включить нейросеть{{end}}

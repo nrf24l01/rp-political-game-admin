@@ -7,6 +7,7 @@ package config
 import (
 	"errors"
 	"os"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -63,12 +64,17 @@ type Logging struct {
 	Level string `yaml:"level"`
 }
 
+type NPC struct {
+	Countries []string `yaml:"countries"`
+}
+
 type File struct {
 	Telegram Telegram `yaml:"telegram"`
 	Game     Game     `yaml:"game"`
 	Schedule Schedule `yaml:"schedule"`
 	LLM      LLM      `yaml:"llm"`
 	Logging  Logging  `yaml:"logging"`
+	NPC      NPC      `yaml:"npc"`
 }
 
 func Path() string {
@@ -89,6 +95,11 @@ func LoadFrom(path string) (File, error) {
 	}
 	if err := yaml.Unmarshal(raw, &f); err != nil {
 		return f, err
+	}
+	if f.NPC.Countries != nil {
+		for i, c := range f.NPC.Countries {
+			f.NPC.Countries[i] = strings.ToUpper(strings.TrimSpace(c))
+		}
 	}
 	if err := Validate(f); err != nil {
 		return f, err
@@ -145,6 +156,13 @@ func Validate(f File) error {
 	case "", "debug", "info", "warn", "error":
 	default:
 		return errors.New("invalid_log_level")
+	}
+	seenNPC := map[string]bool{}
+	for _, code := range f.NPC.Countries {
+		if len(code) != 2 || code[0] < 'A' || code[0] > 'Z' || code[1] < 'A' || code[1] > 'Z' || seenNPC[code] {
+			return errors.New("invalid_npc_country:" + code)
+		}
+		seenNPC[code] = true
 	}
 	return nil
 }
