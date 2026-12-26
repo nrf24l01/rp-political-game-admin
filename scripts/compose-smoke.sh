@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 unset DATABASE_URL POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB NATS_URL \
     NATS_GAME_USER NATS_GAME_PASSWORD NATS_ENGINE_USER NATS_ENGINE_PASSWORD \
     TELEGRAM_BOT_TOKEN LLM_API_KEY
-export TEST_MODE=true TELEGRAM_BOT_TOKEN='42:local-smoke-token' LLM_API_KEY='' 
+export TEST_MODE=true TELEGRAM_BOT_TOKEN='42:local-smoke-token' LLM_API_KEY='' CONFIG_FILE=config.yml.example
 export BUILDX_BUILDER="${BUILDX_BUILDER:-default}"
 project="rp1936-smoke-$(date +%s)-$$"
 compose() {

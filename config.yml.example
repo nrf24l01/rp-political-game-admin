@@ -1,6 +1,6 @@
-# Application configuration. Deployment endpoints and secrets are passed via the
-# process environment (no .env file is required): DATABASE_URL, NATS_URL,
-# NATS_*_USER/PASSWORD, TELEGRAM_BOT_TOKEN, LLM_API_KEY.
+# Example configuration. Copy to config.yml (gitignored) and fill in secrets.
+#   cp config.yml.example config.yml && vim config.yml
+# config.yml is ignored by git; never commit tokens/keys.
 telegram:
   admin_user_id: 193600001
   # Впишите токен BotFather. Можно не коммитить: файл только ваш.

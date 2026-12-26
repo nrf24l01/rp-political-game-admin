@@ -30,7 +30,7 @@ services:
         apk add --no-cache make coreutils diffutils protobuf-dev build-base git
         mkdir -p /work
         cp -r /src/Makefile /src/go.mod /src/go.sum /src/sqlc.yaml /src/cmd /src/contracts \
-          /src/internal /src/templates /src/scripts /src/deploy /src/tests /src/data /src/config.yml /work/
+          /src/internal /src/templates /src/scripts /src/deploy /src/tests /src/data /src/config.yml.example /work/
         cd /work
         make build verify
 

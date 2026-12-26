@@ -57,7 +57,12 @@ services:
       DATABASE_URL: ${DATABASE_URL:?}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
     volumes:
-      - ./config.yml:/app/config.yml:ro
+      - type: bind
+        source: ${CONFIG_FILE:-config.yml}
+        target: /app/config.yml
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ./data
         target: /data
@@ -79,7 +84,12 @@ services:
       NATS_ENGINE_PASSWORD: ${NATS_ENGINE_PASSWORD:?}
       LLM_API_KEY: ${LLM_API_KEY:-}
     volumes:
-      - ./config.yml:/app/config.yml:ro
+      - type: bind
+        source: ${CONFIG_FILE:-config.yml}
+        target: /app/config.yml
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck: *app-health
 
 networks:

@@ -7,9 +7,12 @@
 ```bash
 git clone https://github.com/nrf24l01/rp-political-game-admin.git
 cd rp-political-game-admin
+cp config.yml.example config.yml
 vim config.yml
 docker compose up -d --build
 ```
+
+`config.yml` добавлен в `.gitignore` и в образ не вшивается — она монтируется в контейнеры. Токены и ключи остаются только у вас на сервере. `config.yml.example` — шаблон для копирования.
 
 В `config.yml` заполните:
 
@@ -18,7 +21,7 @@ docker compose up -d --build
 - `llm.base_url`, `llm.model`, `llm.api_key` — провайдер и ключ модели;
 - при необходимости `game.timezone`, `schedule.*`, `npc.countries`, `logging.level`.
 
-Не коммитьте `config.yml` после вписывания токенов. `game_chat_id` не нужен: после старта ведущий в ветке «События» пишет `/reg`, бот запоминает группу и ветку. Затем `/start` в личке открывает меню с кнопками.
+Не коммитьте `config.yml` после вписывания токенов: он уже в `.gitignore`. `game_chat_id` не нужен: после старта ведущий в ветке «События» пишет `/reg`, бот запоминает группу и ветку. Затем `/start` в личке открывает меню с кнопками.
 
 Никаких `.env` и `export` не требуется. PostgreSQL/NATS поднимаются с локальными внутренними дефолтами и не публикуют порты; для смены их паролей можно отредактировать `compose.yaml` или экспортировать переменные окружения.
 

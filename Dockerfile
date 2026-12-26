@@ -18,10 +18,8 @@ EXPOSE 8000
 
 FROM runtime AS game
 COPY --from=build /out/game /app/game
-COPY --chown=app:app config.yml /app/config.yml
 ENTRYPOINT ["/app/game"]
 
 FROM runtime AS engine
 COPY --from=build /out/engine /app/engine
-COPY --chown=app:app config.yml /app/config.yml
 ENTRYPOINT ["/app/engine"]

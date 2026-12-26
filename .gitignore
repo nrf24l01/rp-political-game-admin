@@ -3,3 +3,7 @@
 bin/
 .tools/
 *.dump
+
+# Local secrets and instance configuration (copy config.yml.example)
+config.yml
+config.local.yml
