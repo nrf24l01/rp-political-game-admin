@@ -1,6 +1,6 @@
 //go:build integration
 
-package engine
+package worker
 
 import (
 	"context"
@@ -42,10 +42,7 @@ func setupGame(t *testing.T) *mockGame {
 func (g *mockGame) start(t *testing.T, work Workflow) *bus.Bus {
 	t.Helper()
 	b := testkit.Connect(t, g.NC.ConnectedUrl(), "engine")
-	w := newWorker(b, work)
-	w.heartbeat = testAckWait / 6
-	w.deliveryTimeout = g.deliveryTimeout
-	w.retryBase = 40 * time.Millisecond
+	w := newWorker(b, work, Config{Slots: 2, Heartbeat: testAckWait / 6, DeliveryTimeout: g.deliveryTimeout, RetryBase: 40 * time.Millisecond})
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- w.run(ctx) }()

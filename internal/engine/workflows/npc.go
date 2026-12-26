@@ -1,17 +1,15 @@
-package engine
+package workflows
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
-	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/runtime"
+	"github.com/nrf24l01/rp-political-game-admin/internal/engine/worker"
 )
 
 type npcOption struct {
@@ -28,9 +26,11 @@ type npcOption struct {
 	CauseRef *string `json:"cause_ref"`
 }
 
+// npc runs the three fixed stages: plan the public options, let restricted
+// sources remove unsafe ones, then write only the selected option.
 func (s *Service) npc(ctx context.Context, reply *pb.ContextReply, in domain.Input) (*pb.PublicResult, []byte, error) {
 	if in.Country == "" {
-		return nil, nil, ErrInvalid
+		return nil, nil, worker.ErrInvalid
 	}
 	allowed := in.Allowed()
 	for _, f := range in.State {
@@ -43,9 +43,8 @@ func (s *Service) npc(ctx context.Context, reply *pb.ContextReply, in domain.Inp
 		"evidence": in.Evidence, "state": in.State, "recent": in.Recent,
 		"places": in.Places, "aliases": in.Entities,
 	}
-	tools := s.toolSet(reply.Scope, &in, &allowed, npcTools)
 	facts := in.State
-	validatePlan := func(_ string, raw json.RawMessage) error {
+	validatePlan := func(raw json.RawMessage) error {
 		if domain.Validate("npc_plan", raw) != nil {
 			return fmt.Errorf("%w: npc_plan JSON schema mismatch: options array, each with local_id a/b/c, kind, action, refs, requires, thread, cause_ref", runtime.ErrInvalid)
 		}
@@ -80,20 +79,19 @@ func (s *Service) npc(ctx context.Context, reply *pb.ContextReply, in domain.Inp
 		}
 		return nil
 	}
-	out, err := runtime.Run(ctx, s.Model, "npc_plan", payload, tools, validatePlan)
+	out, err := s.run(ctx, "npc_plan", payload, s.reads(reply.Scope, &allowed), validatePlan)
 	if err != nil {
-		failMetric("npc_plan", err)
-		return nil, nil, classify(err)
+		return nil, nil, err
 	}
 	var plan struct {
 		Options []npcOption `json:"options"`
 	}
 	if json.Unmarshal(out, &plan) != nil {
-		return nil, nil, ErrInvalid
+		return nil, nil, worker.ErrInvalid
 	}
 	plan.Options = compatibleOptions(plan.Options, facts, allowed)
 	if len(plan.Options) == 0 {
-		return nil, nil, ErrSkip
+		return nil, nil, worker.ErrSkip
 	}
 	selected := &plan.Options[0]
 	restricted, err := s.restricted(ctx, reply.Scope)
@@ -106,7 +104,7 @@ func (s *Service) npc(ctx context.Context, reply *pb.ContextReply, in domain.Inp
 			return nil, nil, err
 		}
 		if choice == "" {
-			return nil, nil, ErrSkip
+			return nil, nil, worker.ErrSkip
 		}
 		found := false
 		for i := range plan.Options {
@@ -116,7 +114,7 @@ func (s *Service) npc(ctx context.Context, reply *pb.ContextReply, in domain.Inp
 			}
 		}
 		if !found {
-			return nil, nil, ErrInvalid
+			return nil, nil, worker.ErrInvalid
 		}
 	}
 	// Only the selected public option crosses into the writing stage. Its
@@ -137,7 +135,7 @@ func (s *Service) npc(ctx context.Context, reply *pb.ContextReply, in domain.Inp
 		"country": in.Country, "date": in.Date, "evidence": in.Evidence,
 		"state": in.State, "option": selected,
 	}
-	validateWrite := func(_ string, raw json.RawMessage) error {
+	validateWrite := func(raw json.RawMessage) error {
 		if domain.Validate("npc_write", raw) != nil {
 			return fmt.Errorf("%w: npc_write JSON schema mismatch: fields text and refs", runtime.ErrInvalid)
 		}
@@ -155,22 +153,20 @@ func (s *Service) npc(ctx context.Context, reply *pb.ContextReply, in domain.Inp
 		}
 		return nil
 	}
-	written, err := runtime.Run(ctx, s.Model, "npc_write", writePayload, nil, validateWrite)
-	if err != nil {
-		failMetric("npc_write", err)
-		return nil, nil, classify(err)
-	}
-	fixed, err := s.reviewed(ctx, "npc_write", written, writePayload, in, selected, validateWrite)
+	written, err := s.run(ctx, "npc_write", writePayload, nil, validateWrite)
 	if err != nil {
 		return nil, nil, err
 	}
-	written = fixed
+	written, err = s.reviewed(ctx, "npc_write", written, writePayload, in, selected, validateWrite)
+	if err != nil {
+		return nil, nil, err
+	}
 	var w struct {
 		Text string   `json:"text"`
 		Refs []string `json:"refs"`
 	}
 	if json.Unmarshal(written, &w) != nil {
-		return nil, nil, ErrInvalid
+		return nil, nil, worker.ErrInvalid
 	}
 	post := &pb.PublicPost{
 		Text: w.Text, Refs: w.Refs, Thread: selected.Thread, Action: selected.Action,
@@ -207,37 +203,13 @@ func compatibleOptions(options []npcOption, facts []domain.Fact, allowed domain.
 	return keep
 }
 
-func (s *Service) restricted(ctx context.Context, scope *pb.Scope) ([]domain.Source, error) {
-	read := &pb.Read{Scope: scope, Query: &pb.Read_Restrictions{Restrictions: &pb.RestrictedChoice{}}}
-	reply := new(pb.ReadReply)
-	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err := s.Bus.Request(tctx, bus.Restrictions, read, reply)
-	cancel()
-	if err != nil {
-		return nil, errors.New("restrictions_unavailable")
-	}
-	if reply.Code == bus.Stale {
-		return nil, ErrStale
-	}
-	if reply.Code != bus.OK {
-		return nil, ErrInvalid
-	}
-	var page struct {
-		Sources []domain.Source `json:"sources"`
-	}
-	if json.Unmarshal(reply.PageJson, &page) != nil {
-		return nil, ErrInvalid
-	}
-	return page.Sources, nil
-}
-
 func (s *Service) selectNpc(ctx context.Context, in domain.Input, options []npcOption, restricted []domain.Source) (string, error) {
 	payload := map[string]any{"country": in.Country, "options": options, "restricted": restricted}
 	valid := map[string]bool{"": true}
 	for _, o := range options {
 		valid[o.LocalID] = true
 	}
-	validate := func(_ string, raw json.RawMessage) error {
+	validate := func(raw json.RawMessage) error {
 		if domain.Validate("npc_select", raw) != nil {
 			return fmt.Errorf("%w: npc_select JSON schema mismatch: only field choice with offered local_id or null", runtime.ErrInvalid)
 		}
@@ -256,16 +228,15 @@ func (s *Service) selectNpc(ctx context.Context, in domain.Input, options []npcO
 		}
 		return nil
 	}
-	out, err := runtime.Run(ctx, s.Model, "npc_select", payload, nil, validate)
+	out, err := s.run(ctx, "npc_select", payload, nil, validate)
 	if err != nil {
-		failMetric("npc_select", err)
-		return "", classify(err)
+		return "", err
 	}
 	var sel struct {
 		Choice *string `json:"choice"`
 	}
 	if json.Unmarshal(out, &sel) != nil {
-		return "", ErrInvalid
+		return "", worker.ErrInvalid
 	}
 	if sel.Choice == nil {
 		return "", nil

@@ -1,4 +1,4 @@
-package engine
+package workflows
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
+	"github.com/nrf24l01/rp-political-game-admin/internal/engine/worker"
 )
 
 type scripted struct{ reply string }
@@ -48,7 +49,7 @@ func TestNPCPlanRejectsUnmetRequires(t *testing.T) {
 	bad := []domain.Fact{{Subject: "ES.ports", Key: "stage", Value: "completed"}}
 	s := &Service{Model: &scripted{reply: npcReply(t, bad, "")}}
 	_, _, err := s.Workflow(t.Context(), bus.NPC, &pb.ContextReply{Scope: &pb.Scope{}, InputJson: npcInput(t)})
-	if !errors.Is(err, ErrInvalid) {
+	if !errors.Is(err, worker.ErrInvalid) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -57,7 +58,7 @@ func TestNPCPlanPivotNeedsCause(t *testing.T) {
 	s := &scripted{reply: strings.Replace(npcReply(t, nil, ""), `"continue"`, `"pivot"`, 1)}
 	svc := &Service{Model: s}
 	_, _, err := svc.Workflow(t.Context(), bus.NPC, &pb.ContextReply{Scope: &pb.Scope{}, InputJson: npcInput(t)})
-	if !errors.Is(err, ErrInvalid) {
+	if !errors.Is(err, worker.ErrInvalid) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -65,7 +66,7 @@ func TestNPCPlanPivotNeedsCause(t *testing.T) {
 func TestNPCSkipWhenNoOptions(t *testing.T) {
 	s := &Service{Model: &scripted{reply: `{"options":[]}`}}
 	_, _, err := s.Workflow(t.Context(), bus.NPC, &pb.ContextReply{Scope: &pb.Scope{}, InputJson: npcInput(t)})
-	if !errors.Is(err, ErrSkip) {
+	if !errors.Is(err, worker.ErrSkip) {
 		t.Fatalf("got %v", err)
 	}
 }

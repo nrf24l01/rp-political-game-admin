@@ -52,7 +52,10 @@ func checkConfig() int {
 
 func run(ctx context.Context, l *app.Lifecycle, cfg config.Engine) error {
 	metrics.SetCostTariffs(cfg.LLM.CostInputPer1M, cfg.LLM.CostOutputPer1M)
-	runtime.ConfigureDeadlines(cfg.LLM.StageDeadlines)
+	limits, err := runtime.DefaultConfig().WithDeadlines(cfg.LLM.StageDeadlines)
+	if err != nil {
+		return app.Fail("runtime.invalid_config", false, err)
+	}
 
 	model, err := provider.NewConfigured(cfg.LLM.BaseURL, cfg.LLM.APIKey.Reveal(), cfg.LLM.Model,
 		cfg.LLM.Timeout, cfg.LLM.ReasoningEffort)
@@ -72,5 +75,5 @@ func run(ctx context.Context, l *app.Lifecycle, cfg config.Engine) error {
 		}
 		return nil
 	})
-	return engine.Run(ctx, l.Bus, (&engine.Service{Model: model, Bus: l.Bus}).Workflow)
+	return engine.Run(ctx, l.Bus, (&engine.Service{Model: model, Bus: l.Bus, Config: limits}).Workflow)
 }

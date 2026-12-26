@@ -1,5 +1,7 @@
-// Package engine runs complete workflows on JetStream job deliveries.
-package engine
+// Package worker consumes JetStream jobs. It acquires one sending attempt,
+// renews the broker heartbeat for the whole run, executes a workflow and
+// settles the delivery with ACK or NAK. It owns no game rule.
+package worker
 
 import (
 	"context"
@@ -20,32 +22,90 @@ import (
 // Workflow returns a public EXTRACT/NPC result or a private BATTLE/ANSWER payload.
 type Workflow func(context.Context, pb.Kind, *pb.ContextReply) (*pb.PublicResult, []byte, error)
 
-// Workflow failures with a specific disposition. Other errors are transient.
+// Workflow failures with a specific disposition. Other errors are transient and
+// leave the retry budget to Game.
 var (
 	ErrInvalid = errors.New("invalid_after_repair")
 	ErrStale   = errors.New("stale")
 	ErrSkip    = errors.New("no_safe_npc_option")
 )
 
-type worker struct {
-	b     *bus.Bus
-	work  Workflow
-	slots chan struct{}
-
-	heartbeat, deliveryTimeout, retryBase time.Duration
+// Config holds the worker timings. The zero value selects DefaultConfig, so a
+// caller that only needs the documented behaviour passes nothing.
+type Config struct {
+	// Slots bounds concurrent model runs. Battle keeps a single pull of its own.
+	Slots int
+	// Heartbeat renews InProgress while Begin, generation and delivery run.
+	Heartbeat time.Duration
+	// DeliveryTimeout bounds one private delivery receipt.
+	DeliveryTimeout time.Duration
+	// RetryBase is the first NAK delay; delivery numbers double it up to 16x.
+	RetryBase time.Duration
+	// ControlTimeout bounds one Begin, Fail or Status request.
+	ControlTimeout time.Duration
+	// ModelTimeout bounds a single workflow run inside the job deadline.
+	ModelTimeout time.Duration
+	// DrainTimeout bounds the final connection flush after consumers drain.
+	DrainTimeout time.Duration
 }
 
-func newWorker(b *bus.Bus, work Workflow) *worker {
-	return &worker{
-		b: b, work: work, slots: make(chan struct{}, 2),
-		heartbeat: 20 * time.Second, deliveryTimeout: 90 * time.Second, retryBase: time.Second,
+// DefaultConfig returns the documented timings: heartbeat 20s under AckWait
+// 90s, two model slots and a single battle pull.
+func DefaultConfig() Config {
+	return Config{
+		Slots:           2,
+		Heartbeat:       20 * time.Second,
+		DeliveryTimeout: 90 * time.Second,
+		RetryBase:       time.Second,
+		ControlTimeout:  3 * time.Second,
+		ModelTimeout:    10 * time.Minute,
+		DrainTimeout:    2 * time.Second,
 	}
 }
 
-// Run consumes jobs until cancellation, then drains the handlers before returning.
-// The caller owns the connection.
+func (c Config) normalized() Config {
+	d := DefaultConfig()
+	if c.Slots <= 0 {
+		c.Slots = d.Slots
+	}
+	if c.Heartbeat <= 0 {
+		c.Heartbeat = d.Heartbeat
+	}
+	if c.DeliveryTimeout <= 0 {
+		c.DeliveryTimeout = d.DeliveryTimeout
+	}
+	if c.RetryBase <= 0 {
+		c.RetryBase = d.RetryBase
+	}
+	if c.ControlTimeout <= 0 {
+		c.ControlTimeout = d.ControlTimeout
+	}
+	if c.ModelTimeout <= 0 {
+		c.ModelTimeout = d.ModelTimeout
+	}
+	if c.DrainTimeout <= 0 {
+		c.DrainTimeout = d.DrainTimeout
+	}
+	return c
+}
+
+type worker struct {
+	b    *bus.Bus
+	work Workflow
+	cfg  Config
+	// slots bounds model runs; one token is taken after Begin returns OK.
+	slots chan struct{}
+}
+
+func newWorker(b *bus.Bus, work Workflow, cfg Config) *worker {
+	cfg = cfg.normalized()
+	return &worker{b: b, work: work, cfg: cfg, slots: make(chan struct{}, cfg.Slots)}
+}
+
+// Run consumes jobs until cancellation, then drains the handlers before
+// returning. The caller owns the connection.
 func Run(ctx context.Context, b *bus.Bus, work Workflow) error {
-	return newWorker(b, work).run(ctx)
+	return newWorker(b, work, Config{}).run(ctx)
 }
 
 func (w *worker) run(ctx context.Context) error {
@@ -59,7 +119,7 @@ func (w *worker) run(ctx context.Context) error {
 		for _, p := range pulls {
 			<-p.Closed()
 		}
-		if w.b.NC.IsConnected() && w.b.NC.FlushTimeout(2*time.Second) != nil {
+		if w.b.NC.IsConnected() && w.b.NC.FlushTimeout(w.cfg.DrainTimeout) != nil {
 			metrics.Error("nats", "publish")
 			slog.Warn("engine_flush_failed")
 		}
@@ -68,7 +128,7 @@ func (w *worker) run(ctx context.Context) error {
 	for _, k := range bus.Kinds {
 		// Each pull processes one message synchronously. A single battle
 		// pull limits expensive battles independently of the model slots.
-		n := cap(w.slots)
+		n := w.cfg.Slots
 		if k == bus.Battle {
 			n = 1
 		}
@@ -93,10 +153,8 @@ func (w *worker) handle(ctx context.Context, m js.Msg) {
 	if err != nil || len(job.JobId) != 36 || uuid.Validate(job.JobId) != nil || job.JobId == uuid.Nil.String() {
 		metrics.Error("protocol", "invalid_job")
 		slog.Warn("engine_bad_job")
-		metrics.Error("protocol", "invalid_job")
 		metrics.WorkerAcks.WithLabelValues("unknown", "term").Inc()
 		if m.Term() != nil {
-			metrics.Error("protocol", "invalid_job")
 			slog.Warn("engine_term_failed")
 		}
 		return
@@ -112,7 +170,7 @@ func (w *worker) handle(ctx context.Context, m js.Msg) {
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		ticker := time.NewTicker(w.heartbeat)
+		ticker := time.NewTicker(w.cfg.Heartbeat)
 		defer ticker.Stop()
 		for {
 			select {
@@ -142,7 +200,7 @@ func (w *worker) handle(ctx context.Context, m js.Msg) {
 	} else {
 		// Redeliveries include outages and projection waits. Only Game counts
 		// provider failures; delivery number affects the backoff, never the budget.
-		delay := w.retryBase << min(meta.NumDelivered-1, 4)
+		delay := w.cfg.RetryBase << min(meta.NumDelivered-1, 4)
 		metrics.WorkerAcks.WithLabelValues(bus.Name[begin.Job.Kind], "nak").Inc()
 		err = m.NakWithDelay(delay + rand.N(delay))
 	}
@@ -152,11 +210,9 @@ func (w *worker) handle(ctx context.Context, m js.Msg) {
 	}
 }
 
-const controlTimeout = 3 * time.Second
-
 func (w *worker) process(ctx context.Context, begin *pb.Begin) bool {
 	reply := new(pb.ContextReply)
-	control, cancel := context.WithTimeout(ctx, controlTimeout)
+	control, cancel := context.WithTimeout(ctx, w.cfg.ControlTimeout)
 	err := w.b.Request(control, bus.Begin, begin, reply)
 	cancel()
 	if err != nil {
@@ -186,7 +242,7 @@ func (w *worker) process(ctx context.Context, begin *pb.Begin) bool {
 	case <-run.Done():
 		return false
 	}
-	model, release := context.WithTimeout(run, 10*time.Minute)
+	model, release := context.WithTimeout(run, w.cfg.ModelTimeout)
 	model = audit.WithJob(model, job.JobId, begin.AttemptId)
 	public, private, err := w.work(model, job.Kind, reply)
 	release()
@@ -257,7 +313,7 @@ func (w *worker) fail(ctx context.Context, begin *pb.Begin, err error) bool {
 		reason = "skip"
 	}
 	failure := &pb.Fail{JobId: begin.JobId, AttemptId: begin.AttemptId, ReasonCode: reason}
-	code := w.receipt(ctx, controlTimeout, bus.Fail, failure)
+	code := w.receipt(ctx, w.cfg.ControlTimeout, bus.Fail, failure)
 	if code == bus.InFlight {
 		code = w.status(ctx, begin, code)
 	}
@@ -274,7 +330,7 @@ func (w *worker) status(ctx context.Context, begin *pb.Begin, code pb.Code) pb.C
 			case <-time.After(250 * time.Millisecond):
 			}
 		}
-		code = w.receipt(ctx, controlTimeout, bus.Status, q)
+		code = w.receipt(ctx, w.cfg.ControlTimeout, bus.Status, q)
 		if code != bus.InFlight {
 			break
 		}
@@ -286,7 +342,7 @@ func (w *worker) deliver(ctx context.Context, expiry time.Time, begin *pb.Begin,
 	for range 2 {
 		// Expiry forbids another draft transmission, but a send already in
 		// progress still needs an ID-only Status check with its own deadline.
-		timeout := min(w.deliveryTimeout, time.Until(expiry))
+		timeout := min(w.cfg.DeliveryTimeout, time.Until(expiry))
 		if timeout <= 0 {
 			return false
 		}

@@ -65,44 +65,13 @@ func Render(stage string, input any) (string, string, error) {
 		return "", "", err
 	}
 	var inner bytes.Buffer
-	tmpl, err := template.New("packet").Funcs(funcs).ParseFS(files, "prompts/input.user.tmpl")
-	if err != nil {
+	if err := base.ExecuteTemplate(&inner, "input.user.tmpl", map[string]any{"Input": input}); err != nil {
 		return "", "", err
 	}
-	if err := tmpl.ExecuteTemplate(&inner, "input.user.tmpl", map[string]any{"Input": input}); err != nil {
-		return "", "", err
+	if rule := stageRules[stage]; rule != "" {
+		role += "\n\nПравила полей:\n" + rule
 	}
 	return baseText("base.system.txt") + "\n" + role, inner.String(), nil
-}
-
-type Repair struct{ System, User string }
-
-// Repair keeps the original stage scope and adds one bounded correction instruction.
-func RepairPacket(stage string, input any, previous string, issues any) (Repair, error) {
-	st, ok := stages[stage]
-	if !ok {
-		return Repair{}, errors.New("unknown stage")
-	}
-	role, err := render(st, nil)
-	if err != nil {
-		return Repair{}, err
-	}
-	system := baseText("base.system.txt") + "\n" + role + "\n" + baseText("repair.system.txt")
-	switch v := issues.(type) {
-	case string:
-		if v == "" {
-			issues = "Предыдущий ответ не соответствует схеме или правилам задачи."
-		}
-	case json.RawMessage:
-		if len(v) == 0 {
-			issues = "Предыдущий ответ не соответствует схеме или правилам задачи."
-		}
-	}
-	packet, err := json.Marshal(map[string]any{"input": input, "previous": previous, "issues": issues})
-	if err != nil {
-		return Repair{}, err
-	}
-	return Repair{System: system, User: string(packet)}, nil
 }
 
 var toolDescriptions = map[string]string{
@@ -121,7 +90,8 @@ func ToolInfo(name string, raw json.RawMessage) (*schema.ToolInfo, error) {
 	}
 	desc := toolDescriptions[name]
 	if desc == "" {
-		desc = name
+		return nil, errors.New("unknown tool")
 	}
+	s.Version = ""
 	return &schema.ToolInfo{Name: name, Desc: desc, ParamsOneOf: schema.NewParamsOneOfByJSONSchema(&s)}, nil
 }
