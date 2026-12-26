@@ -81,7 +81,11 @@ mock_port=$(docker port "$mock_name" 8080/tcp | awk -F: 'NR==1{print $NF}')
 base="http://127.0.0.1:$mock_port"
 
 up() {
-	docker compose --env-file /dev/null -p "$project" -f compose.yaml up -d --no-build --pull never --wait --wait-timeout 300
+	if ! docker compose --env-file /dev/null -p "$project" -f compose.yaml up -d --no-build --pull never --wait --wait-timeout 300; then
+		docker compose --env-file /dev/null -p "$project" -f compose.yaml ps >&2 || true
+		docker compose --env-file /dev/null -p "$project" -f compose.yaml logs --no-color --tail 80 >&2 || true
+		return 1
+	fi
 }
 up
 
