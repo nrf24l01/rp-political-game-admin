@@ -25,6 +25,15 @@ func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 	if g.Messenger == nil {
 		return errors.New("messenger_missing")
 	}
+	// The private delivery channel is verified before battles are enabled.
+	if m := u.Message; m.Private && !m.Bot && m.User == g.Config.Admin && strings.HasPrefix(strings.TrimSpace(m.Text), "/start") {
+		var seen bool
+		if err := g.DB.QueryRow(ctx, `select exists(select 1 from tg_seen where bot_id=$1 and update_id=$2)`, g.Config.BotID, u.ID).Scan(&seen); err == nil && !seen {
+			if _, err := g.Messenger.Send(ctx, telegram.Out{Chat: m.Chat, Text: menus.Text("admin_started")}); err != nil {
+				return err
+			}
+		}
+	}
 	var outs []telegram.Out
 	var edits []telegram.Out
 	err := g.transaction(ctx, func(tx pgx.Tx) error {
@@ -492,7 +501,6 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 	case "/start":
 		if isAdmin {
 			_, _ = tx.Exec(ctx, `update game set admin_dm=$1 where id=1`, m.Chat)
-			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("admin_started")})
 			*outs = append(*outs, g.menu(ctx, tx, m.Chat, 0, "state"))
 		} else {
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("player_start")})
