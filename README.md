@@ -12,6 +12,15 @@
 
 Порты наружу не публикуются. Healthcheck: внутри контейнеров `GET http://127.0.0.1:8000/ping`.
 
+## CI и GHCR
+
+GitHub Actions (`.github/workflows/ci.yml`) запускается на push в `main`, на pull request и вручную (`workflow_dispatch`). Джоб `test` выполняет `make build` и `make verify` (формат, vet, race, интеграция, e2e). После успешных тестов джоб `images` собирает и публикует два образа:
+
+- `ghcr.io/nrf24l01/rp-political-game-admin/game:latest` и `:<short-sha>`
+- `ghcr.io/nrf24l01/rp-political-game-admin/engine:latest` и `:<short-sha>`
+
+Для запуска без локальной сборки используйте `compose.prod.yaml` (образы из GHCR, можно переопределить `GAME_IMAGE`/`ENGINE_IMAGE`).
+
 ## Telegram
 
 Боту нужен доступ к сообщениям группы (privacy mode выключен). Роли проверяются по числовому user ID: `ADMIN_USER_ID`. Имена и текст сообщений полномочий не дают. Ветка «События» хранится как пара `chat_id + message_thread_id`, поэтому переименование безопасно.
