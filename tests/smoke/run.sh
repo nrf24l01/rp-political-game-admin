@@ -14,7 +14,10 @@ root=$(pwd)
 # Never inherit a live deployment from the caller's shell.
 unset DATABASE_URL POSTGRES_PASSWORD POSTGRES_USER POSTGRES_DB POSTGRES_HOST POSTGRES_PORT \
 	NATS_URL NATS_GAME_USER NATS_GAME_PASSWORD NATS_ENGINE_USER NATS_ENGINE_PASSWORD \
-	TELEGRAM_BOT_TOKEN LLM_API_KEY CONFIG_FILE GAME_IMAGE ENGINE_IMAGE TEST_MODE
+	TELEGRAM_BOT_TOKEN LLM_API_KEY CONFIG_FILE TEST_MODE
+if [ "${SMOKE_USE_ENV_IMAGES:-0}" != "1" ]; then
+	unset GAME_IMAGE ENGINE_IMAGE
+fi
 
 command -v curl >/dev/null 2>&1 || { echo "curl is required" >&2; exit 2; }
 command -v docker >/dev/null 2>&1 || { echo "docker is required" >&2; exit 2; }
