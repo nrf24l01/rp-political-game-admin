@@ -118,6 +118,8 @@ CREATE TABLE correction (msg_id bigint, rev int, generation bigint, data jsonb N
 CREATE TABLE assistant (user_id bigint PRIMARY KEY);
 CREATE TABLE action (token uuid PRIMARY KEY, user_id bigint NOT NULL, chat_id bigint NOT NULL, version bigint NOT NULL,
  expires_at timestamptz NOT NULL, command text NOT NULL, data jsonb);
+CREATE TABLE ui_state (user_id bigint PRIMARY KEY, flow text NOT NULL, step text NOT NULL,
+ data jsonb NOT NULL DEFAULT '{}'::jsonb, expires_at timestamptz NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE excluded_thread (thread_id bigint PRIMARY KEY);
 CREATE TABLE thread_name (thread_id bigint PRIMARY KEY,title text NOT NULL);
 CREATE TABLE frozen (id uuid PRIMARY KEY, thread_id bigint NOT NULL, round_no int NOT NULL, revisions jsonb NOT NULL, day date NOT NULL, map_version text NOT NULL);
@@ -126,6 +128,6 @@ CREATE INDEX latest_rev ON pub_revision(game_id,msg_id,rev DESC);
 CREATE INDEX slot_due ON npc_slot(due_at) WHERE status IN ('waiting','prepared','active');
 CREATE UNIQUE INDEX one_sender ON npc_slot(game_id) WHERE status='sending';
 -- +goose Down
-DROP TABLE frozen, thread_name, excluded_thread, action, assistant, correction, projection, geo, scenario,
+DROP TABLE ui_state, frozen, thread_name, excluded_thread, action, assistant, correction, projection, geo, scenario,
  public_evidence, question_input, delivery, npc_slot, result_inbox, bus_outbox, job, battle_input, battle,
  thread_buffer, restricted_note, snapshot, effect_set, pub_revision, tg_seen, country, game;

@@ -547,13 +547,14 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 		}
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("assistant_added")})
 		return nil
-	case "/start":
+	case "/start", "/menu":
 		if isAdmin {
 			_, _ = tx.Exec(ctx, `update game set admin_dm=$1 where id=1`, m.Chat)
-			*outs = append(*outs, g.menu(ctx, tx, m.Chat, 0, "state"))
-		} else {
-			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("player_start")})
 		}
+		*outs = append(*outs, g.mainMenu(ctx, tx, m.User, m.Chat, 0))
+		return nil
+	case "/help":
+		*outs = append(*outs, g.mainMenu(ctx, tx, m.User, m.Chat, 0))
 		return nil
 	case "/ask":
 		text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m.Text), cmd))
@@ -697,7 +698,11 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("menu_schedule", menus.Data{"Cycles": strings.Join(g.Config.Cycles, ", "), "TZ": g.Config.TZ, "Enabled": true})})
 		return nil
 	}
-	return nil
+	if strings.HasPrefix(strings.TrimSpace(m.Text), "/") {
+		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
+		return nil
+	}
+	return g.handlePrivateText(ctx, tx, m, outs)
 }
 
 func (g *Game) createSecret(ctx context.Context, tx pgx.Tx, m telegram.Message, args []string, outs *[]telegram.Out) error {
@@ -877,75 +882,27 @@ func (g *Game) importCmd(ctx context.Context, tx pgx.Tx, cmd string, chat int64,
 	return nil
 }
 
-func (g *Game) menu(ctx context.Context, tx pgx.Tx, chat int64, edit int64, kind string) telegram.Out {
-	var text string
-	switch kind {
-	case "battles":
-		rows, _ := g.DB.Query(context.Background(), `select battle_no,round_no,status,(select count(*) from battle_input bi where bi.game_id=b.game_id and bi.thread_id=b.thread_id and bi.round_no=b.round_no) from battle b where game_id=1 order by battle_no desc limit 10`)
-		var list []menus.Data
-		if rows != nil {
-			for rows.Next() {
-				var no, round, inputs int
-				var status string
-				if rows.Scan(&no, &round, &status, &inputs) == nil {
-					list = append(list, menus.Data{"No": no, "Round": round, "Status": status, "Inputs": inputs})
-				}
-			}
-			rows.Close()
-		}
-		text = renderMenu("menu_battles", map[string]any{"Battles": list})
-	case "secrets":
-		var n int
-		_ = g.DB.QueryRow(context.Background(), `select count(*) from restricted_note where game_id=1 and not disabled`).Scan(&n)
-		text = menus.Text("menu_secrets", menus.Data{"Count": n})
-	case "schedule":
-		var enabled bool
-		_ = g.DB.QueryRow(context.Background(), `select enabled_at is not null from game where id=1`).Scan(&enabled)
-		text = menus.Text("menu_schedule", menus.Data{"Cycles": strings.Join(g.Config.Cycles, ", "), "TZ": g.Config.TZ, "Enabled": enabled})
-	default:
-		var day string
-		var head, ready int64
-		var errs int
-		_ = g.DB.QueryRow(context.Background(), `select game_day::text,head,ready,(select count(*) from job where status='failed') from game where id=1`).Scan(&day, &head, &ready, &errs)
-		text = menus.Text("menu_state", menus.Data{"Day": day, "Head": head, "Ready": ready, "Errors": errs})
-	}
-	var version int64
-	_ = tx.QueryRow(ctx, `select config_revision from game where id=1`).Scan(&version)
-	var row []telegram.Button
-	for _, item := range []struct{ text, command string }{
-		{"btn_state", "state"}, {"btn_battles", "battles"}, {"btn_secrets", "secrets"}, {"btn_schedule", "schedule"},
-	} {
-		token := uuid.NewString()
-		if _, err := tx.Exec(ctx, `insert into action(token,user_id,chat_id,version,expires_at,command) values($1,$2,$3,$4,now()+interval '1 hour',$5)`,
-			token, g.Config.Admin, chat, version, item.command); err != nil {
-			continue
-		}
-		row = append(row, telegram.Button{Text: menus.Text(item.text), Data: token})
-	}
-	return telegram.Out{Chat: chat, Edit: edit, Text: text, Buttons: [][]telegram.Button{row}}
-}
-
-func renderMenu(name string, data map[string]any) string {
-	return menus.Text(name, menus.Data(data))
-}
-
 func (g *Game) callback(ctx context.Context, tx pgx.Tx, u telegram.Update, edits *[]telegram.Out) error {
-	if u.User != g.Config.Admin || u.Callback == "" {
+	if u.Callback == "" {
 		return nil
 	}
-	var kind string
+	var command string
 	var version int64
 	err := tx.QueryRow(ctx, `delete from action where token=$1::uuid and user_id=$2 and chat_id=$3 and expires_at>now()
-		returning command,version`, u.Callback, u.User, u.Chat).Scan(&kind, &version)
+		returning command,version`, u.Callback, u.User, u.Chat).Scan(&command, &version)
 	if err != nil {
 		return nil
 	}
-	var current int64
-	_ = tx.QueryRow(ctx, `select config_revision from game where id=1`).Scan(&current)
-	if version != current {
-		*edits = append(*edits, telegram.Out{Chat: u.Chat, Edit: u.ID, Text: menus.Text("action_invalid")})
+	if version != g.configVersion(ctx, tx) {
+		menu := g.mainMenu(ctx, tx, u.User, u.Chat, u.ID)
+		menu.Text = menus.Text("action_invalid") + "\n" + menu.Text
+		*edits = append(*edits, menu)
 		return nil
 	}
-	*edits = append(*edits, g.menu(ctx, tx, u.Chat, u.ID, kind))
+	outs, err := g.runAction(ctx, tx, u, command)
+	if err != nil {
+		return err
+	}
+	*edits = append(*edits, outs...)
 	return nil
 }
