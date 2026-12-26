@@ -243,6 +243,9 @@ func (g *Game) apply(ctx context.Context, tx pgx.Tx, r *Run, v *pb.PublicResult)
 	}
 	state.Sources[s.ID] = r.Generation
 	partial := len(x.Unresolved) > 0
+	if partial {
+		metrics.ExtractPartial.Inc()
+	}
 	state.Blocked = state.Blocked || partial
 	_, err = tx.Exec(ctx, `insert into effect_set(game_id,msg_id,rev,generation,input_hash,bundle,effects,unresolved) values(1,$1,$2,$3,$4,$5,$6,$7)`, m.Msg, m.Rev, r.Generation, fmt.Sprintf("%x", sha256.Sum256([]byte(s.Text))), bus.Bundle, append([]domain.Effect{}, x.Effects...), append([]string{}, x.Unresolved...))
 	if err != nil {

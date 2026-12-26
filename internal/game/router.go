@@ -486,6 +486,9 @@ func (g *Game) enqueueAnswer(ctx context.Context, tx pgx.Tx, chat, thread, user 
 		return err
 	}
 	_, err := enqueueWithInput(ctx, tx, bus.Answer, id, id, 1, &pb.Versions{Snapshot: uint64(head)}, Meta{Day: day, Target: user, Thread: thread}, time.Now().Add(time.Hour))
+	if err == nil {
+		metrics.Questions.WithLabelValues("asked").Inc()
+	}
 	return err
 }
 
@@ -593,6 +596,7 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 		if err := g.rebuild(ctx, tx, head); err != nil {
 			return err
 		}
+		metrics.CorrectionsApplied.Inc()
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("correction_saved", menus.Data{"Msg": msg, "Rev": rev})})
 		return nil
 	case "/import_preview", "/import_commit":
@@ -741,6 +745,7 @@ func (g *Game) createSecret(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 		return err
 	}
 	_, _ = tx.Exec(ctx, `update game set access_revision=access_revision+1 where id=1`)
+	metrics.Secrets.WithLabelValues("created").Inc()
 	names := make([]string, 0, len(aud))
 	for _, id := range aud {
 		names = append(names, strconv.FormatInt(id, 10))
@@ -821,8 +826,10 @@ func (g *Game) importCmd(ctx context.Context, tx pgx.Tx, cmd string, chat int64,
 			}
 			if exists {
 				dup++
+				metrics.ImportMessages.WithLabelValues("duplicate").Inc()
 			} else {
 				fresh++
+				metrics.ImportMessages.WithLabelValues("new").Inc()
 			}
 		}
 		*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_preview", menus.Data{"New": fresh, "Duplicate": dup})})

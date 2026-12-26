@@ -13,6 +13,7 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/runtime"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 )
 
 type Service struct {
@@ -201,6 +202,7 @@ func (s *Service) extract(ctx context.Context, in domain.Input) (*pb.PublicResul
 	}
 	out, err := runtime.Run(ctx, s.Model, "extract", payload, nil, validate)
 	if err != nil {
+		failMetric("extract", err)
 		return nil, nil, classify(err)
 	}
 	var x domain.Extraction
@@ -228,6 +230,7 @@ func (s *Service) answer(ctx context.Context, reply *pb.ContextReply, in domain.
 	}
 	out, err := runtime.Run(ctx, s.Model, "answer", payload, tools, validate)
 	if err != nil {
+		failMetric("answer", err)
 		return nil, nil, classify(err)
 	}
 	return nil, out, nil
@@ -281,6 +284,7 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 	}
 	out, err := runtime.Run(ctx, s.Model, "battle", payload, tools, validate)
 	if err != nil {
+		failMetric("battle", err)
 		return nil, nil, classify(err)
 	}
 	fixed, err := s.reviewed(ctx, "battle", out, payload, in, map[string]any{"round": in.Round}, validate)
@@ -337,6 +341,7 @@ func (s *Service) askReview(ctx context.Context, task string, candidate json.Raw
 		return nil
 	})
 	if err != nil {
+		failMetric("review", err)
 		return nil, classify(err)
 	}
 	var r struct {
@@ -344,6 +349,9 @@ func (s *Service) askReview(ctx context.Context, task string, candidate json.Raw
 	}
 	if json.Unmarshal(out, &r) != nil {
 		return nil, ErrInvalid
+	}
+	for _, issue := range r.Issues {
+		metrics.LLMReviewIssues.WithLabelValues(task, issue.Code).Inc()
 	}
 	return r.Issues, nil
 }
@@ -382,6 +390,19 @@ func entityIDs(m map[string][]string) []string {
 		out = append(out, id)
 	}
 	return out
+}
+
+func failMetric(stage string, err error) {
+	code := "provider"
+	switch {
+	case errors.Is(err, ErrStale), errors.Is(err, runtime.ErrStale):
+		code = "stale"
+	case errors.Is(err, runtime.ErrInvalid):
+		code = "invalid"
+	case errors.Is(err, ErrSkip):
+		code = "skip"
+	}
+	metrics.LLMFailures.WithLabelValues(stage, code).Inc()
 }
 
 func classify(err error) error {

@@ -16,6 +16,9 @@ import (
 	"time"
 )
 
+// Version is set at build time with -ldflags -X.
+var Version = "dev"
+
 func Env(name, def string) string {
 	if v := os.Getenv(name); v != "" {
 		return v
@@ -28,6 +31,8 @@ func Run(role string, start func(context.Context, *bus.Bus, func(func(context.Co
 		level = slog.LevelInfo
 	}
 	slog.SetLogLoggerLevel(level)
+	metrics.BuildInfo.Reset()
+	metrics.BuildInfo.WithLabelValues(role, Version).Set(1)
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
 	if err := serve(ctx, role, start); err != nil && ctx.Err() == nil {

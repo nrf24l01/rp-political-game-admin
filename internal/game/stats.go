@@ -40,15 +40,44 @@ func (g *Game) ProjectStats(ctx context.Context) (metrics.ProjectStats, error) {
 		s.Slots = append(s.Slots, sl)
 	}
 	rows.Close()
+	for _, group := range []struct {
+		query string
+		dst   *[]metrics.SlotStat
+	}{
+		{"select status,count(*) from battle group by status order by status", &s.Battles},
+		{"select status,count(*) from delivery group by status order by status", &s.Deliveries},
+		{"select origin,count(*) from (select distinct on (msg_id) origin from pub_revision where game_id=1 order by msg_id,rev desc) r group by origin order by origin", &s.Revisions},
+	} {
+		rows, err := g.DB.Query(ctx, group.query)
+		if err != nil {
+			return s, err
+		}
+		for rows.Next() {
+			var v metrics.SlotStat
+			if err := rows.Scan(&v.Status, &v.Count); err != nil {
+				rows.Close()
+				return s, err
+			}
+			*group.dst = append(*group.dst, v)
+		}
+		rows.Close()
+	}
 	err = g.DB.QueryRow(ctx, `select
 		(select count(*) from bus_outbox where published_at is null),
+		coalesce((select extract(epoch from now()-min(created_at)) from bus_outbox where published_at is null),0)::float8,
 		(select count(*) from correction),
 		(select count(*) from restricted_note where not disabled),
+		(select count(*) from restricted_note where disabled),
 		(select count(*) from question_input),
+		coalesce((select extract(epoch from now()-min(created_at)) from question_input),0)::float8,
 		(select count(*) from thread_buffer),
 		(select count(*) from delivery where status='unknown'),
 		(select count(*) from result_inbox where disposition='accepted'),
-		(select count(*) from job where status='active')`).
-		Scan(&s.OutboxPending, &s.Corrections, &s.ActiveSecrets, &s.PendingQuestions, &s.ThreadBuffer, &s.UnknownDeliveries, &s.AcceptedResults, &s.ActiveAttempts)
+		(select count(*) from job where status='active'),
+		coalesce((select extract(epoch from now()-max(created_at)) from snapshot),0)::float8,
+		(select count(*) from pub_revision where voided)`).
+		Scan(&s.OutboxPending, &s.OutboxOldest, &s.Corrections, &s.ActiveSecrets, &s.DisabledSecrets,
+			&s.PendingQuestions, &s.OldestQuestion, &s.ThreadBuffer, &s.UnknownDeliveries,
+			&s.AcceptedResults, &s.ActiveAttempts, &s.SnapshotAgeSeconds, &s.VoidedRevisions)
 	return s, err
 }

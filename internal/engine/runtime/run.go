@@ -69,6 +69,7 @@ func Run(ctx context.Context, m Model, stage string, input any, tools []Tool, va
 	// The schema is fixed configuration, never user text. Providers that do not
 	// enforce it natively still see the exact contract in the system message.
 	system = stageSystem(system, stage)
+	metrics.LLMContextBytes.WithLabelValues(stage).Observe(float64(len(system) + len(user)))
 	msgs := []*schema.Message{schema.SystemMessage(system), schema.UserMessage(user)}
 	infos := make([]*schema.ToolInfo, 0, len(tools))
 	for _, t := range tools {

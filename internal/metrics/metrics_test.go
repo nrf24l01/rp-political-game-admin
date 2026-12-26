@@ -19,9 +19,9 @@ func TestProjectMetricsExposition(t *testing.T) {
 	body, _ := io.ReadAll(rec.Result().Body)
 	text := string(body)
 	for _, want := range []string{
-		"world1936_projection_head 7", "world1936_projection_ready 5", "world1936_projection_lag 2",
-		`world1936_jobs{kind="extract",status="pending"} 2`, "world1936_npc_slots{status=\"waiting\"} 3",
-		"world1936_telegram_updates_total", "world1936_llm_calls_total",
+		"rp_admin_projection_head 7", "rp_admin_projection_ready 5", "rp_admin_projection_lag 2",
+		`rp_admin_jobs{kind="extract",status="pending"} 2`, "rp_admin_npc_slots{status=\"waiting\"} 3",
+		"rp_admin_telegram_updates_total", "rp_admin_llm_calls_total",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("metrics output misses %q:\n%s", want, text)

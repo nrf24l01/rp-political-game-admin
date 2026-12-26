@@ -7,6 +7,7 @@ import (
 	"github.com/nats-io/nats.go"
 	js "github.com/nats-io/nats.go/jetstream"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	"log/slog"
 	"time"
 )
@@ -35,7 +36,9 @@ type Bus struct {
 
 func Connect(ctx context.Context, role, url, user, password string) (*Bus, error) {
 	nc, err := nats.Connect(url, nats.UserInfo(user, password), nats.CustomInboxPrefix("_INBOX."+role), nats.Name(role),
-		nats.MaxReconnects(-1), nats.ReconnectBufSize(0), nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) { slog.Warn("nats_async_error") }))
+		nats.MaxReconnects(-1), nats.ReconnectBufSize(0), nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) { slog.Warn("nats_async_error") }),
+		nats.DisconnectErrHandler(func(*nats.Conn, error) { metrics.NATSEvents.WithLabelValues("disconnected").Inc() }),
+		nats.ReconnectHandler(func(*nats.Conn) { metrics.NATSEvents.WithLabelValues("reconnected").Inc() }))
 	if err != nil {
 		return nil, err
 	}

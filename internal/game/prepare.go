@@ -361,6 +361,11 @@ func (g *Game) finishDelivery(r *Run, status string, ids []int64) {
 			return err
 		}
 		if r.Job.Kind == bus.Answer {
+			var age float64
+			if e := tx.QueryRow(ctx, `select coalesce(extract(epoch from now()-created_at),0)::float8 from question_input where id=$1`, r.Job.InputId).Scan(&age); e == nil {
+				metrics.QuestionLatency.Observe(age)
+			}
+			metrics.Questions.WithLabelValues("answered").Inc()
 			_, err := tx.Exec(ctx, `delete from question_input where id=$1`, r.Job.InputId)
 			return err
 		}

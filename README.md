@@ -33,7 +33,7 @@ make verify        # генерация без расхождений, gofmt, ve
 make docker-verify # то же в контейнере, если локального Go нет
 ```
 
-Метрики: внутри контейнеров есть `/metrics` (Prometheus text). `make metrics` печатает проектные метрики Game и метрики модели Engine. Порты наружу по умолчанию не публикуются.
+Метрики: внутри контейнеров есть `/metrics` (Prometheus text, префикс `rp_admin_`). `make metrics` печатает проектные метрики Game и метрики модели Engine. Порты наружу по умолчанию не публикуются.
 
 `make integration`/`e2e`/`live` поднимают временный PostgreSQL через `docker compose` (`compose.test.yaml`). `make docker-verify` использует `compose.verify.yaml`. Потеря данных допустима только в этих изолированных схемах и временных томах JetStream.
 

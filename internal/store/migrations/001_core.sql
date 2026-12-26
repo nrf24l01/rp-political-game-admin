@@ -104,7 +104,7 @@ CREATE TABLE delivery (
 CREATE TABLE question_input (
  id uuid PRIMARY KEY, game_id bigint NOT NULL REFERENCES game,
  chat_id bigint NOT NULL, thread_id bigint, user_id bigint NOT NULL,
- body text NOT NULL, expires_at timestamptz NOT NULL
+ body text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL
 );
 CREATE TABLE public_evidence (
  job_id uuid REFERENCES job, attempt_id uuid, source_id text,

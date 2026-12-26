@@ -14,25 +14,35 @@ PostgreSQL содержит приватные данные. Копия треб
 
 ## Метрики
 
-`GET http://127.0.0.1:8000/metrics` внутри каждого контейнера; `make metrics` выводит оба набора.
+`GET http://127.0.0.1:8000/metrics` внутри каждого контейнера; `make metrics` выводит оба набора. Префикс всех метрик — `rp_admin_`.
 
-Game:
-- `world1936_projection_head`, `_ready`, `_lag`;
-- `world1936_jobs{kind,status}`, `world1936_job_oldest_age_seconds`;
-- `world1936_npc_slots{status}`;
-- `world1936_outbox_pending`, `world1936_corrections_total`, `world1936_active_secrets`;
-- `world1936_pending_questions`, `world1936_thread_buffer_rows`;
-- `world1936_unknown_deliveries`, `world1936_accepted_results`;
-- `world1936_telegram_updates_total{result}`, `world1936_messages_total{origin,event}`;
-- `world1936_jobs_enqueued_total{kind}`, `world1936_deliveries_total{mode,result}`, `world1936_npc_posts_total{result}`.
+Game: состояние проекта
+- `rp_admin_build_info{role,version}`, `rp_admin_db_up`;
+- `rp_admin_projection_head`, `_ready`, `_lag`, `rp_admin_snapshot_age_seconds`;
+- `rp_admin_jobs{kind,status}`, `rp_admin_job_oldest_age_seconds`, `rp_admin_jobs_terminal_total{kind,status,code}`, `rp_admin_jobs_enqueued_total{kind}`;
+- `rp_admin_npc_slots{status}`, `rp_admin_battles{status}`, `rp_admin_deliveries{status}`;
+- `rp_admin_public_revisions{origin}`, `rp_admin_voided_revisions`;
+- `rp_admin_outbox_pending`, `rp_admin_outbox_oldest_age_seconds`, `rp_admin_outbox_publish_failures_total{kind}`;
+- `rp_admin_corrections_stored`, `rp_admin_corrections_applied_total`;
+- `rp_admin_active_secrets`, `rp_admin_disabled_secrets`, `rp_admin_secrets_total{event}`;
+- `rp_admin_pending_questions`, `rp_admin_oldest_question_age_seconds`, `rp_admin_questions_total{event}`, `rp_admin_question_latency_seconds`;
+- `rp_admin_thread_buffer_rows`, `rp_admin_unknown_deliveries`, `rp_admin_accepted_results`, `rp_admin_active_attempts`;
+- `rp_admin_config_revision`, `rp_admin_access_revision`;
+- `rp_admin_telegram_updates_total{result}`, `rp_admin_messages_total{origin,event}`;
+- `rp_admin_deliveries_total{mode,result}`, `rp_admin_npc_posts_total{result}`, `rp_admin_battle_rounds_total{event}`;
+- `rp_admin_import_messages_total{result}`, `rp_admin_extract_partial_total`, `rp_admin_nats_events_total{event}`.
 
-Engine:
-- `world1936_llm_calls_total{stage,result}`, `world1936_llm_duration_seconds{stage}`;
-- `world1936_llm_tokens_total{stage,kind}`, `world1936_llm_inflight{stage}`, `world1936_llm_stage_deadline_seconds{stage}`;
-- `world1936_llm_repairs_total{stage,result}`, `world1936_llm_tool_calls_total{stage,tool,result}`;
-- `world1936_llm_model_info{model,endpoint}`.
+Engine: модель и worker
+- `rp_admin_llm_model_info{model,endpoint}`;
+- `rp_admin_llm_calls_total{stage,result}`, `rp_admin_llm_failures_total{stage,code}`;
+- `rp_admin_llm_duration_seconds{stage}`, `rp_admin_llm_context_bytes{stage}`;
+- `rp_admin_llm_tokens_total{stage,kind}`;
+- `rp_admin_llm_inflight{stage}`, `rp_admin_llm_stage_deadline_seconds{stage}`;
+- `rp_admin_llm_repairs_total{stage,result}`, `rp_admin_llm_review_issues_total{task,code}`;
+- `rp_admin_llm_tool_calls_total{stage,tool,result}`;
+- `rp_admin_worker_ack_total{kind,result}`.
 
-Метки не содержат текстов, имён, секретов, аргументов инструментов и токенов. Стоимость в токенах есть; денежная стоимость зависит от тарифа провайдера и здесь не считается.
+Метки не содержат текстов, имён, секретов, аргументов инструментов и токенов доступа. Стоимость в токенах есть; денежная стоимость зависит от тарифа провайдера и здесь не считается.
 
 Проверки:
 - `docker compose ps` — health всех четырёх.

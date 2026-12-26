@@ -12,6 +12,7 @@ import (
 	js "github.com/nats-io/nats.go/jetstream"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -89,6 +90,7 @@ func (w *worker) handle(ctx context.Context, m js.Msg) {
 	invalid := bus.Decode(m.Subject(), m.Data(), job) != nil
 	if err != nil || len(job.JobId) != 36 || uuid.Validate(job.JobId) != nil || job.JobId == uuid.Nil.String() {
 		slog.Warn("engine_bad_job")
+		metrics.WorkerAcks.WithLabelValues("unknown", "term").Inc()
 		if m.Term() != nil {
 			slog.Warn("engine_term_failed")
 		}
@@ -129,11 +131,13 @@ func (w *worker) handle(ctx context.Context, m js.Msg) {
 	cancel()
 	<-stopped
 	if ack {
+		metrics.WorkerAcks.WithLabelValues(bus.Name[begin.Job.Kind], "ack").Inc()
 		err = m.Ack()
 	} else {
 		// Redeliveries include outages and projection waits. Only Game counts
 		// provider failures; delivery number affects the backoff, never the budget.
 		delay := w.retryBase << min(meta.NumDelivered-1, 4)
+		metrics.WorkerAcks.WithLabelValues(bus.Name[begin.Job.Kind], "nak").Inc()
 		err = m.NakWithDelay(delay + rand.N(delay))
 	}
 	if err != nil {

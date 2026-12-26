@@ -16,6 +16,7 @@ import (
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 )
 
 type battleRow struct {
@@ -46,6 +47,7 @@ func (g *Game) registerThread(ctx context.Context, tx pgx.Tx, thread int64, part
 		values(1,$1,1,$2,nullif($3,''),nullif($4,''),'open',0)`, thread, no, partyA, partyB); err != nil {
 		return nil, err
 	}
+	metrics.BattleRounds.WithLabelValues("opened").Inc()
 	return g.battle(ctx, tx, thread)
 }
 
@@ -133,6 +135,7 @@ func (g *Game) freezeRound(ctx context.Context, tx pgx.Tx, thread int64) (*pb.Jo
 	if _, err := tx.Exec(ctx, `update battle set status='frozen',cutoff=version+1,version=version+1 where game_id=1 and thread_id=$1 and round_no=$2`, thread, b.Round); err != nil {
 		return nil, err
 	}
+	metrics.BattleRounds.WithLabelValues("frozen").Inc()
 	var head, access, config int64
 	if err := tx.QueryRow(ctx, `select head,access_revision,config_revision from game where id=1`).Scan(&head, &access, &config); err != nil {
 		return nil, err
@@ -256,7 +259,10 @@ func (g *Game) parsePools(side, text string) []domain.Pool {
 
 func (g *Game) closeRound(ctx context.Context, thread int64) error {
 	return g.transaction(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `update battle set status='closed',closed_at=now() where game_id=1 and thread_id=$1 and status='open'`, thread)
+		tag, err := tx.Exec(ctx, `update battle set status='closed',closed_at=now() where game_id=1 and thread_id=$1 and status='open'`, thread)
+		if err == nil && tag.RowsAffected() > 0 {
+			metrics.BattleRounds.WithLabelValues("closed").Inc()
+		}
 		return err
 	})
 }
@@ -273,6 +279,9 @@ func (g *Game) nextRound(ctx context.Context, thread int64) (*battleRow, error) 
 			return err
 		}
 		out, err = g.battle(ctx, tx, thread)
+		if err == nil {
+			metrics.BattleRounds.WithLabelValues("opened").Inc()
+		}
 		return err
 	})
 	return out, err

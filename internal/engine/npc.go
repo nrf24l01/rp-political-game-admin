@@ -82,6 +82,7 @@ func (s *Service) npc(ctx context.Context, reply *pb.ContextReply, in domain.Inp
 	}
 	out, err := runtime.Run(ctx, s.Model, "npc_plan", payload, tools, validatePlan)
 	if err != nil {
+		failMetric("npc_plan", err)
 		return nil, nil, classify(err)
 	}
 	var plan struct {
@@ -156,6 +157,7 @@ func (s *Service) npc(ctx context.Context, reply *pb.ContextReply, in domain.Inp
 	}
 	written, err := runtime.Run(ctx, s.Model, "npc_write", writePayload, nil, validateWrite)
 	if err != nil {
+		failMetric("npc_write", err)
 		return nil, nil, classify(err)
 	}
 	fixed, err := s.reviewed(ctx, "npc_write", written, writePayload, in, selected, validateWrite)
@@ -256,6 +258,7 @@ func (s *Service) selectNpc(ctx context.Context, in domain.Input, options []npcO
 	}
 	out, err := runtime.Run(ctx, s.Model, "npc_select", payload, nil, validate)
 	if err != nil {
+		failMetric("npc_select", err)
 		return "", classify(err)
 	}
 	var sel struct {

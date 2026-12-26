@@ -1,13 +1,19 @@
 package game
 
-import "context"
+import (
+	"context"
+
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
+)
 
 func (g *Game) TickNPC(ctx context.Context) { g.tickNPC(ctx) }
 
 // Cleanup performs retention and reconciliation without calling AI or Telegram.
 func (g *Game) Cleanup(ctx context.Context) {
 	_, _ = g.DB.Exec(ctx, `delete from thread_buffer where expires_at<=now()`)
-	_, _ = g.DB.Exec(ctx, `delete from question_input where expires_at<=now()`)
+	if tag, err := g.DB.Exec(ctx, `delete from question_input where expires_at<=now()`); err == nil && tag.RowsAffected() > 0 {
+		metrics.Questions.WithLabelValues("expired").Add(float64(tag.RowsAffected()))
+	}
 	_, _ = g.DB.Exec(ctx, `update job set status='superseded',error_code='expired',updated_at=now()
 		where status in ('pending','active') and expires_at<=now()`)
 	_, _ = g.DB.Exec(ctx, `update delivery set status='unknown' where status='sending' and started_at<now()-interval '5 minutes'`)

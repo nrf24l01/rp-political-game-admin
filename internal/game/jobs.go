@@ -91,6 +91,15 @@ func enqueueWithInput(ctx context.Context, tx pgx.Tx, k pb.Kind, dedup, inputID 
 	}
 	return j, err
 }
+func kindOfSubject(subject string) string {
+	for kind, s := range bus.JobSubject {
+		if s == subject {
+			return bus.Name[kind]
+		}
+	}
+	return "unknown"
+}
+
 func (g *Game) PublishOutbox(ctx context.Context) error {
 	q := db.New(g.DB)
 	rows, err := q.Outgoing(ctx)
@@ -99,6 +108,7 @@ func (g *Game) PublishOutbox(ctx context.Context) error {
 	}
 	for _, row := range rows {
 		if err = g.Bus.Publish(ctx, bus.Jobs, row.Subject, row.Event, row.Wire); err != nil {
+			metrics.OutboxPublishFailures.WithLabelValues(kindOfSubject(row.Subject)).Inc()
 			slog.Warn("publish_deferred", "event", row.Event)
 			if err = q.Deferred(ctx, row.Event); err != nil {
 				return err
@@ -160,6 +170,9 @@ func (g *Game) current(ctx context.Context, tx pgx.Tx, r *Run) error {
 	return nil
 }
 func transition(ctx context.Context, tx pgx.Tx, r *Run, status, reason string) error {
+	if status == "failed" || status == "superseded" {
+		metrics.JobsTerminal.WithLabelValues(bus.Name[r.Job.Kind], status, reason).Inc()
+	}
 	_, err := tx.Exec(ctx, `update job set status=$2,error_code=nullif($3,''),updated_at=now() where id=$1`, r.Job.JobId, status, reason)
 	if err == nil && r.Job.Kind == bus.Answer && (status == "done" || status == "failed" || status == "superseded" || status == "unknown") {
 		_, err = tx.Exec(ctx, `delete from question_input where id=$1`, r.Job.InputId)
