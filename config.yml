@@ -1,5 +1,6 @@
-# Application configuration. Deployment endpoints and secrets stay in .env:
-# DATABASE_URL, NATS_URL, NATS_*_USER/PASSWORD, TELEGRAM_BOT_TOKEN, LLM_API_KEY.
+# Application configuration. Deployment endpoints and secrets are passed via the
+# process environment (no .env file is required): DATABASE_URL, NATS_URL,
+# NATS_*_USER/PASSWORD, TELEGRAM_BOT_TOKEN, LLM_API_KEY.
 telegram:
   admin_user_id: 193600001
   game_chat_id: -1001936000001

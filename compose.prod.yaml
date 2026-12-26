@@ -1,5 +1,6 @@
 # Production-style Compose using prebuilt GHCR images.
-# Replace owner/repo below or override via GAME_IMAGE/ENGINE_IMAGE in .env.
+# All deployment variables come from the process environment (no .env required).
+# Override GAME_IMAGE/ENGINE_IMAGE to pin an immutable commit tag.
 x-health: &health
   interval: 5s
   timeout: 3s

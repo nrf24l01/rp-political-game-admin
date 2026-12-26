@@ -14,9 +14,9 @@ services:
     restart: unless-stopped
     networks: [database]
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:?}
-      POSTGRES_USER: ${POSTGRES_USER:?}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:-game}
+      POSTGRES_USER: ${POSTGRES_USER:-game}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-only-db}
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -28,10 +28,10 @@ services:
     restart: unless-stopped
     networks: [bus]
     environment:
-      NATS_GAME_USER: ${NATS_GAME_USER:?}
-      NATS_GAME_PASSWORD: ${NATS_GAME_PASSWORD:?}
-      NATS_ENGINE_USER: ${NATS_ENGINE_USER:?}
-      NATS_ENGINE_PASSWORD: ${NATS_ENGINE_PASSWORD:?}
+      NATS_GAME_USER: ${NATS_GAME_USER:-game}
+      NATS_GAME_PASSWORD: ${NATS_GAME_PASSWORD:-local-only-game}
+      NATS_ENGINE_USER: ${NATS_ENGINE_USER:-engine}
+      NATS_ENGINE_PASSWORD: ${NATS_ENGINE_PASSWORD:-local-only-engine}
     volumes:
       - ./deploy/nats.conf:/etc/nats/nats-server.conf:ro
       - jetstream-data:/data
@@ -49,12 +49,12 @@ services:
       postgres: {condition: service_healthy}
       nats: {condition: service_healthy}
     environment:
-      TEST_MODE: ${TEST_MODE:?}
-      NATS_URL: ${NATS_URL:?}
-      NATS_GAME_USER: ${NATS_GAME_USER:?}
-      NATS_GAME_PASSWORD: ${NATS_GAME_PASSWORD:?}
-      DATABASE_URL: ${DATABASE_URL:?}
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TEST_MODE: ${TEST_MODE:-true}
+      NATS_URL: ${NATS_URL:-nats://nats:4222}
+      NATS_GAME_USER: ${NATS_GAME_USER:-game}
+      NATS_GAME_PASSWORD: ${NATS_GAME_PASSWORD:-local-only-game}
+      DATABASE_URL: ${DATABASE_URL:-postgres://game:local-only-db@postgres:5432/game?sslmode=disable}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-42:local-test-token}
     volumes:
       - ./config.yml:/app/config.yml:ro
       - type: bind
@@ -74,10 +74,10 @@ services:
     depends_on:
       nats: {condition: service_healthy}
     environment:
-      TEST_MODE: ${TEST_MODE:?}
-      NATS_URL: ${NATS_URL:?}
-      NATS_ENGINE_USER: ${NATS_ENGINE_USER:?}
-      NATS_ENGINE_PASSWORD: ${NATS_ENGINE_PASSWORD:?}
+      TEST_MODE: ${TEST_MODE:-true}
+      NATS_URL: ${NATS_URL:-nats://nats:4222}
+      NATS_ENGINE_USER: ${NATS_ENGINE_USER:-engine}
+      NATS_ENGINE_PASSWORD: ${NATS_ENGINE_PASSWORD:-local-only-engine}
       LLM_API_KEY: ${LLM_API_KEY:-}
     volumes:
       - ./config.yml:/app/config.yml:ro
@@ -92,7 +92,7 @@ networks:
     internal: true
   providers:
     driver: bridge
-    internal: ${TEST_MODE:?}
+    internal: ${TEST_MODE:-true}
 
 volumes:
   postgres-data:

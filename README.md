@@ -4,13 +4,22 @@
 
 ## Быстрый старт
 
-1. Скопируйте `.env.example` в `.env`, задайте `TELEGRAM_BOT_TOKEN`, `ADMIN_USER_ID`, `GAME_CHAT_ID`, пароли БД и NATS.
-2. Все настройки приложения (Telegram ID, расписание, LLM endpoint/модель/таймауты, уровень логов, путь к сценарию) — в `config.yml`. В `.env` остаются только deploy-переменные и секреты: `DATABASE_URL`, `NATS_URL`/креды, `TELEGRAM_BOT_TOKEN`, `LLM_API_KEY`, `TEST_MODE`.
-
-Для проверки без внешних ключей оставьте `TEST_MODE=true`. Для реальной работы задайте `TEST_MODE=false`, `LLM_API_KEY` в `.env` и нужный `llm`-блок в `config.yml`.
-3. `docker compose up -d --build`
+1. Все настройки приложения (Telegram ID, расписание, LLM endpoint/модель/таймауты, уровень логов, путь к сценарию) — в `config.yml`.
+2. `docker compose up -d --build` — работает без `.env`: для локального тестового запуска в `compose.yaml` есть безопасные дефолты (тестовый токен, локальные креды PostgreSQL/NATS).
+3. Для реальной работы передайте deploy-переменные через окружение процесса (файл `.env` не нужен):
+   ```bash
+   export TEST_MODE=false \
+     DATABASE_URL='postgres://game:...@postgres:5432/game?sslmode=disable' \
+     NATS_URL='nats://nats:4222' \
+     NATS_GAME_USER=game NATS_GAME_PASSWORD=... \
+     NATS_ENGINE_USER=engine NATS_ENGINE_PASSWORD=... \
+     TELEGRAM_BOT_TOKEN='...' LLM_API_KEY='...'
+   ```
+   При необходимости также `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `GAME_IMAGE`, `ENGINE_IMAGE`.
 4. Ведущий пишет боту в личку `/start`, затем в нужной ветке форума — `/bind_events`.
 5. Задайте игровой день, включите расписание командой `/schedule_on` в личке. Автопостинг по умолчанию выключен.
+
+Для проверки без внешних ключей оставьте `TEST_MODE=true`. LLM endpoint/model, таймауты, дедлайны, reasoning_effort и тарифы задаются в блоке `llm` файла `config.yml`.
 
 Порты наружу не публикуются. Healthcheck: внутри контейнеров `GET http://127.0.0.1:8000/ping`.
 

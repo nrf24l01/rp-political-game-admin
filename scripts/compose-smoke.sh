@@ -11,7 +11,7 @@ export TEST_MODE=true TELEGRAM_BOT_TOKEN='42:local-smoke-token' LLM_API_KEY=''
 export BUILDX_BUILDER="${BUILDX_BUILDER:-default}"
 project="rp1936-smoke-$(date +%s)-$$"
 compose() {
-    docker compose --env-file .env.example -p "$project" -f compose.yaml "$@"
+    docker compose -p "$project" -f compose.yaml "$@"
 }
 
 check_health() {

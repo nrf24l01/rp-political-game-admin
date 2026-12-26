@@ -3,7 +3,7 @@
 ## Конфигурация
 
 - `config.yml` (монтируется в `/app/config.yml`, путь можно переопределить `CONFIG_PATH`) — все настройки приложения: Telegram ID/base_url/reactions, часовой пояс, путь сценария, циклы/шаг/окно/буфер, LLM endpoint/model/timeout/reasoning_effort/тарифы/deadlines, уровень логов.
-- `.env` — только deploy-переменные и секреты: `POSTGRES_*`, `DATABASE_URL`, `NATS_URL` и `NATS_*_USER/PASSWORD`, `TELEGRAM_BOT_TOKEN`, `LLM_API_KEY`, `TEST_MODE`, `GAME_IMAGE`/`ENGINE_IMAGE`.
+- Переменные окружения (без `.env`-файла, передаются через `export`/оркестратор) — только deploy-параметры и секреты: `POSTGRES_*`, `DATABASE_URL`, `NATS_URL` и `NATS_*_USER/PASSWORD`, `TELEGRAM_BOT_TOKEN`, `LLM_API_KEY`, `TEST_MODE`, `GAME_IMAGE`/`ENGINE_IMAGE`. Для локального `compose.yaml` без переменных действуют тестовые дефолты.
 
 ## Запуск
 `docker compose up -d --build`. Четыре сервиса: game, engine, postgres, nats. Данные — в отдельных томах `postgres-data` и `jetstream-data`. Game применяет миграции Goose под advisory lock до polling.
