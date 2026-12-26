@@ -8,7 +8,7 @@
 | Этап | Статус | Что сделано | Проверка |
 |---|---|---|---|
 | PR-00 | выполнен | инвентаризация `docs/audit.md`; спецификационные проверки сохранены под тегом `geocontract`; имитаторы Telegram/LLM в `tests/smoke/mock` | `go test ./...`, `make smoke` |
-| PR-01 | выполнен | A01–A09, A13: единый токен, приватность первого слова, намерения доставки, `round_frozen`, одна операция назначения, группа из БД, пакетный импорт, коды ошибок, версия в `-X` | unit + integration + e2e |
+| PR-01 | выполнен | A01, A02, A04–A09, A13: единый токен, приватность первого слова, намерения доставки, `round_frozen`, одна операция назначения, группа из БД, пакетный импорт, коды ошибок, версия в `-X` | unit + integration + e2e |
 | PR-02 | выполнен | `002_reconcile_legacy.sql`, `003_delivery_intent.sql`, матрица `tests/upgrade` | `make upgrade` |
 | PR-03 | выполнен | один `compose.yaml`; `deploy/`; `internal/postgres`; `internal/telegram`; `tests/`; Makefile; `.dockerignore`/`.gitignore` | `docker compose config`, `make verify`, `make docker-verify`, `make smoke` |
 | PR-04 | выполнен | `internal/config` (load/validate/redact), секретные тома, entrypoint без `chown \|\| true`, `/live` `/ready` `/ping` `/metrics`, graceful shutdown, `getMe` | `internal/config` тесты, smoke |
