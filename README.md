@@ -4,22 +4,25 @@
 
 ## Быстрый старт
 
-1. Все настройки приложения (Telegram ID, расписание, LLM endpoint/модель/таймауты, уровень логов, путь к сценарию) — в `config.yml`.
-2. `docker compose up -d --build` — работает без `.env`: для локального тестового запуска в `compose.yaml` есть безопасные дефолты (тестовый токен, локальные креды PostgreSQL/NATS).
-3. Для реальной работы передайте deploy-переменные через окружение процесса (файл `.env` не нужен):
-   ```bash
-   export TEST_MODE=false \
-     DATABASE_URL='postgres://game:...@postgres:5432/game?sslmode=disable' \
-     NATS_URL='nats://nats:4222' \
-     NATS_GAME_USER=game NATS_GAME_PASSWORD=... \
-     NATS_ENGINE_USER=engine NATS_ENGINE_PASSWORD=... \
-     TELEGRAM_BOT_TOKEN='...' LLM_API_KEY='...'
-   ```
-   При необходимости также `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `GAME_IMAGE`, `ENGINE_IMAGE`.
-4. Ведущий в нужной ветке форума (например «События») пишет `/reg` — бот запоминает группу и ветку. Затем в личке `/start` — дальше всё через кнопки меню (состояние, бои, секреты мастером, расписание, игроки, импорт, дата). Для переноса ветки событий в другом топике — `/bind_events`.
-5. Задайте игровой день, включите расписание командой `/schedule_on` в личке. Автопостинг по умолчанию выключен.
+```bash
+git clone https://github.com/nrf24l01/rp-political-game-admin.git
+cd rp-political-game-admin
+vim config.yml
+docker compose up -d --build
+```
 
-Для проверки без внешних ключей оставьте `TEST_MODE=true`. LLM endpoint/model, таймауты, дедлайны, reasoning_effort и тарифы задаются в блоке `llm` файла `config.yml`. По умолчанию указан `deepseek-v4.1-flash` (OpenAI-совместимый endpoint `https://cla.de.bober.cc/v1`, `reasoning_effort: low`); ключ доступа передаётся через `LLM_API_KEY` в окружении.
+В `config.yml` заполните:
+
+- `telegram.admin_user_id` — ваш числовой Telegram ID;
+- `telegram.bot_token` — токен BotFather;
+- `llm.base_url`, `llm.model`, `llm.api_key` — провайдер и ключ модели;
+- при необходимости `game.timezone`, `schedule.*`, `npc.countries`, `logging.level`.
+
+Не коммитьте `config.yml` после вписывания токенов. `game_chat_id` не нужен: после старта ведущий в ветке «События» пишет `/reg`, бот запоминает группу и ветку. Затем `/start` в личке открывает меню с кнопками.
+
+Никаких `.env` и `export` не требуется. PostgreSQL/NATS поднимаются с локальными внутренними дефолтами и не публикуют порты; для смены их паролей можно отредактировать `compose.yaml` или экспортировать переменные окружения.
+
+Для локального теста без реального Telegram/LLM: `TEST_MODE=true docker compose up -d --build` (используется тестовый контур без внешней сети).
 
 Порты наружу не публикуются. Healthcheck: внутри контейнеров `GET http://127.0.0.1:8000/ping`.
 

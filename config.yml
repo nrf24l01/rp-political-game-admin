@@ -3,6 +3,8 @@
 # NATS_*_USER/PASSWORD, TELEGRAM_BOT_TOKEN, LLM_API_KEY.
 telegram:
   admin_user_id: 193600001
+  # Впишите токен BotFather. Можно не коммитить: файл только ваш.
+  bot_token: ""
   base_url: https://api.telegram.org
   reactions: false
 
@@ -19,6 +21,8 @@ schedule:
 llm:
   base_url: https://cla.de.bober.cc/v1
   model: deepseek-v4.1-flash
+  # Впишите ключ провайдера. Можно не коммитить: файл только ваш.
+  api_key: ""
   timeout: 240s
   # empty | low | medium | high (provider-dependent; leave empty if rejected)
   reasoning_effort: low

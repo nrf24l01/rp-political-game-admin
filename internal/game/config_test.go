@@ -75,3 +75,17 @@ func replaceOnce(s, old, new string) string {
 	}
 	return s
 }
+
+func TestConfigBotTokenFromYAML(t *testing.T) {
+	t.Setenv("TELEGRAM_BOT_TOKEN", "")
+	writeTestConfig(t, func(s string) string {
+		return replaceOnce(s, `  admin_user_id: 5`, "  admin_user_id: 5\n  bot_token: \"77:from-yaml\"")
+	})
+	c, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.BotID != 77 {
+		t.Fatalf("bot id=%d", c.BotID)
+	}
+}

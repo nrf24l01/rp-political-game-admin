@@ -44,8 +44,12 @@ func LoadConfig() (Config, error) {
 	if f.NPC.Countries != nil {
 		c.NPCCountries = append([]string{}, f.NPC.Countries...)
 	}
+	token := os.Getenv("TELEGRAM_BOT_TOKEN")
+	if token == "" {
+		token = f.Telegram.BotToken
+	}
 
-	id, key, _ := strings.Cut(os.Getenv("TELEGRAM_BOT_TOKEN"), ":")
+	id, key, _ := strings.Cut(token, ":")
 	c.BotID, _ = strconv.ParseInt(id, 10, 64)
 	if c.Admin <= 0 || c.BotID <= 0 || key == "" {
 		return c, invalid

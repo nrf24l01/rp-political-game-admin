@@ -37,7 +37,11 @@ func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)
 		deadlines[stage] = d.Std()
 	}
 	runtime.ConfigureDeadlines(deadlines)
-	model, err := provider.NewConfigured(cfg.LLM.BaseURL, os.Getenv("LLM_API_KEY"), cfg.LLM.Model, timeout, cfg.LLM.ReasoningEffort)
+	apiKey := os.Getenv("LLM_API_KEY")
+	if apiKey == "" {
+		apiKey = cfg.LLM.APIKey
+	}
+	model, err := provider.NewConfigured(cfg.LLM.BaseURL, apiKey, cfg.LLM.Model, timeout, cfg.LLM.ReasoningEffort)
 	if err != nil {
 		return err
 	}

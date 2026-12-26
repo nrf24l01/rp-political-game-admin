@@ -33,6 +33,7 @@ func (d Duration) Std() time.Duration { return time.Duration(d) }
 
 type Telegram struct {
 	AdminUserID int64  `yaml:"admin_user_id"`
+	BotToken    string `yaml:"bot_token"` // optional: env TELEGRAM_BOT_TOKEN overrides
 	BaseURL     string `yaml:"base_url"`
 	Reactions   bool   `yaml:"reactions"`
 }
@@ -52,6 +53,7 @@ type Schedule struct {
 type LLM struct {
 	BaseURL         string              `yaml:"base_url"`
 	Model           string              `yaml:"model"`
+	APIKey          string              `yaml:"api_key"` // optional: env LLM_API_KEY overrides
 	Timeout         Duration            `yaml:"timeout"`
 	ReasoningEffort string              `yaml:"reasoning_effort"`
 	CostInputPer1M  float64             `yaml:"cost_input_per_1m"`

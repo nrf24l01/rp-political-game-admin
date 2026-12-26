@@ -50,7 +50,7 @@ services:
       postgres: {condition: service_healthy}
       nats: {condition: service_healthy}
     environment:
-      TEST_MODE: ${TEST_MODE:?}
+      TEST_MODE: ${TEST_MODE:-false}
       NATS_URL: ${NATS_URL:?}
       NATS_GAME_USER: ${NATS_GAME_USER:?}
       NATS_GAME_PASSWORD: ${NATS_GAME_PASSWORD:?}
@@ -73,7 +73,7 @@ services:
     depends_on:
       nats: {condition: service_healthy}
     environment:
-      TEST_MODE: ${TEST_MODE:?}
+      TEST_MODE: ${TEST_MODE:-false}
       NATS_URL: ${NATS_URL:?}
       NATS_ENGINE_USER: ${NATS_ENGINE_USER:?}
       NATS_ENGINE_PASSWORD: ${NATS_ENGINE_PASSWORD:?}
@@ -91,7 +91,7 @@ networks:
     internal: true
   providers:
     driver: bridge
-    internal: ${TEST_MODE:?}
+    internal: ${TEST_MODE:-false}
 
 volumes:
   postgres-data:

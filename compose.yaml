@@ -49,12 +49,12 @@ services:
       postgres: {condition: service_healthy}
       nats: {condition: service_healthy}
     environment:
-      TEST_MODE: ${TEST_MODE:-true}
+      TEST_MODE: ${TEST_MODE:-false}
       NATS_URL: ${NATS_URL:-nats://nats:4222}
       NATS_GAME_USER: ${NATS_GAME_USER:-game}
       NATS_GAME_PASSWORD: ${NATS_GAME_PASSWORD:-local-only-game}
       DATABASE_URL: ${DATABASE_URL:-postgres://game:local-only-db@postgres:5432/game?sslmode=disable}
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-42:local-test-token}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
     volumes:
       - ./config.yml:/app/config.yml:ro
       - type: bind
@@ -74,7 +74,7 @@ services:
     depends_on:
       nats: {condition: service_healthy}
     environment:
-      TEST_MODE: ${TEST_MODE:-true}
+      TEST_MODE: ${TEST_MODE:-false}
       NATS_URL: ${NATS_URL:-nats://nats:4222}
       NATS_ENGINE_USER: ${NATS_ENGINE_USER:-engine}
       NATS_ENGINE_PASSWORD: ${NATS_ENGINE_PASSWORD:-local-only-engine}
@@ -92,7 +92,7 @@ networks:
     internal: true
   providers:
     driver: bridge
-    internal: ${TEST_MODE:-true}
+    internal: ${TEST_MODE:-false}
 
 volumes:
   postgres-data:
