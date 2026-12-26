@@ -12,7 +12,6 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/provider"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/runtime"
-	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 )
 
 func main() {
@@ -51,14 +50,13 @@ func checkConfig() int {
 }
 
 func run(ctx context.Context, l *app.Lifecycle, cfg config.Engine) error {
-	metrics.SetCostTariffs(cfg.LLM.CostInputPer1M, cfg.LLM.CostOutputPer1M)
 	limits, err := runtime.DefaultConfig().WithDeadlines(cfg.LLM.StageDeadlines)
 	if err != nil {
 		return app.Fail("runtime.invalid_config", false, err)
 	}
 
 	model, err := provider.NewConfigured(cfg.LLM.BaseURL, cfg.LLM.APIKey.Reveal(), cfg.LLM.Model,
-		cfg.LLM.Timeout, cfg.LLM.ReasoningEffort)
+		cfg.LLM.Timeout, cfg.LLM.ReasoningEffort, cfg.LLM.CostInputPer1M, cfg.LLM.CostOutputPer1M)
 	if err != nil {
 		return app.Fail("provider.invalid_config", false, err)
 	}

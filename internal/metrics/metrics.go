@@ -186,16 +186,10 @@ func Stage(ctx context.Context) string {
 	return "unknown"
 }
 
-var costInputPer1M, costOutputPer1M float64
-
-// SetCostTariffs configures fallback USD prices per 1M tokens from config.yml.
-func SetCostTariffs(input, output float64) {
-	costInputPer1M, costOutputPer1M = input, output
-}
-
 // RecordCost stores one model call cost. It prefers the provider-reported cost
-// and falls back to the configured per-1M-token tariff.
-func RecordCost(stage string, promptTokens, completionTokens int, actual float64) {
+// and falls back to the explicit per-1M-token tariff of this process. There is
+// no mutable package-level tariff.
+func RecordCost(stage string, promptTokens, completionTokens int, actual, inputPer1M, outputPer1M float64) {
 	kind := stageKind(stage)
 	if actual > 0 {
 		LLMCost.WithLabelValues(stage, kind).Add(actual)
@@ -203,11 +197,11 @@ func RecordCost(stage string, promptTokens, completionTokens int, actual float64
 		LLMCostSource.WithLabelValues("provider").Inc()
 		return
 	}
-	if costInputPer1M <= 0 && costOutputPer1M <= 0 {
+	if inputPer1M <= 0 && outputPer1M <= 0 {
 		LLMCostSource.WithLabelValues("unknown").Inc()
 		return
 	}
-	cost := float64(promptTokens)/1e6*costInputPer1M + float64(completionTokens)/1e6*costOutputPer1M
+	cost := float64(promptTokens)/1e6*inputPer1M + float64(completionTokens)/1e6*outputPer1M
 	LLMCost.WithLabelValues(stage, kind).Add(cost)
 	LLMCostOverall.Add(cost)
 	LLMCostSource.WithLabelValues("tariff").Inc()

@@ -534,10 +534,13 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 			if err != nil {
 				return nil, err
 			}
-			text := menus.Text("import_preview", menus.Data{"New": fresh, "Duplicate": duplicate})
+			if err := g.repo.SaveImportPreview(ctx, tx, user, imp.Hash); err != nil {
+				return nil, err
+			}
+			text := menus.Text("import_preview", menus.Data{"New": fresh, "Duplicate": duplicate, "Hash": imp.Hash[:8]})
 			return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, text, [][]uiButton{{btn("btn_import_commit", "import:commit"), btn("btn_back", "menu:import")}})}, nil
 		}
-		count, err := g.importCommit(ctx, tx, imp, imp.Hash)
+		count, err := g.importCommit(ctx, tx, user, imp, imp.Hash)
 		if errors.Is(err, ErrConflict) {
 			return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("import_conflict"), [][]uiButton{{btn("btn_back", "menu:import")}})}, nil
 		}

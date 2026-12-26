@@ -30,7 +30,9 @@ func (g *Game) notify(code, reason string) {
 	if code == "stale" {
 		name = "alert_stale"
 	}
-	_, _ = g.Messenger.Send(context.Background(), telegram.Out{Chat: dm, Text: menus.Text(name, menus.Data{"Reason": reason})})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, _ = g.Messenger.Send(ctx, telegram.Out{Chat: dm, Text: menus.Text(name, menus.Data{"Reason": reason})})
 }
 
 func (g *Game) mark(msg int64, partial bool) {
@@ -45,11 +47,13 @@ func (g *Game) mark(msg int64, partial bool) {
 	if partial {
 		name = "status_partial"
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	if g.allowReaction() {
-		_ = g.Messenger.React(context.Background(), chat, msg, "👍")
+		_ = g.Messenger.React(ctx, chat, msg, "👍")
 		return
 	}
-	_, _ = g.Messenger.Send(context.Background(), telegram.Out{Chat: chat, Thread: thread, Reply: msg, Text: menus.Text(name)})
+	_, _ = g.Messenger.Send(ctx, telegram.Out{Chat: chat, Thread: thread, Reply: msg, Text: menus.Text(name)})
 }
 
 func (g *Game) allowReaction() bool { return g.Reactions }
@@ -296,7 +300,9 @@ func (g *Game) sendBattle(dm int64, r *Run, raw []byte) pb.Code {
 func (g *Game) sendParts(chat, thread, reply int64, r *Run, text, mode string) pb.Code {
 	var ids []int64
 	for i, part := range telegram.Split(text) {
-		msg, err := g.Messenger.Send(context.Background(), telegram.Out{Chat: chat, Thread: thread, Reply: reply, Text: part})
+		sendCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		msg, err := g.Messenger.Send(sendCtx, telegram.Out{Chat: chat, Thread: thread, Reply: reply, Text: part})
+		cancel()
 		if err != nil {
 			if errors.Is(err, telegram.ErrRejected) {
 				g.finishDelivery(r, "failed", ids)

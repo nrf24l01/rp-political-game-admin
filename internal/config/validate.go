@@ -53,8 +53,13 @@ func ForGame(f *File) (Game, error) {
 	if err := validateNPC(f.NPC); err != nil {
 		return c, err
 	}
-	if u, err := url.Parse(f.Telegram.BaseURL); err != nil || u.Scheme == "" || u.Host == "" {
+	u, err := url.Parse(f.Telegram.BaseURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
 		return c, &Error{Code: "config.invalid", Field: "telegram.base_url", Hint: "an absolute http(s) URL"}
+	}
+	local := u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"
+	if u.Scheme != "https" && !local {
+		return c, &Error{Code: "config.invalid", Field: "telegram.base_url", Hint: "HTTPS is required except for a local test endpoint"}
 	}
 	c = Game{
 		Admin: f.Telegram.AdminUserID, BotID: botID, Token: f.Telegram.BotToken,

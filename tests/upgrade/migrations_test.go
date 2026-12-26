@@ -50,7 +50,7 @@ func TestLegacyWithoutColumn(t *testing.T) {
 	ctx := context.Background()
 	_, err := pool.Exec(ctx, `alter table country drop column npc_enabled`)
 	testkit.Must(t, err)
-	_, err = pool.Exec(ctx, `delete from goose_db_version where version_id in (2,3)`)
+	_, err = pool.Exec(ctx, `delete from goose_db_version where version_id in (2,3,4)`)
 	testkit.Must(t, err)
 
 	if err := reopen(t, dsn); err != nil {
@@ -74,7 +74,7 @@ func TestExistingFalseIsPreserved(t *testing.T) {
 	pool, dsn := testkit.Database(t)
 	seed(t, pool)
 	ctx := context.Background()
-	_, err := pool.Exec(ctx, `delete from goose_db_version where version_id in (2,3)`)
+	_, err := pool.Exec(ctx, `delete from goose_db_version where version_id in (2,3,4)`)
 	testkit.Must(t, err)
 	_, err = pool.Exec(ctx, `update country set npc_enabled=false where code='PT'`)
 	testkit.Must(t, err)
@@ -101,7 +101,7 @@ func TestIncompatibleTypeStops(t *testing.T) {
 	ctx := context.Background()
 	_, err := pool.Exec(ctx, `alter table country alter column npc_enabled type text using npc_enabled::text`)
 	testkit.Must(t, err)
-	_, err = pool.Exec(ctx, `delete from goose_db_version where version_id in (2,3)`)
+	_, err = pool.Exec(ctx, `delete from goose_db_version where version_id in (2,3,4)`)
 	testkit.Must(t, err)
 
 	err = reopen(t, dsn)

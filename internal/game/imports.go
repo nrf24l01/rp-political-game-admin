@@ -81,7 +81,11 @@ func (g *Game) importPreview(ctx context.Context, tx pgx.Tx, f *importFile) (fre
 	return g.admin.Preview(ctx, tx, f.Items)
 }
 
-func (g *Game) importCommit(ctx context.Context, tx pgx.Tx, f *importFile, hash string) (int, error) {
+func (g *Game) importCommit(ctx context.Context, tx pgx.Tx, user int64, f *importFile, hash string) (int, error) {
+	previewed, err := g.repo.TakeImportPreview(ctx, tx, user)
+	if err != nil || previewed == "" || previewed != f.Hash {
+		return 0, errors.New("import_changed")
+	}
 	if hash != "" && hash != f.Hash {
 		return 0, errors.New("import_changed")
 	}
@@ -98,6 +102,9 @@ func (g *Game) ImportPreview(ctx context.Context) (fresh, duplicate int, hash st
 	err = g.transaction(ctx, func(tx pgx.Tx) error {
 		var e error
 		fresh, duplicate, e = g.importPreview(ctx, tx, f)
+		if e == nil {
+			e = g.repo.SaveImportPreview(ctx, tx, g.Config.Admin, f.Hash)
+		}
 		return e
 	})
 	return fresh, duplicate, f.Hash, err
@@ -111,7 +118,7 @@ func (g *Game) ImportCommit(ctx context.Context, hash string) (int, error) {
 	var count int
 	err = g.transaction(ctx, func(tx pgx.Tx) error {
 		var e error
-		count, e = g.importCommit(ctx, tx, f, hash)
+		count, e = g.importCommit(ctx, tx, g.Config.Admin, f, hash)
 		return e
 	})
 	return count, err

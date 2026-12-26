@@ -414,6 +414,12 @@ func (g *Game) registerGroup(ctx context.Context, tx pgx.Tx, u telegram.Update, 
 		return err
 	}
 	oldChat, oldEvents := old.Chat, old.Events
+	if oldChat != 0 && oldChat != m.Chat {
+		// Moving the game to another group requires an explicit confirmed
+		// migration of keys and deliveries; a silent overwrite is refused.
+		g.reply(outs, m, menus.Text("group_change_unsupported"))
+		return nil
+	}
 	events := oldEvents
 	if m.Thread > 0 {
 		events = m.Thread
@@ -689,7 +695,7 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, imp *
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("forbidden")})
 			return nil
 		}
-		return g.importCmd(ctx, tx, cmd, m.Chat, imp, impErr, outs)
+		return g.importCmd(ctx, tx, cmd, m.Chat, m.User, imp, impErr, outs)
 	case "/date":
 		if !isAdmin || len(fields) < 2 {
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("forbidden")})
@@ -815,7 +821,7 @@ func (g *Game) createNote(ctx context.Context, tx pgx.Tx, m telegram.Message, ar
 	return nil
 }
 
-func (g *Game) importCmd(ctx context.Context, tx pgx.Tx, cmd string, chat int64, imp *importFile, impErr error, outs *[]telegram.Out) error {
+func (g *Game) importCmd(ctx context.Context, tx pgx.Tx, cmd string, chat, user int64, imp *importFile, impErr error, outs *[]telegram.Out) error {
 	if impErr != nil || imp == nil {
 		*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_empty")})
 		return nil
@@ -825,10 +831,13 @@ func (g *Game) importCmd(ctx context.Context, tx pgx.Tx, cmd string, chat int64,
 		if err != nil {
 			return err
 		}
-		*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_preview", menus.Data{"New": fresh, "Duplicate": duplicate})})
+		if err := g.repo.SaveImportPreview(ctx, tx, user, imp.Hash); err != nil {
+			return err
+		}
+		*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_preview", menus.Data{"New": fresh, "Duplicate": duplicate, "Hash": imp.Hash[:8]})})
 		return nil
 	}
-	count, err := g.importCommit(ctx, tx, imp, imp.Hash)
+	count, err := g.importCommit(ctx, tx, user, imp, imp.Hash)
 	if errors.Is(err, ErrConflict) {
 		*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_conflict")})
 		return nil

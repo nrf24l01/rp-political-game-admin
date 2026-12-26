@@ -42,7 +42,7 @@ func providerFor(t *testing.T) (runtime.ChatModel, runtime.Config) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := provider.NewConfigured(cfg.LLM.BaseURL, key, cfg.LLM.Model, cfg.LLM.Timeout.Std(), cfg.LLM.ReasoningEffort)
+	m, err := provider.NewConfigured(cfg.LLM.BaseURL, key, cfg.LLM.Model, cfg.LLM.Timeout.Std(), cfg.LLM.ReasoningEffort, cfg.LLM.CostInputPer1M, cfg.LLM.CostOutputPer1M)
 	if err != nil {
 		t.Fatal(err)
 	}

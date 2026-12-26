@@ -21,7 +21,10 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 )
 
-type client struct{ config openai.ChatModelConfig }
+type client struct {
+	config                openai.ChatModelConfig
+	inputCost, outputCost float64
+}
 
 // New builds the chat transport. Existing callers can supply a timeout.
 func New(base, key, name string, timeout ...time.Duration) (runtime.ChatModel, error) {
@@ -29,12 +32,12 @@ func New(base, key, name string, timeout ...time.Duration) (runtime.ChatModel, e
 	if len(timeout) > 0 {
 		d = timeout[0]
 	}
-	return NewConfigured(base, key, name, d, "")
+	return NewConfigured(base, key, name, d, "", 0, 0)
 }
 
 // NewConfigured validates configuration locally. Only the HTTP transport is
 // shared; messages, tool bindings and response formats are private to each call.
-func NewConfigured(base, key, name string, timeout time.Duration, effortName string) (runtime.ChatModel, error) {
+func NewConfigured(base, key, name string, timeout time.Duration, effortName string, inputPer1M, outputPer1M float64) (runtime.ChatModel, error) {
 	u, err := url.Parse(base)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil ||
 		u.RawQuery != "" || u.Fragment != "" || strings.TrimSpace(name) == "" {
@@ -54,7 +57,7 @@ func NewConfigured(base, key, name string, timeout time.Duration, effortName str
 	case "high":
 		effort = openai.ReasoningEffortLevelHigh
 	}
-	return &client{config: openai.ChatModelConfig{
+	return &client{inputCost: inputPer1M, outputCost: outputPer1M, config: openai.ChatModelConfig{
 		APIKey: key, BaseURL: strings.TrimRight(base, "/"), Model: name, ReasoningEffort: effort,
 		HTTPClient: &http.Client{
 			Transport: transport{}, Timeout: timeout,
@@ -125,7 +128,9 @@ func (c *client) Generate(ctx context.Context, msgs []*schema.Message, infos []*
 	if err != nil {
 		return nil, runtime.ErrInvalid
 	}
-	out, err := chat.Generate(ctx, msgs, model.WithTools(infos), openai.WithResponseMessageModifier(readCost))
+	out, err := chat.Generate(ctx, msgs, model.WithTools(infos), openai.WithResponseMessageModifier(func(ctx context.Context, m *schema.Message, raw []byte) (*schema.Message, error) {
+		return readCost(ctx, m, raw, c.inputCost, c.outputCost)
+	}))
 	if err != nil {
 		switch {
 		case ctx.Err() != nil:
@@ -141,7 +146,7 @@ func (c *client) Generate(ctx context.Context, msgs []*schema.Message, infos []*
 	return out, nil
 }
 
-func readCost(ctx context.Context, m *schema.Message, raw []byte) (*schema.Message, error) {
+func readCost(ctx context.Context, m *schema.Message, raw []byte, inputCost, outputCost float64) (*schema.Message, error) {
 	var envelope struct {
 		Usage struct {
 			Cost float64 `json:"cost"`
@@ -156,7 +161,7 @@ func readCost(ctx context.Context, m *schema.Message, raw []byte) (*schema.Messa
 		return nil, runtime.ErrInvalid
 	}
 	stage := metrics.Stage(ctx)
-	metrics.RecordCost(stage, in, out, cost)
+	metrics.RecordCost(stage, in, out, cost, inputCost, outputCost)
 	if cost > 0 {
 		audit.Cost(stage, in, out, cost, "provider")
 		if m.Extra == nil {
