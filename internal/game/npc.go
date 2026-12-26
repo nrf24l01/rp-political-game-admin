@@ -180,6 +180,13 @@ func (g *Game) publishPrepared(ctx context.Context) {
 	}
 	claimed := false
 	err = g.transaction(ctx, func(tx pgx.Tx) error {
+		var lastPost *time.Time
+		if err := tx.QueryRow(ctx, `select last_post from game where id=1`).Scan(&lastPost); err != nil {
+			return err
+		}
+		if lastPost != nil && time.Since(*lastPost) < 5*time.Minute {
+			return nil
+		}
 		var day string
 		var head, access, config int64
 		if err := tx.QueryRow(ctx, `select game_day::text,head,access_revision,config_revision from game where id=1`).Scan(&day, &head, &access, &config); err != nil {
@@ -242,6 +249,9 @@ func (g *Game) publishPrepared(ctx context.Context) {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `update npc_slot set status='sent' where job_id=$1`, jobID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `update game set last_post=now() where id=1`); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, `update job set status='done',updated_at=now() where id=$1`, jobID)

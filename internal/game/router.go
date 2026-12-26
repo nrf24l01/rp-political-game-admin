@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
+	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
 	menus "github.com/nrf24l01/rp-political-game-admin/templates/telegram"
 )
@@ -530,6 +531,40 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 			return err
 		}
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("voided", menus.Data{"Msg": id})})
+		return nil
+	case "/correct":
+		if !isAdmin || len(fields) < 7 {
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("forbidden")})
+			return nil
+		}
+		msg, err1 := strconv.ParseInt(strings.TrimPrefix(strings.ToUpper(fields[1]), "E"), 10, 64)
+		rev, err2 := strconv.ParseInt(fields[2], 10, 64)
+		if err1 != nil || err2 != nil {
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
+			return nil
+		}
+		quote := strings.Join(fields[6:], " ")
+		var body string
+		if err := tx.QueryRow(ctx, `select body from pub_revision where game_id=1 and msg_id=$1 and rev=$2`, msg, rev).Scan(&body); err != nil || !strings.Contains(body, quote) {
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
+			return nil
+		}
+		x := domain.Extraction{Effects: []domain.Effect{{Subject: fields[3], Key: fields[4], Op: "set", Value: fields[5], Quote: quote}}}
+		data, err := json.Marshal(x)
+		if err != nil {
+			return err
+		}
+		var generation, head int64
+		if err := tx.QueryRow(ctx, `update game set head=head+1 where id=1 returning head,generation`).Scan(&head, &generation); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `insert into correction(msg_id,rev,generation,data) values($1,$2,$3,$4)`, msg, rev, generation, data); err != nil {
+			return err
+		}
+		if err := g.rebuild(ctx, tx, head); err != nil {
+			return err
+		}
+		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("correction_saved", menus.Data{"Msg": msg, "Rev": rev})})
 		return nil
 	case "/import_preview", "/import_commit":
 		if !isAdmin {

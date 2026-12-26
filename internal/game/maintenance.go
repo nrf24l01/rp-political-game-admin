@@ -14,4 +14,8 @@ func (g *Game) Cleanup(ctx context.Context) {
 	_, _ = g.DB.Exec(ctx, `update job set status='unknown',updated_at=now() where status='sending' and updated_at<now()-interval '5 minutes'`)
 	_, _ = g.DB.Exec(ctx, `update npc_slot set status='unknown' where status='sending' and exists (
 		select 1 from delivery d where d.job_id=npc_slot.job_id and d.status='unknown')`)
+	_, _ = g.DB.Exec(ctx, `delete from battle_input where (game_id,thread_id,round_no) in (
+		select game_id,thread_id,round_no from battle where status='closed' and closed_at<now()-interval '7 days')`)
+	_, _ = g.DB.Exec(ctx, `delete from frozen where (thread_id,round_no) in (
+		select thread_id,round_no from battle where status='closed' and closed_at<now()-interval '7 days')`)
 }
