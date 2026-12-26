@@ -1,25 +1,35 @@
-// Package architecture guards the documented dependency directions.
+// Package architecture guards the documented dependency directions and the
+// storage boundary. It inspects every Go package, not a hand-picked file list.
 package architecture
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
 
 const module = "github.com/nrf24l01/rp-political-game-admin/"
 
-func packages(t *testing.T) map[string][]string {
+type pkg struct {
+	path    string // repo-relative directory
+	name    string // import path
+	imports []string
+	files   []string
+}
+
+func packages(t *testing.T) []pkg {
 	t.Helper()
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := map[string][]string{}
+	byDir := map[string]*pkg{}
 	err = filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -31,18 +41,28 @@ func packages(t *testing.T) map[string][]string {
 		if err != nil {
 			return err
 		}
-		pkg := module + filepath.ToSlash(filepath.Dir(rel))
+		dir := filepath.ToSlash(filepath.Dir(rel))
+		p := byDir[dir]
+		if p == nil {
+			p = &pkg{path: dir, name: module + dir}
+			byDir[dir] = p
+		}
+		p.files = append(p.files, path)
 		f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
 		if err != nil {
 			return err
 		}
 		for _, imp := range f.Imports {
-			out[pkg] = append(out[pkg], strings.Trim(imp.Path.Value, `"`))
+			p.imports = append(p.imports, strings.Trim(imp.Path.Value, `"`))
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	out := make([]pkg, 0, len(byDir))
+	for _, p := range byDir {
+		out = append(out, *p)
 	}
 	return out
 }
@@ -60,37 +80,86 @@ func forbidden(imports []string, prefixes ...string) []string {
 }
 
 func TestDependencyDirections(t *testing.T) {
-	for pkg, imports := range packages(t) {
+	for _, p := range packages(t) {
 		var rules []string
 		switch {
-		case pkg == module+"internal/domain":
-			rules = []string{"github.com/jackc/pgx", "github.com/nats-io", "github.com/cloudwego/eino", module + "internal/telegram", module + "internal/postgres"}
-		case strings.HasPrefix(pkg, module+"internal/engine"):
-			rules = []string{"github.com/jackc/pgx", module + "internal/postgres", module + "internal/telegram", "database/sql"}
-		case strings.HasPrefix(pkg, module+"internal/telegram"):
-			rules = []string{"github.com/jackc/pgx", module + "internal/postgres", "database/sql"}
+		case p.path == "internal/domain":
+			rules = []string{"github.com/jackc/pgx", "github.com/nats-io",
+				"github.com/cloudwego/eino", module + "internal/telegram",
+				module + "internal/postgres", module + "internal/game"}
+		case strings.HasPrefix(p.path, "internal/engine"):
+			rules = []string{"github.com/jackc/pgx", module + "internal/postgres",
+				module + "internal/telegram", module + "internal/game", "database/sql"}
+		case strings.HasPrefix(p.path, "internal/telegram"):
+			rules = []string{"github.com/jackc/pgx", module + "internal/postgres",
+				module + "internal/game", "database/sql"}
+		case strings.HasPrefix(p.path, "internal/game/"):
+			// Module packages must not depend on the Telegram wire DTOs, views
+			// or ready-made button texts. Delivery adapters use narrow ports.
+			rules = []string{module + "internal/telegram/client", module + "internal/telegram/views"}
 		}
-		if bad := forbidden(imports, rules...); len(bad) > 0 {
-			t.Errorf("%s imports forbidden %v", strings.TrimPrefix(pkg, module), bad)
+		if bad := forbidden(p.imports, rules...); len(bad) > 0 {
+			t.Errorf("%s imports forbidden %v", strings.TrimPrefix(p.name, module), bad)
 		}
 	}
 }
 
-func TestTelegramHandlersContainNoSQL(t *testing.T) {
+var sqlStatement = regexp.MustCompile(`(?i)\b(select\s+.+\s+from|insert\s+into|update\s+\w+\s+set|delete\s+from)\b`)
+
+// TestNoSQLOutsidePostgres makes the storage boundary a structural property:
+// SQL text may only live in internal/postgres.
+func TestNoSQLOutsidePostgres(t *testing.T) {
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"internal/game/router.go", "internal/game/ui.go", "internal/game/countries.go", "internal/game/imports.go"} {
-		raw, err := os.ReadFile(filepath.Join(root, name))
-		if err != nil {
-			t.Fatal(err)
+	for _, p := range packages(t) {
+		if strings.HasPrefix(p.path, "internal/postgres") {
+			continue
 		}
-		body := string(raw)
-		for _, marker := range []string{"tx.Query(", "tx.QueryRow(", "tx.Exec(", "g.DB.Query", "g.DB.Exec"} {
-			if strings.Contains(body, marker) {
-				t.Errorf("%s still contains %q; move the statement into internal/postgres", name, marker)
+		for _, file := range p.files {
+			raw, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if loc := sqlStatement.FindIndex(raw); loc != nil {
+				rel, _ := filepath.Rel(root, file)
+				t.Errorf("%s contains SQL text near byte %d; move it to internal/postgres", rel, loc[0])
 			}
 		}
 	}
 }
+
+// TestPostsgresIsTheOnlySQLPackage also checks generated helpers are not reused
+// elsewhere.
+func TestExecCallsOutsidePostgres(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := regexp.MustCompile(`\.(Query|QueryRow|Exec)\(`)
+	for _, p := range packages(t) {
+		if strings.HasPrefix(p.path, "internal/postgres") || p.path == "internal/testkit" {
+			continue
+		}
+		for _, file := range p.files {
+			raw, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Only database-shaped receivers matter. Capture the receiver line.
+			for i, line := range strings.Split(string(raw), "\n") {
+				if !re.MatchString(line) {
+					continue
+				}
+				if strings.Contains(line, "pool") || strings.Contains(line, "DB") || strings.Contains(line, "tx") ||
+					strings.Contains(line, "Repo") || strings.Contains(line, "Queries") {
+					rel, _ := filepath.Rel(root, file)
+					t.Errorf("%s:%d uses a database receiver outside internal/postgres: %s", rel, i+1, strings.TrimSpace(line))
+				}
+			}
+		}
+	}
+}
+
+var _ = ast.File{}

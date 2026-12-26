@@ -20,17 +20,17 @@ func TestT01T02Outbox(t *testing.T) {
 	p, _ := testkit.Database(t)
 	_, err := p.Exec(ctx, `insert into game(id,tg_chat,events_thread,admin_user,tz,game_day,config) values(1,-1,1,1,'UTC','1936-06-02','{}')`)
 	testkit.Must(t, err)
-	tx, err := p.Begin(ctx)
-	testkit.Must(t, err)
-	j, err := enqueue(ctx, tx, bus.Extract, uuid.NewString(), 1, &pb.Versions{}, Meta{}, time.Now().Add(time.Hour))
-	testkit.Must(t, err)
-	testkit.Must(t, tx.Commit(ctx))
 	s := testkit.Server(t)
 	b := testkit.Connect(t, s.ClientURL(), "game")
 	g, err := New(p, b, Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	tx, err := p.Begin(ctx)
+	testkit.Must(t, err)
+	j, err := g.enqueue(ctx, tx, bus.Extract, uuid.NewString(), 1, &pb.Versions{}, Meta{}, time.Now().Add(time.Hour))
+	testkit.Must(t, err)
+	testkit.Must(t, tx.Commit(ctx))
 	// T01: the origin and outbox survive an unavailable broker.
 	b.NC.Close()
 	_ = g.PublishOutbox(ctx) // deferred, not lost
@@ -41,6 +41,7 @@ func TestT01T02Outbox(t *testing.T) {
 	}
 	b2 := testkit.Connect(t, s.ClientURL(), "game")
 	g.Bus = b2
+	g.Jobs.Bus = b2
 	// T02: an ACK can be lost before published_at. The same event_id is replayed.
 	var subject string
 	var wire []byte
@@ -67,7 +68,7 @@ func TestT01T02Outbox(t *testing.T) {
 	if got.JobId != j.JobId {
 		t.Fatal("wrong job")
 	}
-	g.Prepare = func(context.Context, pgx.Tx, *Run) ([]byte, error) { return []byte("{}"), nil }
+	g.Jobs.Prepare = func(context.Context, pgx.Tx, *Run) ([]byte, error) { return []byte("{}"), nil }
 	begin := &pb.Begin{JobId: j.JobId, Job: j, AttemptId: uuid.NewString(), StreamName: bus.Jobs, StreamSequence: 1, DeliveryNo: 1}
 	first := g.start(ctx, begin)
 	if first.Code != bus.OK || g.start(ctx, begin).Code != bus.OK {
@@ -86,7 +87,7 @@ func TestT01T02Outbox(t *testing.T) {
 		t.Fatal("old owner took over")
 	}
 	testkit.Must(t, msg.Ack())
-	g.Apply = func(ctx context.Context, tx pgx.Tx, r *Run, v *pb.PublicResult) (func(), error) {
+	g.Jobs.Apply = func(ctx context.Context, tx pgx.Tx, r *Run, v *pb.PublicResult) (func(), error) {
 		_, err := tx.Exec(ctx, "update game set head=head+1")
 		return nil, err
 	}

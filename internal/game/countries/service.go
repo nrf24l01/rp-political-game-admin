@@ -1,4 +1,4 @@
-package game
+package countries
 
 import (
 	"context"
@@ -7,6 +7,19 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
+	"github.com/nrf24l01/rp-political-game-admin/internal/postgres"
+)
+
+// Service owns country assignment and NPC switches.
+type Service struct {
+	Repo  *postgres.Repo
+	Admin int64
+}
+
+var (
+	ErrForbidden      = errors.New("forbidden")
+	ErrInvalidPlayer  = errors.New("invalid_player")
+	ErrCountryMissing = errors.New("country_not_found")
 )
 
 // Assignment is the outcome of one country operation. Both a slash command and
@@ -20,9 +33,9 @@ type Assignment struct {
 
 // assignPlayer transfers a country to a player inside the caller's transaction.
 // Authorization is repeated here, not inferred from a rendered button.
-func (g *Game) assignPlayer(ctx context.Context, tx pgx.Tx, actorID int64, code string, playerID int64) (Assignment, error) {
-	out := Assignment{Code: normalizeCountry(code), PlayerID: playerID}
-	if actorID != g.Config.Admin {
+func (s *Service) Assign(ctx context.Context, tx pgx.Tx, actorID int64, code string, playerID int64) (Assignment, error) {
+	out := Assignment{Code: Normalize(code), PlayerID: playerID}
+	if actorID != s.Admin {
 		return out, ErrForbidden
 	}
 	if playerID <= 0 {
@@ -31,7 +44,7 @@ func (g *Game) assignPlayer(ctx context.Context, tx pgx.Tx, actorID int64, code 
 	if out.Code == "" {
 		return out, ErrCountryMissing
 	}
-	current, err := g.repo.CountryForUpdate(ctx, tx, out.Code)
+	current, err := s.Repo.CountryForUpdate(ctx, tx, out.Code)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return out, ErrCountryMissing
@@ -41,18 +54,18 @@ func (g *Game) assignPlayer(ctx context.Context, tx pgx.Tx, actorID int64, code 
 	if current != nil && *current == playerID {
 		return out, nil
 	}
-	rows, err := g.repo.SetCountryPlayer(ctx, tx, out.Code, playerID)
+	rows, err := s.Repo.SetCountryPlayer(ctx, tx, out.Code, playerID)
 	if err != nil {
 		return out, err
 	}
 	if rows == 0 {
 		return out, ErrCountryMissing
 	}
-	cancelled, err := g.repo.CancelPreparedSlots(ctx, tx, out.Code)
+	cancelled, err := s.Repo.CancelPreparedSlots(ctx, tx, out.Code)
 	if err != nil {
 		return out, err
 	}
-	if err := g.repo.BumpConfig(ctx, tx); err != nil {
+	if err := s.Repo.BumpConfig(ctx, tx); err != nil {
 		return out, err
 	}
 	out.Changed = true
@@ -63,29 +76,29 @@ func (g *Game) assignPlayer(ctx context.Context, tx pgx.Tx, actorID int64, code 
 
 // setCountryActive pauses or resumes NPC calculation for one country without
 // changing its owner or its NPC switch.
-func (g *Game) setCountryActive(ctx context.Context, tx pgx.Tx, actorID int64, code string, active bool) error {
-	if actorID != g.Config.Admin {
+func (s *Service) SetActive(ctx context.Context, tx pgx.Tx, actorID int64, code string, active bool) error {
+	if actorID != s.Admin {
 		return ErrForbidden
 	}
-	code = normalizeCountry(code)
-	rows, err := g.repo.SetCountryActive(ctx, tx, code, active)
+	code = Normalize(code)
+	rows, err := s.Repo.SetCountryActive(ctx, tx, code, active)
 	if err != nil {
 		return err
 	}
 	if rows == 0 {
 		return ErrCountryMissing
 	}
-	return g.repo.BumpConfig(ctx, tx)
+	return s.Repo.BumpConfig(ctx, tx)
 }
 
 // setNPCEnabled flips the administrator switch for a free NPC country. Disabling
 // cancels future and prepared slots; enabling never reopens sent or unknown ones.
-func (g *Game) setNPCEnabled(ctx context.Context, tx pgx.Tx, actorID int64, code string, enabled bool) (int64, error) {
-	if actorID != g.Config.Admin {
+func (s *Service) SetNPCEnabled(ctx context.Context, tx pgx.Tx, actorID int64, code string, enabled bool) (int64, error) {
+	if actorID != s.Admin {
 		return 0, ErrForbidden
 	}
-	code = normalizeCountry(code)
-	rows, err := g.repo.SetNPCEnabled(ctx, tx, code, enabled)
+	code = Normalize(code)
+	rows, err := s.Repo.SetNPCEnabled(ctx, tx, code, enabled)
 	if err != nil {
 		return 0, err
 	}
@@ -94,45 +107,20 @@ func (g *Game) setNPCEnabled(ctx context.Context, tx pgx.Tx, actorID int64, code
 	}
 	var cancelled int64
 	if !enabled {
-		cancelled, err = g.repo.CancelPreparedSlots(ctx, tx, code)
+		cancelled, err = s.Repo.CancelPreparedSlots(ctx, tx, code)
 		if err != nil {
 			return 0, err
 		}
-	} else if err := g.repo.ReopenCancelledSlots(ctx, tx, code); err != nil {
+	} else if err := s.Repo.ReopenCancelledSlots(ctx, tx, code); err != nil {
 		return 0, err
 	}
-	if err := g.repo.BumpConfig(ctx, tx); err != nil {
+	if err := s.Repo.BumpConfig(ctx, tx); err != nil {
 		return 0, err
 	}
 	audit.Command(0, 0, 0, actorID, 0, "country:npc", "applied", map[string]any{"country": code, "npc_enabled": enabled})
 	return cancelled, nil
 }
 
-func normalizeCountry(code string) string {
+func Normalize(code string) string {
 	return strings.ToUpper(strings.TrimSpace(code))
-}
-
-// assignErrorKey maps an operation error to a view key without inventing text
-// in the transport layer.
-func assignErrorKey(err error) string {
-	switch {
-	case errors.Is(err, ErrForbidden):
-		return "forbidden"
-	case errors.Is(err, ErrInvalidPlayer):
-		return "assign_invalid_player"
-	case errors.Is(err, ErrCountryMissing):
-		return "country_not_found"
-	default:
-		return "invalid"
-	}
-}
-
-func countryErrorKey(err error) string {
-	if errors.Is(err, ErrCountryMissing) {
-		return "country_not_found"
-	}
-	if errors.Is(err, ErrForbidden) {
-		return "forbidden"
-	}
-	return "invalid"
 }

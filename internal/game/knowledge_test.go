@@ -37,7 +37,7 @@ func knowledgeDB(t *testing.T, kind pb.Kind, country string) knowledgeFixture {
 	testkit.Must(t, err)
 	t.Cleanup(func() { _ = tx.Rollback(ctx) })
 	m := Meta{Day: "1936-06-02", Country: country}
-	job, err := enqueue(ctx, tx, kind, uuid.NewString(), 1, &pb.Versions{Snapshot: 100}, m, time.Now().Add(time.Hour))
+	job, err := g.enqueue(ctx, tx, kind, uuid.NewString(), 1, &pb.Versions{Snapshot: 100}, m, time.Now().Add(time.Hour))
 	testkit.Must(t, err)
 	r := &Run{Job: job, Meta: m, Attempt: uuid.NewString(), Status: "active"}
 	_, err = tx.Exec(ctx, `update job set current_attempt=$1,status='active' where id=$2`, r.Attempt, job.JobId)
@@ -101,7 +101,7 @@ func TestKnowledgeContext(t *testing.T) {
 	if !seen.Check([]string{"E2.1", "E3.1", "E5.1", "E12.1", "E19.1", "E29.1", "E40.1"}) || seen["E11.1"] || seen["E28.1"] {
 		t.Errorf("missing required or incorrectly bounded evidence: %v", seen)
 	}
-	a, err := allowed(ctx, k.tx, k.r)
+	a, err := k.knowledge.Allowed(ctx, k.tx, k.r)
 	testkit.Must(t, err)
 	if !maps.Equal(c.Allowed(), a) || !a.Check([]string{"SC.none", "SC.ES", "R7"}) || a["modern"] || a["SC.future"] {
 		t.Errorf("unexpected begin grants: %v", a)
@@ -141,7 +141,7 @@ func TestKnowledgeSearchAndSources(t *testing.T) {
 	if len(p.Sources) != 10 || p.Next == nil || *p.Next == p.Sources[9].ID || p.Sources[0].ID != "E11.1" {
 		t.Fatalf("unexpected first page: %+v", p)
 	}
-	a, err := allowed(ctx, k.tx, k.r)
+	a, err := k.knowledge.Allowed(ctx, k.tx, k.r)
 	testkit.Must(t, err)
 	if !maps.Equal(a, p.Allowed()) || a["E1.2"] {
 		t.Fatal("lookahead registered as evidence")
@@ -255,7 +255,7 @@ func TestKnowledgePrivateChoice(t *testing.T) {
 	if p := k.page(t, q); len(p.Sources) != 1 {
 		t.Fatalf("private choice: %+v", p)
 	}
-	a, err := allowed(ctx, k.tx, k.r)
+	a, err := k.knowledge.Allowed(ctx, k.tx, k.r)
 	testkit.Must(t, err)
 	if len(a) != 0 {
 		t.Fatal("private choice entered public evidence")

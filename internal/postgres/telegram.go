@@ -526,3 +526,14 @@ func (r *Repo) LastPostBody(ctx context.Context, tx pgx.Tx, msg int64) (string, 
 		where game_id=1 and msg_id=$1 order by rev desc limit 1`, msg).Scan(&body)
 	return body, err
 }
+
+func (r *Repo) AdminDM(ctx context.Context, q Pool) (int64, error) {
+	var id int64
+	err := q.QueryRow(ctx, `select coalesce(admin_dm,0) from game where id=1`).Scan(&id)
+	return id, err
+}
+
+func (r *Repo) Binding(ctx context.Context, q Pool) (chat, thread int64, err error) {
+	err = q.QueryRow(ctx, `select tg_chat,events_thread from game where id=1`).Scan(&chat, &thread)
+	return
+}

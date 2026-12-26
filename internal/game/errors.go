@@ -3,17 +3,20 @@ package game
 import (
 	"errors"
 	"fmt"
+
+	"github.com/nrf24l01/rp-political-game-admin/internal/game/battles"
+	"github.com/nrf24l01/rp-political-game-admin/internal/game/countries"
 )
 
 // Stable operation errors. Telegram views translate these to distinct texts;
 // a database failure is never mapped to one of them.
 var (
-	ErrRoundFrozen    = errors.New("round_frozen")
+	ErrRoundFrozen    = battles.ErrRoundFrozen
 	ErrNoBattle       = errors.New("battle_not_found")
-	ErrCountryMissing = errors.New("country_not_found")
-	ErrInvalidPlayer  = errors.New("invalid_player")
+	ErrCountryMissing = countries.ErrCountryMissing
+	ErrInvalidPlayer  = countries.ErrInvalidPlayer
 	ErrStaleAction    = errors.New("stale_action")
-	ErrForbidden      = errors.New("forbidden")
+	ErrForbidden      = countries.ErrForbidden
 )
 
 // Code returns a stable, non-secret error code for logs and metrics.

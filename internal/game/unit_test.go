@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/nrf24l01/rp-political-game-admin/internal/game/schedule"
 	"github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
 )
 
@@ -13,7 +14,7 @@ func TestScheduleSixteen(t *testing.T) {
 	loc, _ := time.LoadLocation("Europe/Moscow")
 	now := time.Date(2026, 12, 26, 9, 0, 0, 0, loc)
 	codes := []string{"ES", "PT", "PL", "CN", "AU", "CA", "BR", "AR", "NL", "BE", "TR", "IR", "MX"}
-	plans := scheduleSlots(loc, now, []string{"11:00", "19:00"}, 5*time.Minute, codes)
+	plans := schedule.ScheduleSlots(loc, now, []string{"11:00", "19:00"}, 5*time.Minute, codes)
 	if len(plans) != 26 {
 		t.Fatalf("got %d slots", len(plans))
 	}

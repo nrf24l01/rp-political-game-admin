@@ -52,7 +52,7 @@ func setup(t *testing.T) (*Game, *bus.Bus) {
 	testkit.Must(t, g.Init(t.Context()))
 	_, err = p.Exec(t.Context(), `update game set tg_chat=-100, events_thread=10, admin_dm=900 where id=1`)
 	testkit.Must(t, err)
-	g.Messenger = &fakeMessenger{}
+	g.SetMessenger(&fakeMessenger{})
 	return g, b
 }
 
@@ -64,11 +64,11 @@ func TestSecretsNeverEnterPublicTools(t *testing.T) {
 	testkit.Must(t, err)
 	var scope *pb.Scope
 	err = g.transaction(ctx, func(tx pgx.Tx) error {
-		j, err := enqueue(ctx, tx, bus.Answer, uuid.NewString(), 1, &pb.Versions{}, Meta{Day: "1936-06-02"}, time.Now().Add(time.Hour))
+		j, err := g.enqueue(ctx, tx, bus.Answer, uuid.NewString(), 1, &pb.Versions{}, Meta{Day: "1936-06-02"}, time.Now().Add(time.Hour))
 		if err != nil {
 			return err
 		}
-		r, err := load(ctx, tx, j.JobId)
+		r, err := g.Jobs.Load(ctx, tx, j.JobId)
 		if err != nil {
 			return err
 		}
@@ -87,7 +87,7 @@ func TestSecretsNeverEnterPublicTools(t *testing.T) {
 		return nil
 	})
 	testkit.Must(t, err)
-	reply := g.read(ctx, &pb.Read{Scope: scope, Query: &pb.Read_Restrictions{Restrictions: &pb.RestrictedChoice{}}})
+	reply := g.Jobs.ReadRequest(ctx, &pb.Read{Scope: scope, Query: &pb.Read_Restrictions{Restrictions: &pb.RestrictedChoice{}}})
 	if reply.Code != bus.Rejected {
 		t.Fatal("ANSWER received restrictions")
 	}
@@ -109,7 +109,7 @@ func TestRevocationInvalidatesAttempt08(t *testing.T) {
 	})
 	testkit.Must(t, err)
 	begin := &pb.Begin{Job: job, JobId: job.JobId, AttemptId: uuid.NewString(), StreamName: bus.Jobs, StreamSequence: 1, DeliveryNo: 1}
-	g.Prepare = func(context.Context, pgx.Tx, *Run) ([]byte, error) { return []byte(`{}`), nil }
+	g.Jobs.Prepare = func(context.Context, pgx.Tx, *Run) ([]byte, error) { return []byte(`{}`), nil }
 	reply := g.start(ctx, begin)
 	if reply.Code != bus.OK {
 		t.Fatalf("begin %v", reply.Code)
@@ -163,7 +163,7 @@ func TestUnknownDeliveryNoRetry07(t *testing.T) {
 	})
 	testkit.Must(t, err)
 	begin := &pb.Begin{Job: job, JobId: job.JobId, AttemptId: uuid.NewString(), StreamName: bus.Jobs, StreamSequence: 1, DeliveryNo: 1}
-	g.Prepare = func(context.Context, pgx.Tx, *Run) ([]byte, error) { return []byte(`{}`), nil }
+	g.Jobs.Prepare = func(context.Context, pgx.Tx, *Run) ([]byte, error) { return []byte(`{}`), nil }
 	reply := g.start(ctx, begin)
 	if reply.Code != bus.OK {
 		t.Fatal("begin refused")
@@ -171,7 +171,7 @@ func TestUnknownDeliveryNoRetry07(t *testing.T) {
 	_, err = g.DB.Exec(ctx, `insert into public_evidence(job_id,attempt_id,source_id) values($1,$2,'E1.1')`, job.JobId, begin.AttemptId)
 	testkit.Must(t, err)
 	fm := &fakeMessenger{fail: errors.New("network unknown")}
-	g.Messenger = fm
+	g.SetMessenger(fm)
 	rec := g.receipt(ctx, job.JobId, begin.AttemptId, "", &pb.Deliver{Scope: reply.Scope, Bound: job.Expected, Payload: &pb.Deliver_BattleJson{BattleJson: battleJSON}})
 	if rec.Code != bus.Unknown {
 		t.Fatalf("receipt %v", rec.Code)
@@ -191,7 +191,7 @@ func TestNPCCancelOnPlayer20(t *testing.T) {
 	ctx := t.Context()
 	var job *pb.Job
 	err := g.transaction(ctx, func(tx pgx.Tx) error {
-		j, err := enqueueWithInput(ctx, tx, bus.NPC, "slot-1", uuid.NewString(), 1, &pb.Versions{Snapshot: 0}, Meta{Country: "ES", Day: "1936-06-02", Thread: 10}, time.Now().Add(time.Hour))
+		j, err := g.enqueueWithInput(ctx, tx, bus.NPC, "slot-1", uuid.NewString(), 1, &pb.Versions{Snapshot: 0}, Meta{Country: "ES", Day: "1936-06-02", Thread: 10}, time.Now().Add(time.Hour))
 		if err != nil {
 			return err
 		}
@@ -202,7 +202,7 @@ func TestNPCCancelOnPlayer20(t *testing.T) {
 	})
 	testkit.Must(t, err)
 	begin := &pb.Begin{Job: job, JobId: job.JobId, AttemptId: uuid.NewString(), StreamName: bus.Jobs, StreamSequence: 1, DeliveryNo: 1}
-	g.Prepare = func(context.Context, pgx.Tx, *Run) ([]byte, error) { return []byte(`{}`), nil }
+	g.Jobs.Prepare = func(context.Context, pgx.Tx, *Run) ([]byte, error) { return []byte(`{}`), nil }
 	if g.start(ctx, begin).Code != bus.OK {
 		t.Fatal("begin")
 	}
@@ -213,7 +213,7 @@ func TestNPCCancelOnPlayer20(t *testing.T) {
 	_, err = g.DB.Exec(ctx, `insert into delivery(job_id,mode,status,public_text) values($1,'npc','prepared','Испания · тест')`, job.JobId)
 	testkit.Must(t, err)
 	fm := &fakeMessenger{}
-	g.Messenger = fm
+	g.SetMessenger(fm)
 	// The player receives the country before the prepared post is sent.
 	_, err = g.DB.Exec(ctx, `update country set player_id=101, npc_order=null where game_id=1 and code='ES'`)
 	if err != nil {
@@ -254,7 +254,7 @@ func TestNPCPublishHappyPath(t *testing.T) {
 	job = new(pb.Job)
 	testkit.Must(t, proto.Unmarshal(wire, job))
 	begin := &pb.Begin{Job: job, JobId: job.JobId, AttemptId: uuid.NewString(), StreamName: bus.Jobs, StreamSequence: 1, DeliveryNo: 1}
-	g.Prepare = func(context.Context, pgx.Tx, *Run) ([]byte, error) { return []byte(`{}`), nil }
+	g.Jobs.Prepare = func(context.Context, pgx.Tx, *Run) ([]byte, error) { return []byte(`{}`), nil }
 	reply := g.start(ctx, begin)
 	if reply.Code != bus.OK {
 		t.Fatalf("begin %v", reply.Code)
@@ -268,7 +268,7 @@ func TestNPCPublishHappyPath(t *testing.T) {
 	}
 	testkit.Must(t, g.accept(ctx, res))
 	fm := &fakeMessenger{}
-	g.Messenger = fm
+	g.SetMessenger(fm)
 	var dStatus, sStatus, jStatus string
 	_ = g.DB.QueryRow(ctx, `select status from delivery where job_id=$1`, jobID).Scan(&dStatus)
 	_ = g.DB.QueryRow(ctx, `select status from npc_slot where job_id=$1`, jobID).Scan(&sStatus)

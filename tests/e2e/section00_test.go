@@ -257,7 +257,7 @@ func TestSection00(t *testing.T) {
 		g, err := game.New(db, gb, cfg)
 		testkit.Must(t, err)
 		testkit.Must(t, g.Init(run))
-		g.Messenger = telegram.New(botSrv.URL, "42:test")
+		g.SetMessenger(telegram.New(botSrv.URL, "42:test"))
 		go func() { _ = g.Serve(run) }()
 		go func() { _ = engine.Run(run, eb, (&engine.Service{Model: model, Bus: eb}).Workflow) }()
 		return g, gb, eb, func() { cancelRun(); time.Sleep(100 * time.Millisecond); gb.NC.Close(); eb.NC.Close() }

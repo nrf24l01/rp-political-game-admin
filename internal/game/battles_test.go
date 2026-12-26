@@ -111,7 +111,7 @@ func TestReadMapUnknownPlace(t *testing.T) {
 	var page domain.Page
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
 		var err error
-		page, err = g.readMap(ctx, tx, &Run{Meta: Meta{Day: "1936-06-02"}}, &pb.MapQuery{Places: []string{"Атлантида"}})
+		page, err = g.knowledge.ReadMap(ctx, tx, &Run{Meta: Meta{Day: "1936-06-02"}}, &pb.MapQuery{Places: []string{"Атлантида"}})
 		return err
 	}))
 	if len(page.Places) != 0 {
@@ -122,7 +122,7 @@ func TestReadMapUnknownPlace(t *testing.T) {
 func TestStatusNotIndexed(t *testing.T) {
 	g, _ := setup(t)
 	ctx := t.Context()
-	g.Messenger = &fakeMessenger{}
+	g.SetMessenger(&fakeMessenger{})
 	testkit.Must(t, g.Handle(ctx, telegram.Update{ID: 1, Message: telegram.Message{ID: 1, Chat: -100, Thread: 10, User: 900, Text: "/bind_events", Sent: time.Now()}}))
 	testkit.Must(t, g.Handle(ctx, telegram.Update{ID: 2, Message: telegram.Message{ID: 2, Chat: -100, Thread: 10, User: 101, Text: "Правительство объявило о дороге.", Sent: time.Now()}}))
 	if err := g.Handle(ctx, telegram.Update{ID: 3, Message: telegram.Message{ID: 3, Chat: -100, Thread: 10, User: 101, Text: "/status", Reply: 2, Sent: time.Now()}}); err != nil {

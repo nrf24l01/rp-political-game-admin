@@ -5,8 +5,17 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// Pool is the subset of pgx used by operational queries that run outside an
+// explicit transaction. *pgxpool.Pool implements it.
+type Pool interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
 
 // Repo is the database adapter. Every SQL statement of the application lives in
 // this package; callers receive typed values or pgx errors and never build SQL.

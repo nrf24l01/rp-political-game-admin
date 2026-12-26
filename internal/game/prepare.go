@@ -18,18 +18,12 @@ import (
 	menus "github.com/nrf24l01/rp-political-game-admin/internal/telegram/views"
 )
 
-type Messenger interface {
-	Send(context.Context, telegram.Out) (telegram.Message, error)
-	React(context.Context, int64, int64, string) error
-	Ack(context.Context, string) error
-}
-
 func (g *Game) notify(code, reason string) {
 	if g.Messenger == nil {
 		return
 	}
-	var dm int64
-	if err := g.DB.QueryRow(context.Background(), `select coalesce(admin_dm,0) from game where id=1`).Scan(&dm); err != nil || dm == 0 {
+	dm, err := g.repo.AdminDM(context.Background(), g.DB)
+	if err != nil || dm == 0 {
 		return
 	}
 	name := "alert_failed"
@@ -43,8 +37,8 @@ func (g *Game) mark(msg int64, partial bool) {
 	if g.Messenger == nil {
 		return
 	}
-	var chat, thread int64
-	if err := g.DB.QueryRow(context.Background(), `select tg_chat,events_thread from game where id=1`).Scan(&chat, &thread); err != nil {
+	chat, thread, err := g.repo.Binding(context.Background(), g.DB)
+	if err != nil {
 		return
 	}
 	name := "status_done"
@@ -61,35 +55,37 @@ func (g *Game) mark(msg int64, partial bool) {
 func (g *Game) allowReaction() bool { return g.Reactions }
 
 func (g *Game) prepare(ctx context.Context, tx pgx.Tx, r *Run) ([]byte, error) {
-	var head int64
-	var day string
-	if err := tx.QueryRow(ctx, `select head,game_day::text from game where id=1`).Scan(&head, &day); err != nil {
+	st, err := g.repo.State(ctx, tx)
+	if err != nil {
 		return nil, err
 	}
+	head, day := st.Head, st.Day
 	in := domain.Input{Context: domain.Context{Version: g.Scenario.Version, Date: day, Entities: g.Scenario.Entities, Places: g.Scenario.Places, Keys: domain.Keys}}
 	switch r.Job.Kind {
 	case bus.Extract:
-		src, err := source(ctx, tx, r.Meta)
+		src, err := g.source(ctx, tx, r.Meta)
 		if err != nil {
 			return nil, err
 		}
 		in.Date, in.Source = src.Date, &src
-		var state projection
-		if err := tx.QueryRow(ctx, `select state from projection where generation=$1 and position=$2`, r.Generation, r.Meta.Position-1).Scan(&state); err != nil {
+		raw, err := g.repo.ProjectionState(ctx, tx, r.Generation, r.Meta.Position-1)
+		if err != nil {
 			return nil, ErrPending
+		}
+		var state projection
+		if err := json.Unmarshal(raw, &state); err != nil {
+			return nil, err
 		}
 		in.State = state.World.At(src.Date)
 		in.Evidence = []domain.Source{src}
 		r.Job.Expected.Snapshot = uint64(r.Meta.Position - 1)
 	case bus.Answer:
-		var body, chat, thread, user int64
-		var text string
-		var exp time.Time
-		if err := tx.QueryRow(ctx, `select body,chat_id,thread_id,user_id,expires_at from question_input where id=$1`, r.Job.InputId).Scan(&text, &chat, &thread, &user, &exp); err != nil {
+		q, err := g.repo.QuestionByID(ctx, tx, r.Job.InputId)
+		if err != nil {
 			return nil, ErrInvalid
 		}
-		_ = body
-		if time.Now().After(exp) {
+		text := q.Text
+		if time.Now().After(q.Expires) {
 			return nil, ErrStale
 		}
 		ctxn, err := g.public(ctx, tx, r, text)
@@ -178,11 +174,11 @@ func (g *Game) profile(code string) string {
 }
 
 func (g *Game) check(ctx context.Context, tx pgx.Tx, r *Run) error {
-	var head, gen, ready, access, config int64
-	var day string
-	if err := tx.QueryRow(ctx, `select head,generation,ready,access_revision,config_revision,game_day::text from game where id=1`).Scan(&head, &gen, &ready, &access, &config, &day); err != nil {
+	c, err := g.repo.Counters(ctx, tx)
+	if err != nil {
 		return err
 	}
+	head, gen, ready, access, config := c.Head, c.Generation, c.Ready, c.Access, c.Config
 	switch r.Job.Kind {
 	case bus.Extract:
 		if r.Generation != gen {
@@ -205,16 +201,13 @@ func (g *Game) check(ctx context.Context, tx pgx.Tx, r *Run) error {
 		if int64(r.Job.Expected.Snapshot) != head || int64(r.Job.Expected.AccessRevision) != access || int64(r.Job.Expected.ConfigRevision) != config {
 			return ErrStale
 		}
-		var player *int64
-		var active, npcEnabled bool
-		var npcOrder *int
-		if err := tx.QueryRow(ctx, `select player_id,active,npc_order,npc_enabled from country where game_id=1 and code=$1`, r.Meta.Country).Scan(&player, &active, &npcOrder, &npcEnabled); err != nil || player != nil || !active || npcOrder == nil || !npcEnabled {
+		state, err := g.repo.NPCCountryState(ctx, tx, r.Meta.Country, false)
+		if err != nil || state.Player != nil || !state.Active || state.Order == nil || !state.NPCEnabled {
 			return ErrStale
 		}
 	case bus.Battle:
-		var ver, cutoff int64
-		var status string
-		if err := tx.QueryRow(ctx, `select version,coalesce(cutoff,0),status from battle where game_id=1 and thread_id=$1 and round_no=$2`, r.Meta.Thread, r.Meta.Round).Scan(&ver, &cutoff, &status); err != nil {
+		_, cutoff, status, err := g.repo.BattleVersionStatus(ctx, tx, r.Meta.Thread, r.Meta.Round)
+		if err != nil {
 			return ErrStale
 		}
 		if ready != head {
@@ -227,26 +220,6 @@ func (g *Game) check(ctx context.Context, tx pgx.Tx, r *Run) error {
 	return nil
 }
 
-func (g *Game) preparePost(ctx context.Context, tx pgx.Tx, r *Run, p *pb.PublicPost) error {
-	allowed, err := g.allowed(ctx, tx, r)
-	if err != nil {
-		return err
-	}
-	if !allowed.Check(p.Refs) || len(p.Text) == 0 || len(p.Text) > 1200 || p.Thread == "" || p.Action == "" || p.Kind == "" {
-		return ErrInvalid
-	}
-	tag, err := tx.Exec(ctx, `update npc_slot set status='prepared' where game_id=1 and job_id=$1 and status in ('waiting','prepared','active')`, r.Job.JobId)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrStale
-	}
-	_, err = tx.Exec(ctx, `insert into delivery(job_id,mode,status,public_text) values($1,'npc','prepared',$2)
-		on conflict(job_id) do update set status='prepared',public_text=excluded.public_text`, r.Job.JobId, p.Text)
-	return err
-}
-
 func (g *Game) reserve(ctx context.Context, tx pgx.Tx, r *Run, d *pb.Deliver) (func() pb.Code, error) {
 	if r.Job.Kind == bus.Answer {
 		allowed, err := g.allowed(ctx, tx, r)
@@ -256,12 +229,11 @@ func (g *Game) reserve(ctx context.Context, tx pgx.Tx, r *Run, d *pb.Deliver) (f
 		if _, err := domain.CheckAnswer(d.GetAnswerJson(), allowed); err != nil {
 			return nil, ErrInvalid
 		}
-		var chat, thread int64
-		if err := tx.QueryRow(ctx, `select chat_id,coalesce(thread_id,0) from question_input where id=$1`, r.Job.InputId).Scan(&chat, &thread); err != nil {
+		chat, thread, err := g.repo.QuestionTarget(ctx, tx, r.Job.InputId)
+		if err != nil {
 			return nil, ErrStale
 		}
-		if _, err := tx.Exec(ctx, `insert into delivery(job_id,mode,status,public_text,started_at) values($1,'answer','prepared',null,now())
-			on conflict(job_id) do nothing`, r.Job.JobId); err != nil {
+		if err := g.repo.InsertPreparedDelivery(ctx, tx, r.Job.JobId, "answer"); err != nil {
 			return nil, err
 		}
 		return func() pb.Code { return g.sendAnswer(chat, thread, r, d.GetAnswerJson()) }, nil
@@ -274,8 +246,12 @@ func (g *Game) reserve(ctx context.Context, tx pgx.Tx, r *Run, d *pb.Deliver) (f
 	if err != nil {
 		return nil, ErrStale
 	}
+	raw, err := g.repo.LatestSnapshotFacts(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 	var world domain.World
-	if err := tx.QueryRow(ctx, `select facts from snapshot where game_id=1 order by seq desc limit 1`).Scan(&world); err != nil {
+	if err := json.Unmarshal(raw, &world); err != nil {
 		return nil, err
 	}
 	assets := map[string]string{}
@@ -291,12 +267,11 @@ func (g *Game) reserve(ctx context.Context, tx pgx.Tx, r *Run, d *pb.Deliver) (f
 	if _, err := domain.CheckBattle(d.GetBattleJson(), round.Pools, allowed, assets, control); err != nil {
 		return nil, ErrInvalid
 	}
-	var dm int64
-	if err := tx.QueryRow(ctx, `select coalesce(admin_dm,0) from game where id=1`).Scan(&dm); err != nil || dm == 0 {
+	dm, err := g.repo.AdminDM(ctx, tx)
+	if err != nil || dm == 0 {
 		return nil, ErrStale
 	}
-	if _, err := tx.Exec(ctx, `insert into delivery(job_id,mode,status,public_text,started_at) values($1,'dm','prepared',null,now())
-		on conflict(job_id) do nothing`, r.Job.JobId); err != nil {
+	if err := g.repo.InsertPreparedDelivery(ctx, tx, r.Job.JobId, "dm"); err != nil {
 		return nil, err
 	}
 	return func() pb.Code { return g.sendBattle(dm, r, d.GetBattleJson()) }, nil
@@ -364,20 +339,15 @@ func (g *Game) finishDelivery(r *Run, status string, ids []int64) {
 		jobStatus = "failed"
 	}
 	_ = pgx.BeginFunc(ctx, g.DB, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `update delivery set status=$2,tg_msg_ids=coalesce($3::bigint[],'{}'),sent_at=now() where job_id=$1`, r.Job.JobId, status, ids); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `update job set status=$2,updated_at=now() where id=$1`, r.Job.JobId, jobStatus); err != nil {
+		if err := g.repo.FinishDelivery(ctx, tx, r.Job.JobId, status, jobStatus, ids); err != nil {
 			return err
 		}
 		if r.Job.Kind == bus.Answer {
-			var age float64
-			if e := tx.QueryRow(ctx, `select coalesce(extract(epoch from now()-created_at),0)::float8 from question_input where id=$1`, r.Job.InputId).Scan(&age); e == nil {
+			if age, e := g.repo.QuestionAge(ctx, tx, r.Job.InputId); e == nil {
 				metrics.QuestionLatency.Observe(age)
 			}
 			metrics.Questions.WithLabelValues("answered").Inc()
-			_, err := tx.Exec(ctx, `delete from question_input where id=$1`, r.Job.InputId)
-			return err
+			return g.repo.DeleteQuestionInput(ctx, tx, r.Job.InputId)
 		}
 		return nil
 	})

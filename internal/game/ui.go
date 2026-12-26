@@ -11,8 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
-	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
+	"github.com/nrf24l01/rp-political-game-admin/internal/game/secrets"
 	"github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
 	menus "github.com/nrf24l01/rp-political-game-admin/internal/telegram/views"
 )
@@ -644,71 +643,17 @@ func (g *Game) handlePrivateText(ctx context.Context, tx pgx.Tx, m telegram.Mess
 }
 
 func (g *Game) saveSecret(ctx context.Context, tx pgx.Tx, admin int64, countries []string, until, body string) (string, error) {
-	if len(countries) == 0 || strings.TrimSpace(body) == "" {
-		return "", ErrInvalid
-	}
-	day, err := g.repo.Day(ctx, tx)
+	res, err := g.secrets.Create(ctx, tx, admin, countries, nil, until, body)
 	if err != nil {
 		return "", err
 	}
-	if until != "" {
-		if _, err := time.Parse("2006-01-02", until); err != nil || until <= day {
-			return "", ErrInvalid
-		}
-	}
-	var end *string
-	if until != "" {
-		end = &until
-	}
-	aud := []int64{admin}
-	players, err := g.repo.PlayerCountries(ctx, tx, countries)
-	if err != nil {
-		return "", err
-	}
-	aud = append(aud, players...)
-	noteID := uuid.NewString()
-	if err := g.repo.AddSecret(ctx, tx, noteID, day, end, aud, countries, body); err != nil {
-		return "", err
-	}
-	audit.Secret(noteID, 1, "created", countries, len(aud), day, until, false)
-	_ = g.repo.BumpAccess(ctx, tx)
-	metrics.Secrets.WithLabelValues("created").Inc()
-	names := make([]string, 0, len(aud))
-	for _, id := range aud {
-		names = append(names, strconv.FormatInt(id, 10))
-	}
-	return strings.Join(names, ", "), nil
+	return secrets.AudienceNames(res.Audience), nil
 }
 
 func (g *Game) saveNote(ctx context.Context, tx pgx.Tx, admin int64, no int64, body string) (int, error) {
-	round, pa, pb, err := g.repo.BattleParties(ctx, tx, no)
-	if err != nil {
-		return 0, err
-	}
-	parties := []string{}
-	if pa != nil {
-		parties = append(parties, *pa)
-	}
-	if pb != nil {
-		parties = append(parties, *pb)
-	}
-	day, err := g.repo.Day(ctx, tx)
-	if err != nil {
-		return 0, err
-	}
-	noteID := uuid.NewString()
-	if err := g.repo.AddNote(ctx, tx, noteID, day, []int64{admin}, body, parties); err != nil {
-		return 0, err
-	}
-	audit.Secret(noteID, 1, "note_created", parties, 1, day, "", true)
-	_ = g.repo.BumpAccess(ctx, tx)
-	return round, nil
+	return g.secrets.CreateNote(ctx, tx, admin, no, body)
 }
 
 func (g *Game) setGameDay(ctx context.Context, tx pgx.Tx, day string) error {
-	head, err := g.repo.SetDay(ctx, tx, day)
-	if err != nil {
-		return err
-	}
-	return g.rebuild(ctx, tx, head)
+	return g.admin.SetDay(ctx, tx, day, g.rebuild)
 }

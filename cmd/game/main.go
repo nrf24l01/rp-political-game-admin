@@ -82,7 +82,7 @@ func run(ctx context.Context, l *app.Lifecycle, cfg config.Game) error {
 	metrics.RegisterProjectStats(g.ProjectStats)
 
 	tg := client.New(cfg.BaseURL, cfg.Token.Reveal())
-	g.Messenger = tg
+	g.SetMessenger(tg)
 
 	// One startup identity check. A transport failure is recoverable: polling
 	// retries and readiness reports the dependency as degraded. A rejection is a

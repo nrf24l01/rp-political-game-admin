@@ -15,6 +15,7 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
+	"github.com/nrf24l01/rp-political-game-admin/internal/game/secrets"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	"github.com/nrf24l01/rp-political-game-admin/internal/postgres"
 	"github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
@@ -562,7 +563,7 @@ func (g *Game) enqueueAnswer(ctx context.Context, tx pgx.Tx, chat, thread, user 
 	if err := g.repo.AddQuestion(ctx, tx, id, chat, thread, user, body); err != nil {
 		return err
 	}
-	_, err = enqueueWithInput(ctx, tx, bus.Answer, id, id, 1, &pb.Versions{Snapshot: uint64(head)}, Meta{Day: day, Target: user, Thread: thread}, time.Now().Add(time.Hour))
+	_, err = g.enqueueWithInput(ctx, tx, bus.Answer, id, id, 1, &pb.Versions{Snapshot: uint64(head)}, Meta{Day: day, Target: user, Thread: thread}, time.Now().Add(time.Hour))
 	if err == nil {
 		metrics.Questions.WithLabelValues("asked").Inc()
 	}
@@ -760,10 +761,9 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, imp *
 }
 
 func (g *Game) createSecret(ctx context.Context, tx pgx.Tx, m telegram.Message, args []string, outs *[]telegram.Out) error {
-	var countries, audience []string
 	var users []int64
-	until := ""
-	body := ""
+	var codes []string
+	until, body := "", ""
 	seenUntil := false
 	for _, tok := range args {
 		up := strings.ToUpper(tok)
@@ -777,59 +777,23 @@ func (g *Game) createSecret(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			}
 			body += tok
 		case len(up) == 2 && up == strings.ToUpper(up):
-			countries = append(countries, up)
+			codes = append(codes, up)
 		default:
 			if n, err := strconv.ParseInt(tok, 10, 64); err == nil {
 				users = append(users, n)
 			}
 		}
 	}
-	if body == "" || len(countries) == 0 {
+	if body == "" || len(codes) == 0 {
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
 		return nil
 	}
-	if until == "" {
-		until = ""
-	} else if _, err := time.Parse("2006-01-02", until); err != nil {
-		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
+	res, err := g.secrets.Create(ctx, tx, m.User, codes, users, until, body)
+	if err != nil {
+		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text(secretErrorKey(err))})
 		return nil
 	}
-	startDay, err := g.repo.Day(ctx, tx)
-	if err != nil {
-		return err
-	}
-	if until != "" && until <= startDay {
-		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
-		return nil
-	}
-	var end *string
-	if until != "" {
-		end = &until
-	}
-	aud := []int64{g.Config.Admin}
-	aud = append(aud, users...)
-	players, err := g.repo.PlayerCountries(ctx, tx, countries)
-	if err != nil {
-		return err
-	}
-	aud = append(aud, players...)
-	day, err := g.repo.Day(ctx, tx)
-	if err != nil {
-		return err
-	}
-	noteID := uuid.NewString()
-	if err := g.repo.AddSecret(ctx, tx, noteID, day, end, aud, countries, body); err != nil {
-		return err
-	}
-	audit.Secret(noteID, 1, "created", countries, len(aud), day, until, false)
-	_ = g.repo.BumpAccess(ctx, tx)
-	metrics.Secrets.WithLabelValues("created").Inc()
-	names := make([]string, 0, len(aud))
-	for _, id := range aud {
-		names = append(names, strconv.FormatInt(id, 10))
-	}
-	*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("secret_saved", menus.Data{"Audience": strings.Join(names, ", "), "Until": until})})
-	_ = audience
+	*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("secret_saved", menus.Data{"Audience": secrets.AudienceNames(res.Audience), "Until": res.Until})})
 	return nil
 }
 
@@ -838,34 +802,15 @@ func (g *Game) createNote(ctx context.Context, tx pgx.Tx, m telegram.Message, ar
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
 		return nil
 	}
-	code, err := strconv.ParseInt(strings.TrimPrefix(strings.ToUpper(args[0]), "B"), 10, 64)
+	no, err := strconv.ParseInt(strings.TrimPrefix(strings.ToUpper(args[0]), "B"), 10, 64)
 	if err != nil {
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
 		return nil
 	}
-	_, pa, pb, err := g.repo.BattleParties(ctx, tx, code)
-	if err != nil {
-		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
+	if _, err := g.secrets.CreateNote(ctx, tx, m.User, no, strings.Join(args[1:], " ")); err != nil {
+		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text(secretErrorKey(err))})
 		return nil
 	}
-	parties := []string{}
-	if pa != nil {
-		parties = append(parties, *pa)
-	}
-	if pb != nil {
-		parties = append(parties, *pb)
-	}
-	day, err := g.repo.Day(ctx, tx)
-	if err != nil {
-		return err
-	}
-	body := strings.Join(args[1:], " ")
-	noteID := uuid.NewString()
-	if err := g.repo.AddNote(ctx, tx, noteID, day, []int64{g.Config.Admin}, body, parties); err != nil {
-		return err
-	}
-	audit.Secret(noteID, 1, "note_created", parties, 1, day, "", true)
-	_ = g.repo.BumpAccess(ctx, tx)
 	*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("note_saved")})
 	return nil
 }
@@ -893,6 +838,13 @@ func (g *Game) importCmd(ctx context.Context, tx pgx.Tx, cmd string, chat int64,
 	}
 	*outs = append(*outs, telegram.Out{Chat: chat, Text: menus.Text("import_done", menus.Data{"Count": count})})
 	return nil
+}
+
+func secretErrorKey(err error) string {
+	if errors.Is(err, secrets.ErrForbidden) {
+		return "forbidden"
+	}
+	return "invalid"
 }
 
 func (g *Game) callback(ctx context.Context, tx pgx.Tx, u telegram.Update, edits *[]telegram.Out) error {

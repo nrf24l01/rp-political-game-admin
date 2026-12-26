@@ -182,7 +182,7 @@ func TestGroupRegistrationViaReg(t *testing.T) {
 		t.Fatal(err)
 	}
 	testkit.Must(t, g.Init(t.Context()))
-	g.Messenger = &fakeMessenger{}
+	g.SetMessenger(&fakeMessenger{})
 	ctx := t.Context()
 	// Before /reg group posts are ignored.
 	testkit.Must(t, g.Handle(ctx, telegram.Update{ID: 1, Message: telegram.Message{ID: 2, Chat: -555, Thread: 10, User: 101, Text: "Ранний пост", Sent: time.Now()}}))
