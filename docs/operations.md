@@ -40,9 +40,31 @@ Engine: модель и worker
 - `rp_admin_llm_inflight{stage}`, `rp_admin_llm_stage_deadline_seconds{stage}`;
 - `rp_admin_llm_repairs_total{stage,result}`, `rp_admin_llm_review_issues_total{task,code}`;
 - `rp_admin_llm_tool_calls_total{stage,tool,result}`;
+- `rp_admin_llm_cost_usd_total{stage,kind}`, `rp_admin_llm_cost_usd_overall_total`, `rp_admin_llm_cost_source_total{source}`;
+- `rp_admin_errors_total{component,code}`;
 - `rp_admin_worker_ack_total{kind,result}`.
 
-Метки не содержат текстов, имён, секретов, аргументов инструментов и токенов доступа. Стоимость в токенах есть; денежная стоимость зависит от тарифа провайдера и здесь не считается.
+Стоимость: `rp_admin_llm_cost_usd_total{stage,kind}` — по стадии и типу события (extract/npc/battle/answer/review), `rp_admin_llm_cost_usd_overall_total` — сумма. Источник: `provider`, если endpoint вернул `usage.cost`; иначе `tariff`, если заданы `LLM_COST_INPUT_PER_1M` и/или `LLM_COST_OUTPUT_PER_1M` (USD за 1M токенов). `rp_admin_llm_cost_source_total{source}` показывает, откуда взята цена.
+
+Ошибки: `rp_admin_errors_total{component,code}`, где component ∈ game|engine|telegram|nats|db|llm|delivery|job|protocol, code ∈ internal|unavailable|timeout|rejected|forbidden|invalid|stale|provider|publish|scrape|rate_limit|unknown_delivery|migrate|invalid_job|gateway. Неизвестные значения сводятся к `other`/`internal`, кардинальность ограничена.
+
+Метки не содержат текстов, имён, секретов, аргументов инструментов и токенов доступа.
+
+## Логирование
+
+Логи — структурный JSON в stderr с полями `time`, `level`, `msg`, `role`, `version` и техническими атрибутами (`event`, `job`, `update`, `kind`, `code`, `cycle`). Уровень задаётся `LOG_LEVEL` (debug|info|warn|error).
+
+Правила:
+- не логируются тела сообщений, тексты секретов, черновики, аргументы инструментов, токены и DSN;
+- ошибки Telegram и БД сводятся к безопасным кодам; `rp_admin_errors_total` считает их по компонентам;
+- идентификаторы (`update_id`, `job_id`, `event_id`, коды стран, номера циклов) допустимы;
+- healthcheck и `/metrics` не засоряют лог (health отдаёт только статус, scrape не логируется).
+
+Пример:
+
+```json
+{"time":"2026-12-26T19:00:00Z","level":"WARN","msg":"publish_deferred","role":"game","version":"dev","event":"..."}
+```
 
 Проверки:
 - `docker compose ps` — health всех четырёх.

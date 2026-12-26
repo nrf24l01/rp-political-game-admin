@@ -33,7 +33,7 @@ make verify        # генерация без расхождений, gofmt, ve
 make docker-verify # то же в контейнере, если локального Go нет
 ```
 
-Метрики: внутри контейнеров есть `/metrics` (Prometheus text, префикс `rp_admin_`). `make metrics` печатает проектные метрики Game и метрики модели Engine. Порты наружу по умолчанию не публикуются.
+Метрики: внутри контейнеров есть `/metrics` (Prometheus text, префикс `rp_admin_`), включая стоимость модели по стадиям/типам событий и сумму (`rp_admin_llm_cost_usd_total`, `rp_admin_llm_cost_usd_overall_total`) и ошибки по компонентам (`rp_admin_errors_total`). `make metrics` печатает оба набора. Логи — структурный JSON. Порты наружу по умолчанию не публикуются.
 
 `make integration`/`e2e`/`live` поднимают временный PostgreSQL через `docker compose` (`compose.test.yaml`). `make docker-verify` использует `compose.verify.yaml`. Потеря данных допустима только в этих изолированных схемах и временных томах JetStream.
 

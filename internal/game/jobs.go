@@ -109,6 +109,7 @@ func (g *Game) PublishOutbox(ctx context.Context) error {
 	for _, row := range rows {
 		if err = g.Bus.Publish(ctx, bus.Jobs, row.Subject, row.Event, row.Wire); err != nil {
 			metrics.OutboxPublishFailures.WithLabelValues(kindOfSubject(row.Subject)).Inc()
+			metrics.Error("nats", "publish")
 			slog.Warn("publish_deferred", "event", row.Event)
 			if err = q.Deferred(ctx, row.Event); err != nil {
 				return err
@@ -244,6 +245,7 @@ func (g *Game) start(ctx context.Context, in *pb.Begin) *pb.ContextReply {
 		return err
 	})
 	if err != nil {
+		metrics.Error("job", "internal")
 		slog.Warn("begin_failed", "kind", int32(in.Job.Kind))
 		return &pb.ContextReply{Code: bus.Retry}
 	}

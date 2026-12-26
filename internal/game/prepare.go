@@ -344,6 +344,12 @@ func (g *Game) finishDelivery(r *Run, status string, ids []int64) {
 		mode = "answer"
 	}
 	metrics.Deliveries.WithLabelValues(mode, status).Inc()
+	switch status {
+	case "unknown":
+		metrics.Error("delivery", "unknown_delivery")
+	case "failed":
+		metrics.Error("delivery", "rejected")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	jobStatus := "done"

@@ -88,10 +88,12 @@ func (g *Game) tickNPC(ctx context.Context) {
 		}
 		if _, err := g.DB.Exec(ctx, `insert into npc_slot(game_id,local_day,cycle,country_code,due_at,status)
 			values(1,$1,$2,$3,$4,'waiting') on conflict do nothing`, p.Day, p.Cycle, p.Country, p.Due); err != nil {
+			metrics.Error("db", "internal")
 			slog.Warn("npc_slot_insert_failed", "code", p.Country, "cycle", p.Cycle)
 		}
 	}
 	if _, err := g.DB.Exec(ctx, `update npc_slot set status='missed' where game_id=1 and status='waiting' and due_at < now() - make_interval(secs => $1)`, g.Config.Window.Seconds()); err != nil {
+		metrics.Error("db", "internal")
 		slog.Warn("npc_missed_update_failed")
 	}
 	g.startSlots(ctx)
@@ -243,6 +245,11 @@ func (g *Game) publishPrepared(ctx context.Context) {
 			status = "failed"
 			jobStatus = "failed"
 		}
+		if status == "unknown" {
+			metrics.Error("delivery", "unknown_delivery")
+		} else {
+			metrics.Error("delivery", "rejected")
+		}
 		_, _ = g.DB.Exec(ctx, `update delivery set status=$2 where job_id=$1`, jobID, status)
 		_, _ = g.DB.Exec(ctx, `update npc_slot set status=$2 where job_id=$1`, jobID, status)
 		_, _ = g.DB.Exec(ctx, `update job set status=$2,error_code=$3,updated_at=now() where id=$1`, jobID, jobStatus, status)
@@ -265,7 +272,8 @@ func (g *Game) publishPrepared(ctx context.Context) {
 		return err
 	})
 	if err != nil {
-		slog.Warn("npc_publish_commit_failed", "err", err.Error())
+		metrics.Error("db", "internal")
+		slog.Warn("npc_publish_commit_failed", "code", "commit")
 	}
 }
 

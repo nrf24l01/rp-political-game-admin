@@ -92,6 +92,8 @@ services:
       LLM_MODEL: ${LLM_MODEL:?}
       LLM_TIMEOUT: ${LLM_TIMEOUT:-240s}
       LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-}
+      LLM_COST_INPUT_PER_1M: ${LLM_COST_INPUT_PER_1M:-}
+      LLM_COST_OUTPUT_PER_1M: ${LLM_COST_OUTPUT_PER_1M:-}
     healthcheck: *app-health
 
 networks:

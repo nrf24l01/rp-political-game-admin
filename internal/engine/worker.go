@@ -59,6 +59,7 @@ func (w *worker) run(ctx context.Context) error {
 			<-p.Closed()
 		}
 		if w.b.NC.IsConnected() && w.b.NC.FlushTimeout(2*time.Second) != nil {
+			metrics.Error("nats", "publish")
 			slog.Warn("engine_flush_failed")
 		}
 	}()
@@ -89,9 +90,12 @@ func (w *worker) handle(ctx context.Context, m js.Msg) {
 	job := new(pb.Job)
 	invalid := bus.Decode(m.Subject(), m.Data(), job) != nil
 	if err != nil || len(job.JobId) != 36 || uuid.Validate(job.JobId) != nil || job.JobId == uuid.Nil.String() {
+		metrics.Error("protocol", "invalid_job")
 		slog.Warn("engine_bad_job")
+		metrics.Error("protocol", "invalid_job")
 		metrics.WorkerAcks.WithLabelValues("unknown", "term").Inc()
 		if m.Term() != nil {
+			metrics.Error("protocol", "invalid_job")
 			slog.Warn("engine_term_failed")
 		}
 		return
@@ -115,6 +119,7 @@ func (w *worker) handle(ctx context.Context, m js.Msg) {
 				return
 			case <-ticker.C:
 				if m.InProgress() != nil {
+					metrics.Error("nats", "unavailable")
 					slog.Warn("engine_heartbeat_failed")
 					cancel()
 					return
@@ -141,6 +146,7 @@ func (w *worker) handle(ctx context.Context, m js.Msg) {
 		err = m.NakWithDelay(delay + rand.N(delay))
 	}
 	if err != nil {
+		metrics.Error("nats", "publish")
 		slog.Warn("engine_ack_failed")
 	}
 }
@@ -162,6 +168,7 @@ func (w *worker) process(ctx context.Context, begin *pb.Begin) bool {
 		return code != bus.Stale && terminal(code)
 	}
 	if reply.Code != bus.OK {
+		metrics.Error("job", "invalid")
 		slog.Warn("engine_begin_refused", "code", int32(reply.Code), "kind", int32(begin.Job.Kind))
 		return terminal(reply.Code)
 	}

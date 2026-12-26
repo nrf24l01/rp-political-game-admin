@@ -403,6 +403,7 @@ func failMetric(stage string, err error) {
 		code = "skip"
 	}
 	metrics.LLMFailures.WithLabelValues(stage, code).Inc()
+	metrics.Error("llm", code)
 }
 
 func classify(err error) error {

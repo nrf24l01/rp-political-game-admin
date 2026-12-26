@@ -55,6 +55,7 @@ func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 	})
 	if err != nil {
 		metrics.TelegramUpdates.WithLabelValues("error").Inc()
+		metrics.Error("game", "internal")
 		return err
 	}
 	if duplicate {

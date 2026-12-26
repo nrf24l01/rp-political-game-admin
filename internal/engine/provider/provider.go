@@ -2,8 +2,11 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -35,7 +38,7 @@ func New(base, key, name string, timeout time.Duration) (*model, error) {
 	if timeout <= 0 {
 		timeout = 240 * time.Second
 	}
-	httpClient := &http.Client{Timeout: timeout}
+	httpClient := &http.Client{Timeout: timeout, Transport: &costTransport{base: http.DefaultTransport}}
 	var effort openai.ReasoningEffortLevel
 	switch strings.ToLower(os.Getenv("LLM_REASONING_EFFORT")) {
 	case "low":
@@ -61,6 +64,59 @@ func New(base, key, name string, timeout time.Duration) (*model, error) {
 	return &model{plain: plain, json: structured}, nil
 }
 
+const maxCostBody = 64 << 20
+
+// costTransport observes the provider response to record actual usage cost
+// without changing the body returned to Eino.
+type costTransport struct{ base http.RoundTripper }
+
+type usageEnvelope struct {
+	Usage struct {
+		Cost             float64 `json:"cost"`
+		PromptTokens     int     `json:"prompt_tokens"`
+		CompletionTokens int     `json:"completion_tokens"`
+	} `json:"usage"`
+}
+
+func (t *costTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		metrics.Error("llm", "unavailable")
+		return resp, err
+	}
+	if resp == nil || req.Method != http.MethodPost || !strings.Contains(req.URL.Path, "/chat/completions") {
+		return resp, nil
+	}
+	switch {
+	case resp.StatusCode == http.StatusTooManyRequests:
+		metrics.Error("llm", "rate_limit")
+	case resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized:
+		metrics.Error("llm", "forbidden")
+	case resp.StatusCode >= 500:
+		metrics.Error("llm", "gateway")
+	case resp.StatusCode >= 400:
+		metrics.Error("llm", "invalid")
+	}
+	if resp.StatusCode != http.StatusOK || resp.Body == nil {
+		return resp, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCostBody+1))
+	if err != nil {
+		return resp, nil
+	}
+	if len(raw) > maxCostBody {
+		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), resp.Body))
+		return resp, nil
+	}
+	_ = resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(raw))
+	var env usageEnvelope
+	if json.Unmarshal(raw, &env) == nil {
+		metrics.RecordCost(metrics.Stage(req.Context()), env.Usage.PromptTokens, env.Usage.CompletionTokens, env.Usage.Cost)
+	}
+	return resp, nil
+}
+
 func (m *model) Generate(ctx context.Context, msgs []*schema.Message, tools []*schema.ToolInfo) (*schema.Message, error) {
 	call := func() (*schema.Message, error) {
 		if len(tools) == 0 {
@@ -80,6 +136,15 @@ func (m *model) Generate(ctx context.Context, msgs []*schema.Message, tools []*s
 		case <-time.After(2 * time.Second):
 		}
 		out, err = call()
+	}
+	if err != nil {
+		code := "provider"
+		if ctx.Err() != nil {
+			code = "timeout"
+		} else if gatewayError(err) {
+			code = "gateway"
+		}
+		metrics.Error("llm", code)
 	}
 	return out, err
 }

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	"strconv"
 	"strings"
 	"time"
@@ -110,20 +112,24 @@ func (c *Client) call(ctx context.Context, method string, body any, out any) err
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			metrics.Error("telegram", "unknown")
 			return fmt.Errorf("telegram %s: transport unknown", method)
 		}
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 		_ = resp.Body.Close()
 		if err != nil || len(raw) > maxBody {
+			metrics.Error("telegram", "unknown")
 			return fmt.Errorf("telegram %s: response unknown", method)
 		}
 		var env envelope
 		if json.Unmarshal(raw, &env) != nil {
+			metrics.Error("telegram", "unknown")
 			return fmt.Errorf("telegram %s: response unknown", method)
 		}
 		if code := env.refusal(resp.StatusCode); code != 0 {
 			seconds := env.Parameters.RetryAfter
 			if code != http.StatusTooManyRequests || attempt >= maxRetries || seconds < 0 || seconds > 10 {
+				metrics.Error("telegram", "rejected")
 				return fmt.Errorf("telegram %s: %w", method, ErrRejected)
 			}
 			select {

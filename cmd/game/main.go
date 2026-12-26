@@ -41,6 +41,7 @@ func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)
 	go func() {
 		errs <- client.Poll(ctx, func(c context.Context, u telegram.Update) error {
 			if err := g.Handle(c, u); err != nil {
+				metrics.Error("game", "internal")
 				slog.Warn("update_deferred", "update", u.ID)
 				return err
 			}

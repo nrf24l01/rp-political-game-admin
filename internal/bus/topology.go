@@ -36,10 +36,14 @@ type Bus struct {
 
 func Connect(ctx context.Context, role, url, user, password string) (*Bus, error) {
 	nc, err := nats.Connect(url, nats.UserInfo(user, password), nats.CustomInboxPrefix("_INBOX."+role), nats.Name(role),
-		nats.MaxReconnects(-1), nats.ReconnectBufSize(0), nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) { slog.Warn("nats_async_error") }),
+		nats.MaxReconnects(-1), nats.ReconnectBufSize(0), nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {
+			metrics.Error("nats", "async")
+			slog.Warn("nats_async_error")
+		}),
 		nats.DisconnectErrHandler(func(*nats.Conn, error) { metrics.NATSEvents.WithLabelValues("disconnected").Inc() }),
 		nats.ReconnectHandler(func(*nats.Conn) { metrics.NATSEvents.WithLabelValues("reconnected").Inc() }))
 	if err != nil {
+		metrics.Error("nats", "unavailable")
 		return nil, err
 	}
 	j, err := js.New(nc)

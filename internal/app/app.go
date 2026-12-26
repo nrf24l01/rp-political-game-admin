@@ -30,13 +30,14 @@ func Run(role string, start func(context.Context, *bus.Bus, func(func(context.Co
 	if level.UnmarshalText([]byte(Env("LOG_LEVEL", "info"))) != nil {
 		level = slog.LevelInfo
 	}
-	slog.SetLogLoggerLevel(level)
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level})).With("role", role, "version", Version))
 	metrics.BuildInfo.Reset()
 	metrics.BuildInfo.WithLabelValues(role, Version).Set(1)
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
 	if err := serve(ctx, role, start); err != nil && ctx.Err() == nil {
-		slog.Error("service_failed", "role", role, "type", fmt.Sprintf("%T", err))
+		metrics.Error(role, "internal")
+		slog.Error("service_failed", "type", fmt.Sprintf("%T", err))
 		os.Exit(1)
 	}
 }
@@ -72,6 +73,7 @@ func serve(ctx context.Context, role string, start func(context.Context, *bus.Bu
 		})
 		go func() {
 			if err := s.Serve(l); err != nil && err != http.ErrServerClosed {
+				metrics.Error(role, "internal")
 				slog.Error("probe_failed")
 			}
 		}()

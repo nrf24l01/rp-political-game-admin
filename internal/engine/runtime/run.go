@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"os"
 	"time"
 
@@ -58,6 +57,7 @@ func Run(ctx context.Context, m Model, stage string, input any, tools []Tool, va
 	}
 	runCtx, cancel := context.WithTimeout(ctx, l.Deadline)
 	defer cancel()
+	runCtx = metrics.WithStage(runCtx, stage)
 	metrics.LLMStageDeadline.WithLabelValues(stage).Set(l.Deadline.Seconds())
 	metrics.LLMInflight.WithLabelValues(stage).Inc()
 	defer metrics.LLMInflight.WithLabelValues(stage).Dec()
@@ -210,6 +210,7 @@ func RepairOnce(ctx context.Context, m Model, stage string, input any, previous,
 	}
 	runCtx, cancel := context.WithTimeout(ctx, l.Deadline)
 	defer cancel()
+	runCtx = metrics.WithStage(runCtx, stage)
 	metrics.LLMStageDeadline.WithLabelValues(stage).Set(l.Deadline.Seconds())
 	metrics.LLMInflight.WithLabelValues(stage).Inc()
 	defer metrics.LLMInflight.WithLabelValues(stage).Dec()
@@ -309,5 +310,3 @@ func stageDeadline() time.Duration {
 	}
 	return 0
 }
-
-var _ = slog.Warn

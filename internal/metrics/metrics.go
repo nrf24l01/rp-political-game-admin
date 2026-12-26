@@ -5,6 +5,9 @@ package metrics
 import (
 	"context"
 	"net/http"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -88,6 +91,18 @@ var (
 	LLMFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rp_admin_llm_failures_total", Help: "Stage failures by stage and code.",
 	}, []string{"stage", "code"})
+	LLMCost = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rp_admin_llm_cost_usd_total", Help: "Model cost in USD by stage and event kind.",
+	}, []string{"stage", "kind"})
+	LLMCostOverall = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "rp_admin_llm_cost_usd_overall_total", Help: "Total model cost in USD.",
+	})
+	LLMCostSource = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rp_admin_llm_cost_source_total", Help: "Where the recorded cost came from.",
+	}, []string{"source"})
+	Errors = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rp_admin_errors_total", Help: "Errors by component and bounded code.",
+	}, []string{"component", "code"})
 	LLMReviewIssues = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rp_admin_llm_review_issues_total", Help: "Review issues by task and code.",
 	}, []string{"task", "code"})
@@ -118,6 +133,7 @@ func init() {
 		BattleRounds, Secrets, Questions, QuestionLatency, ImportMessages,
 		OutboxPublishFailures, NATSEvents, ExtractPartial, CorrectionsApplied,
 		LLMCalls, LLMDuration, LLMTokens, LLMRepairs, LLMToolCalls, LLMFailures,
+		LLMCost, LLMCostOverall, LLMCostSource, Errors,
 		LLMReviewIssues, LLMContextBytes, LLMInflight, LLMStageDeadline, ModelInfo,
 		WorkerAcks,
 	)
@@ -127,6 +143,84 @@ func init() {
 
 func Handler() http.Handler {
 	return promhttp.HandlerFor(Registry, promhttp.HandlerOpts{EnableOpenMetrics: true})
+}
+
+// Error records a bounded technical error. Components and codes are an
+// allowlist; message text, arguments and identifiers must never be labels.
+func Error(component, code string) {
+	if !knownComponent[component] {
+		component = "other"
+	}
+	if !knownCode[code] {
+		code = "internal"
+	}
+	Errors.WithLabelValues(component, code).Inc()
+}
+
+var knownComponent = map[string]bool{
+	"game": true, "engine": true, "telegram": true, "nats": true, "db": true,
+	"llm": true, "delivery": true, "job": true, "protocol": true, "other": true,
+}
+
+var knownCode = map[string]bool{
+	"internal": true, "unavailable": true, "timeout": true, "rejected": true,
+	"forbidden": true, "invalid": true, "stale": true, "provider": true,
+	"publish": true, "scrape": true, "not_found": true, "rate_limit": true,
+	"unknown_delivery": true, "migrate": true, "invalid_job": true, "gateway": true,
+}
+
+type stageKey struct{}
+
+// WithStage carries the pipeline stage to the HTTP transport without exposing it
+// to the model or to logs.
+func WithStage(ctx context.Context, stage string) context.Context {
+	return context.WithValue(ctx, stageKey{}, stage)
+}
+
+// Stage returns the current stage or "unknown".
+func Stage(ctx context.Context) string {
+	if v, ok := ctx.Value(stageKey{}).(string); ok && v != "" {
+		return v
+	}
+	return "unknown"
+}
+
+// RecordCost stores one model call cost. It prefers the provider-reported cost
+// and falls back to the configured per-1M-token tariff.
+func RecordCost(stage string, promptTokens, completionTokens int, actual float64) {
+	kind := stageKind(stage)
+	if actual > 0 {
+		LLMCost.WithLabelValues(stage, kind).Add(actual)
+		LLMCostOverall.Add(actual)
+		LLMCostSource.WithLabelValues("provider").Inc()
+		return
+	}
+	inRate, _ := strconv.ParseFloat(os.Getenv("LLM_COST_INPUT_PER_1M"), 64)
+	outRate, _ := strconv.ParseFloat(os.Getenv("LLM_COST_OUTPUT_PER_1M"), 64)
+	if inRate <= 0 && outRate <= 0 {
+		LLMCostSource.WithLabelValues("unknown").Inc()
+		return
+	}
+	cost := float64(promptTokens)/1e6*inRate + float64(completionTokens)/1e6*outRate
+	LLMCost.WithLabelValues(stage, kind).Add(cost)
+	LLMCostOverall.Add(cost)
+	LLMCostSource.WithLabelValues("tariff").Inc()
+}
+
+func stageKind(stage string) string {
+	switch {
+	case stage == "extract":
+		return "extract"
+	case strings.HasPrefix(stage, "npc"):
+		return "npc"
+	case stage == "battle":
+		return "battle"
+	case stage == "answer":
+		return "answer"
+	case stage == "review":
+		return "review"
+	}
+	return "other"
 }
 
 // JobStat is one (kind,status) aggregate.
@@ -240,6 +334,7 @@ func (projectCollector) Collect(ch chan<- prometheus.Metric) {
 	defer cancel()
 	s, err := statsFn(ctx)
 	if err != nil {
+		Error("db", "scrape")
 		ch <- prometheus.MustNewConstMetric(descDBUp, prometheus.GaugeValue, 0)
 		return
 	}

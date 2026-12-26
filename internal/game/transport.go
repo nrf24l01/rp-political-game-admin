@@ -8,6 +8,7 @@ import (
 	js "github.com/nats-io/nats.go/jetstream"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	"google.golang.org/protobuf/proto"
 	"log/slog"
 	"strings"
@@ -40,6 +41,7 @@ func (g *Game) receipt(ctx context.Context, id, attempt, reason string, d *pb.De
 				_, err = tx.Exec(ctx, `update job set failures=failures+1,status='pending',updated_at=now() where id=$1`, id)
 				return err
 			}
+			metrics.Error("job", reason)
 			alert = "failed"
 			if reason == "stale" {
 				alert = "stale"
@@ -142,6 +144,7 @@ func (g *Game) handle(ctx context.Context, m *nats.Msg) {
 	}
 	data, err := proto.Marshal(out)
 	if err != nil || m.Respond(data) != nil {
+		metrics.Error("nats", "publish")
 		slog.Warn("core_reply_failed")
 	}
 }
@@ -195,16 +198,19 @@ func (g *Game) accept(ctx context.Context, v *pb.PublicResult) error {
 func (g *Game) result(ctx context.Context, m js.Msg) {
 	var v pb.PublicResult
 	if err := bus.Decode(m.Subject(), m.Data(), &v); err != nil {
+		metrics.Error("protocol", "invalid_job")
 		slog.Warn("bad_result")
 		_ = m.Term()
 		return
 	}
 	if err := g.accept(ctx, &v); err != nil {
+		metrics.Error("db", "unavailable")
 		slog.Warn("result_deferred", "job", v.JobId)
 		_ = m.NakWithDelay(2 * time.Second)
 		return
 	}
 	if err := m.Ack(); err != nil {
+		metrics.Error("nats", "publish")
 		slog.Warn("ack_failed")
 	}
 }
@@ -235,6 +241,7 @@ func (g *Game) Serve(ctx context.Context) error {
 			return nil
 		case <-tick.C:
 			if err := g.PublishOutbox(ctx); err != nil {
+				metrics.Error("db", "internal")
 				slog.Warn("outbox_failed")
 			}
 		}
