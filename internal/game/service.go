@@ -81,3 +81,6 @@ func New(p *pgxpool.Pool, b *bus.Bus, c Config) (*Game, error) {
 func (g *Game) transaction(ctx context.Context, fn func(pgx.Tx) error) error {
 	return g.repo.InTx(ctx, fn)
 }
+
+// Ready reports whether migrations and the initial game row are available.
+func (g *Game) Ready(ctx context.Context) error { return g.repo.GameRowExists(ctx, g.DB) }

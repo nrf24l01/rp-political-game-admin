@@ -245,7 +245,9 @@ func (s *Service) Begin(ctx context.Context, in *pb.Begin) *pb.ContextReply {
 			}
 			out.Code, err = s.cancel(ctx, tx, r, err)
 			if err == nil && r.Job.Kind == bus.NPC {
-				_ = s.Repo.ResetNPCJobSlot(ctx, tx, r.Job.JobId)
+				if e := s.Repo.ResetNPCJobSlot(ctx, tx, r.Job.JobId); e != nil {
+					return e
+				}
 			}
 			return err
 		}
@@ -348,7 +350,9 @@ func (s *Service) Receipt(ctx context.Context, id, attempt, reason string, d *pb
 				if reason == "skip" {
 					slotStatus = "skipped"
 				}
-				_ = s.Repo.SetNPCSlotTerminalByJob(ctx, tx, id, slotStatus)
+				if e := s.Repo.SetNPCSlotTerminalByJob(ctx, tx, id, slotStatus); e != nil {
+					return e
+				}
 			}
 			return s.transition(ctx, tx, r, "failed", reason)
 		}
@@ -380,7 +384,9 @@ func (s *Service) Receipt(ctx context.Context, id, attempt, reason string, d *pb
 			}
 			out.Code, err = s.cancel(ctx, tx, r, err)
 			if err == nil && r.Job.Kind == bus.NPC {
-				_ = s.Repo.ResetNPCJobSlot(ctx, tx, id)
+				if e := s.Repo.ResetNPCJobSlot(ctx, tx, id); e != nil {
+					return e
+				}
 			}
 			return err
 		}

@@ -61,6 +61,12 @@ func run(ctx context.Context, l *app.Lifecycle, cfg config.Engine) error {
 		return app.Fail("provider.invalid_config", false, err)
 	}
 
+	l.Register("provider", func(context.Context) error {
+		if !provider.Healthy(model) {
+			return errors.New("provider_unavailable")
+		}
+		return nil
+	})
 	l.Register("consumers", func(c context.Context) error {
 		for _, kind := range bus.Kinds {
 			consumer, ok := l.Bus.Consumers[kind]

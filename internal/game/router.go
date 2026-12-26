@@ -705,11 +705,7 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, imp *
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
 			return nil
 		}
-		head, err := g.repo.SetDay(ctx, tx, fields[1])
-		if err != nil {
-			return err
-		}
-		if err := g.rebuild(ctx, tx, head); err != nil {
+		if err := g.setGameDay(ctx, tx, fields[1]); err != nil {
 			return err
 		}
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("date_set", menus.Data{"Day": fields[1]})})
@@ -753,8 +749,9 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, imp *
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("forbidden")})
 			return nil
 		}
-		if err := g.repo.SetScheduleEnabled(ctx, tx, true); err != nil {
-			return err
+		if err := g.setScheduleEnabled(ctx, tx, m.User, true); err != nil {
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("forbidden")})
+			return nil
 		}
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("menu_schedule", menus.Data{"Cycles": strings.Join(g.Config.Cycles, ", "), "TZ": g.Config.TZ, "Enabled": true})})
 		return nil

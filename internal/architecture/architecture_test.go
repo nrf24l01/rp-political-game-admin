@@ -30,7 +30,13 @@ func packages(t *testing.T) []pkg {
 		t.Fatal(err)
 	}
 	byDir := map[string]*pkg{}
-	err = filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if d.IsDir() && (d.Name() == ".git" || d.Name() == "bin" || d.Name() == ".tools" || d.Name() == "1936-agent") {
+			return filepath.SkipDir
+		}
+		if !d.IsDir() && strings.Contains(path, string(filepath.Separator)+"docs"+string(filepath.Separator)) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -38,6 +44,9 @@ func packages(t *testing.T) []pkg {
 			return nil
 		}
 		rel, err := filepath.Rel(root, path)
+		if !strings.HasPrefix(filepath.ToSlash(rel), "internal/") && !strings.HasPrefix(filepath.ToSlash(rel), "cmd/") {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -104,7 +113,7 @@ func TestDependencyDirections(t *testing.T) {
 	}
 }
 
-var sqlStatement = regexp.MustCompile(`(?i)\b(select\s+.+\s+from|insert\s+into|update\s+\w+\s+set|delete\s+from)\b`)
+var sqlStatement = regexp.MustCompile(`(?is)\b(select\s+.{0,400}?\s+from|insert\s+into|update\s+\w+\s+set|delete\s+from)\b`)
 
 // TestNoSQLOutsidePostgres makes the storage boundary a structural property:
 // SQL text may only live in internal/postgres.

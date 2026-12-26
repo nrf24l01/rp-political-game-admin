@@ -53,7 +53,10 @@ services:
       - nats-game-secret:/run/secrets/nats-game
       - nats-engine-secret:/run/secrets/nats-engine
     healthcheck:
-      <<: *health
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 30s
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
 
   game:

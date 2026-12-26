@@ -34,9 +34,12 @@ Telegram ──► game ──► PostgreSQL
 | `engine` | protobuf, runtime, provider | PostgreSQL, Telegram, отправка пользователю |
 | `bus` | кодирование, маршрутизация, лимиты | правила боя, доступ к истории |
 
-Проверяется тестом `internal/architecture` для всех пакетов: запрещённые
-импорты, отсутствие SQL-текста и вызовов `Query/Exec` вне `internal/postgres`,
-явные зависимости `game/jobs`.
+Корневой пакет `internal/game` — входящий адаптер (как `telegram/handlers`):
+ему разрешены Bot API DTO и шаблоны, но запрещён SQL. Подпакеты
+`internal/game/*` не импортируют Telegram. Это проверяет
+`internal/architecture` для `internal/**` и `cmd/**`: запрещённые импорты,
+отсутствие SQL-текста и вызовов `Query/Exec` вне `internal/postgres`, явные
+зависимости `game/jobs`.
 
 ## Один Compose
 

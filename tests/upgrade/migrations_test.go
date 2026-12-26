@@ -119,3 +119,54 @@ func TestNewInstallRepeats(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyMissingTablesAndIndexes(t *testing.T) {
+	pool, dsn := testkit.Database(t)
+	seed(t, pool)
+	ctx := context.Background()
+	for _, stmt := range []string{
+		`drop table if exists ui_state`,
+		`drop table if exists action`,
+		`drop table if exists assistant`,
+		`drop table if exists excluded_thread`,
+		`drop table if exists thread_name`,
+		`drop index if exists latest_rev`,
+		`drop index if exists job_running`,
+		`drop index if exists slot_due`,
+		`delete from goose_db_version where version_id in (2,3,4)`,
+	} {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reopen(t, dsn); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"ui_state", "action", "assistant", "excluded_thread", "thread_name"} {
+		var n int
+		if err := pool.QueryRow(ctx, `select count(*) from information_schema.tables
+			where table_schema=current_schema() and table_name=$1`, table).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("table %s not recreated: %v", table, err)
+		}
+	}
+	for _, idx := range []string{"latest_rev", "job_running", "slot_due"} {
+		var n int
+		if err := pool.QueryRow(ctx, `select count(*) from pg_indexes
+			where schemaname=current_schema() and indexname=$1`, idx).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("index %s not recreated: %v", idx, err)
+		}
+	}
+}
+
+func TestConcurrentStartsSerialize(t *testing.T) {
+	_, dsn := testkit.Database(t)
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { errs <- reopen(t, dsn) }()
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent start: %v", err)
+		}
+	}
+}

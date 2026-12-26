@@ -519,9 +519,13 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 	case "schedule":
 		switch parts[1] {
 		case "on":
-			_ = g.repo.SetScheduleEnabled(ctx, tx, true)
+			if err := g.setScheduleEnabled(ctx, tx, user, true); err != nil {
+				return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("forbidden"), [][]uiButton{{btn("btn_back", "menu:schedule")}})}, nil
+			}
 		case "off":
-			_ = g.repo.SetScheduleEnabled(ctx, tx, false)
+			if err := g.setScheduleEnabled(ctx, tx, user, false); err != nil {
+				return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("forbidden"), [][]uiButton{{btn("btn_back", "menu:schedule")}})}, nil
+			}
 		}
 		return g.menuSection(ctx, tx, user, chat, edit, "schedule")
 	case "import":

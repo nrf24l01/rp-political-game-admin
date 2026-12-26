@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/eino-ext/components/model/openai"
@@ -24,6 +25,7 @@ import (
 type client struct {
 	config                openai.ChatModelConfig
 	inputCost, outputCost float64
+	healthy               atomic.Bool
 }
 
 // New builds the chat transport. Existing callers can supply a timeout.
@@ -57,14 +59,27 @@ func NewConfigured(base, key, name string, timeout time.Duration, effortName str
 	case "high":
 		effort = openai.ReasoningEffortLevelHigh
 	}
-	return &client{inputCost: inputPer1M, outputCost: outputPer1M, config: openai.ChatModelConfig{
+	c := &client{inputCost: inputPer1M, outputCost: outputPer1M, config: openai.ChatModelConfig{
 		APIKey: key, BaseURL: strings.TrimRight(base, "/"), Model: name, ReasoningEffort: effort,
 		HTTPClient: &http.Client{
 			Transport: transport{}, Timeout: timeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-	}}, nil
+	}}
+	c.healthy.Store(true)
+	return c, nil
 }
+
+// Healthy reports whether the last provider call was accepted. It is updated
+// only by real calls; probes do not spend model budget.
+func Healthy(m runtime.ChatModel) bool {
+	if h, ok := m.(interface{ Healthy() bool }); ok {
+		return h.Healthy()
+	}
+	return true
+}
+
+func (c *client) Healthy() bool { return c.healthy.Load() }
 
 // Bound responses before Eino deserializes them. Never pass an upstream error
 // body, redirect Location or provider-authored error code to the workflow.
@@ -132,6 +147,7 @@ func (c *client) Generate(ctx context.Context, msgs []*schema.Message, infos []*
 		return readCost(ctx, m, raw, c.inputCost, c.outputCost)
 	}))
 	if err != nil {
+		c.healthy.Store(false)
 		switch {
 		case ctx.Err() != nil:
 			return nil, ctx.Err()
@@ -143,6 +159,7 @@ func (c *client) Generate(ctx context.Context, msgs []*schema.Message, infos []*
 			return nil, runtime.ErrTemporary
 		}
 	}
+	c.healthy.Store(true)
 	return out, nil
 }
 

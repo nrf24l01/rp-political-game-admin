@@ -111,12 +111,18 @@ func run(ctx context.Context, l *app.Lifecycle, cfg config.Game) error {
 		slog.Warn("telegram_degraded", "code", "telegram.unavailable")
 	}
 
+	var initialized atomic.Bool
+	l.Register("init", func(context.Context) error {
+		if !initialized.Load() {
+			return errors.New("starting")
+		}
+		return nil
+	})
 	l.Register("database", func(c context.Context) error {
 		if err := pool.Ping(c); err != nil {
 			return errors.New("unavailable")
 		}
-		var one int
-		if err := pool.QueryRow(c, `select 1 from game where id=1`).Scan(&one); err != nil {
+		if err := g.Ready(c); err != nil {
 			return errors.New("game_row_unavailable")
 		}
 		return nil
@@ -144,6 +150,7 @@ func run(ctx context.Context, l *app.Lifecycle, cfg config.Game) error {
 		}
 	}()
 
+	initialized.Store(true)
 	// Migrate the admin DM only through an authenticated private update. Readiness
 	// does not depend on message frequency.
 	errs := make(chan error, 3)

@@ -3,7 +3,9 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +21,8 @@ type Scenario struct {
 	Entities  map[string][]string `json:"entities"`
 	Facts     []Fact              `json:"facts"`
 	Geography string              `json:"geography,omitempty"`
+	Fictional bool                `json:"fictional,omitempty"`
+	Notice    string              `json:"notice,omitempty"`
 }
 type Country struct {
 	Code    string `json:"code"`
@@ -27,14 +31,18 @@ type Country struct {
 	Profile string `json:"profile"`
 }
 type Place struct {
-	ID         string   `json:"id"`
-	Names      []string `json:"names"`
-	From       string   `json:"from"`
-	Until      string   `json:"until"`
-	Source     string   `json:"source"`
-	Kind       string   `json:"kind,omitempty"`
-	Neighbors  []string `json:"neighbors,omitempty"`
-	Facilities []string `json:"facilities,omitempty"`
+	ID          string   `json:"id"`
+	Names       []string `json:"names"`
+	From        string   `json:"from"`
+	Until       string   `json:"until"`
+	Source      string   `json:"source"`
+	Kind        string   `json:"kind,omitempty"`
+	Neighbors   []string `json:"neighbors,omitempty"`
+	Facilities  []string `json:"facilities,omitempty"`
+	Version     string   `json:"version,omitempty"`
+	Terrain     string   `json:"terrain,omitempty"`
+	Rivers      []string `json:"rivers,omitempty"`
+	Settlements []string `json:"settlements,omitempty"`
 }
 type Fact struct {
 	Subject string `json:"subject"`
@@ -67,7 +75,10 @@ func (s Scenario) Initial() World {
 			f.Since = s.Day
 		}
 		if f.Status == "" {
-			f.Status = "known"
+			f.Status = statusFor(f.Value)
+		}
+		if f.Unit == "" {
+			f.Unit = unitFor(s.kind(f.Subject), f.Key)
 		}
 		w.Facts = append(w.Facts, f)
 	}
@@ -76,6 +87,9 @@ func (s Scenario) Initial() World {
 
 // At returns only facts whose interval contains the game day.
 func (w World) At(day string) []Fact {
+	if !validDate(day) {
+		return nil
+	}
 	var out []Fact
 	for _, f := range w.Facts {
 		if f.Since <= day && (f.Until == "" || day < f.Until) {
@@ -149,11 +163,6 @@ func (s Scenario) resolveAll(text string) []string {
 	return ids
 }
 
-func resolveMention(s Scenario, text, raw string) (string, bool) {
-	_ = text
-	return s.Resolve(raw)
-}
-
 // kind classifies a subject from the scenario rather than from model-provided text.
 func (s Scenario) kind(id string) string {
 	if slices.ContainsFunc(s.Places, func(p Place) bool { return p.ID == id }) {
@@ -188,8 +197,8 @@ func validDate(v string) bool {
 	if len(v) != 10 {
 		return false
 	}
-	t, err := time.Parse("2006-01-02", v)
-	return err == nil && t.Format("2006-01-02") == v
+	t, err := time.Parse(time.DateOnly, v)
+	return err == nil && t.Year() > 0
 }
 
 func isCountry(v string) bool {
@@ -204,11 +213,8 @@ func isCountry(v string) bool {
 }
 
 func number(v string) (int64, bool) {
-	if v == "" || strings.ContainsAny(v, ".eE") {
-		return 0, false
-	}
 	n, err := strconv.ParseInt(v, 10, 64)
-	return n, err == nil
+	return n, err == nil && strconv.FormatInt(n, 10) == v
 }
 
 func hasAny(text string, words ...string) bool {
@@ -230,27 +236,21 @@ func (s Scenario) canonicalValue(v string) string {
 
 // ValidateExtraction checks an untrusted extraction without mutating any state.
 func ValidateExtraction(src Source, x Extraction, facts []Fact, entities map[string][]string) error {
-	s := Scenario{Entities: entities, Facts: facts}
-	w := World{Facts: slices.Clone(facts)}
-	for _, u := range x.Unresolved {
-		if u == "" || !strings.Contains(src.Text, u) {
-			return ErrQuote
-		}
-	}
-	for _, e := range x.Effects {
-		if err := s.validateEffect(src, &w, e); err != nil {
-			return err
-		}
-	}
-	return nil
+	w := World{Facts: facts}
+	return w.Apply(src, x, entities)
 }
+
+var eventRef = regexp.MustCompile(`^E[1-9][0-9]*\.[1-9][0-9]*$`)
 
 // Apply validates first, then swaps the fact slice. A rejected extraction leaves no trace.
 func (w *World) Apply(src Source, x Extraction, entities map[string][]string) error {
-	s := Scenario{Entities: entities}
-	if err := ValidateExtraction(src, x, w.Facts, entities); err != nil {
-		return err
+	if !validDate(src.Date) {
+		return ErrDate
 	}
+	if !eventRef.MatchString(src.ID) || strings.TrimSpace(src.Text) == "" {
+		return ErrFact
+	}
+	s := Scenario{Entities: entities, Facts: w.Facts}
 	next := World{Facts: slices.Clone(w.Facts), Reports: slices.Clone(w.Reports), Losses: slices.Clone(w.Losses)}
 	for _, e := range x.Effects {
 		if err := s.validateEffect(src, &next, e); err != nil {
@@ -258,9 +258,12 @@ func (w *World) Apply(src Source, x Extraction, entities map[string][]string) er
 		}
 	}
 	for _, u := range x.Unresolved {
+		if strings.TrimSpace(u) == "" || !strings.Contains(src.Text, u) {
+			return ErrQuote
+		}
 		s.markUnknown(&next, src, u)
 	}
-	w.Facts, w.Reports, w.Losses = next.Facts, next.Reports, next.Losses
+	*w = next
 	return nil
 }
 
@@ -301,21 +304,17 @@ func (w *World) put(f Fact) {
 }
 
 func (s Scenario) validateEffect(src Source, w *World, e Effect) error {
-	if e.Quote == "" || !strings.Contains(src.Text, e.Quote) {
+	if strings.TrimSpace(e.Quote) == "" || !strings.Contains(src.Text, e.Quote) {
 		return ErrQuote
 	}
-	day := src.Date
-	if day == "" || !validDate(day) {
-		return ErrDate
-	}
-	at := day
+	at := src.Date
 	if e.At != nil {
 		if !validDate(*e.At) || *e.At > src.Date {
 			return ErrDate
 		}
 		at = *e.At
 	}
-	id, ok := resolveMention(s, src.Text, e.Subject)
+	id, ok := s.Resolve(e.Subject)
 	if !ok {
 		return ErrEntity
 	}
@@ -331,6 +330,9 @@ func (s Scenario) validateEffect(src Source, w *World, e Effect) error {
 	if e.Op != "set" && e.Op != "add" && e.Op != "end" && e.Op != "report" {
 		return ErrFact
 	}
+	if e.Op == "add" && e.Key != "personnel" && e.Key != "operational_aircraft" {
+		return ErrFact
+	}
 	// A value must be a token: "?" or "-" is a question, not a fact. Only an
 	// `end` may omit the value when the quote does not name the holder.
 	if e.Value == "" {
@@ -340,7 +342,9 @@ func (s Scenario) validateEffect(src Source, w *World, e Effect) error {
 	} else if !token(e.Value) {
 		return ErrFact
 	}
-	e.Value = s.canonicalValue(e.Value)
+	if e.Key == "location" || e.Key == "control" || e.Key == "prime_minister" {
+		e.Value = s.canonicalValue(e.Value)
+	}
 	switch e.Key {
 	case "control":
 		if err := s.validateControl(id, e); err != nil {
@@ -356,18 +360,24 @@ func (s Scenario) validateEffect(src Source, w *World, e Effect) error {
 		}
 	case "location":
 		// A unit can only be in a place the catalogue knows.
-		if !s.isPlace(e.Value) {
+		if !s.isPlace(e.Value) || !s.subjectMentioned(e.Quote, e.Value) {
 			return ErrEntity
+		}
+	case "readiness":
+		if !slices.Contains([]string{"ready", "limited", "unready", "low", "medium", "high", "unknown"}, e.Value) {
+			return ErrFact
 		}
 	case "stage":
 		if !isStage(e.Value) {
 			return ErrFact
 		}
 		// A discussion is not a finished stage.
-		if hasAny(e.Quote, "намерен", "планир", "собирается", "обсуд", "переговор", "рассматрив", "предстоит", "готовится") {
+		if e.Op == "set" && e.Value == "completed" &&
+			(!hasAny(e.Quote, "завершен", "завершён", "завершил", "окончен", "сданы", "введен") ||
+				hasAny(e.Quote, "не заверш", "завершение", "намерен", "планир", "собирается", "обсуд", "переговор", "рассматрив", "предстоит", "готовится", "будет")) {
 			return ErrFact
 		}
-	case "promised_by", "since":
+	case "promised_by":
 		if !validDate(e.Value) {
 			return ErrDate
 		}
@@ -375,18 +385,31 @@ func (s Scenario) validateEffect(src Source, w *World, e Effect) error {
 		if !isStatus(e.Value) {
 			return ErrFact
 		}
-		if e.Value == "active" && (!hasAny(e.Quote, "подписал", "заключил", "ратифиц") || hasAny(e.Quote, "не подписан", "не подписал", "намерен", "пока не", "обсудить")) {
+		if e.Op == "set" && e.Value == "active" && (!hasAny(e.Quote, "подписал", "подписан", "заключил", "заключен", "заключён", "ратифицир", "вступил в силу") || hasAny(e.Quote, "не подпис", "не заключ", "не ратифиц", "не вступил", "намерен", "пока не", "обсудить", "предложил", "будет", "планир")) {
 			return ErrFact
 		}
 	case "parties":
-		if !distinctCountries(e.Value) {
+		parties := strings.Split(e.Value, ",")
+		if len(parties) < 2 || !distinctCountries(e.Value) {
 			return ErrFact
 		}
+		for i, c := range parties {
+			parties[i] = strings.TrimSpace(c)
+			if s.kind(parties[i]) != "country" {
+				return ErrEntity
+			}
+		}
+		slices.Sort(parties)
+		e.Value = strings.Join(parties, ",")
 	case "state":
 		if !isAssetState(e.Value) {
 			return ErrFact
 		}
-		if e.Value == "destroyed" && !hasAny(e.Quote, "уничтож", "разруш", "взорван", "сгорел") {
+		if e.Value == "destroyed" && (!hasAny(e.Quote, "уничтож", "разруш", "взорван", "сгорел") || hasAny(e.Quote, "не уничтож", "не разруш", "планир", "приказ")) {
+			return ErrFact
+		}
+		if i, ok := w.active(at, id, e.Key); ok && w.Facts[i].Value == "destroyed" && e.Op == "set" &&
+			w.Facts[i].Ref != src.ID && !hasAny(e.Quote, "восстанов", "отстроен") {
 			return ErrFact
 		}
 	case "prime_minister":
@@ -397,7 +420,10 @@ func (s Scenario) validateEffect(src Source, w *World, e Effect) error {
 		e.Value = value
 	}
 	if e.Op == "report" {
-		w.Reports = append(w.Reports, Fact{Subject: id, Key: e.Key, Value: e.Value, Quote: e.Quote, Ref: src.ID, Since: at, Status: "report", Unit: unitFor(kind, e.Key)})
+		report := Fact{Subject: id, Key: e.Key, Value: e.Value, Quote: e.Quote, Ref: src.ID, Since: at, Status: "report", Unit: unitFor(kind, e.Key)}
+		if !slices.Contains(w.Reports, report) {
+			w.Reports = append(w.Reports, report)
+		}
 		return nil
 	}
 	if e.Op == "end" {
@@ -417,15 +443,16 @@ func (s Scenario) validateEffect(src Source, w *World, e Effect) error {
 		if !active {
 			return ErrFact
 		}
-		base, ok := number(w.Facts[i].Value)
-		if !ok || base < 0 || n < 0 && base+n < 0 || n > 0 && base > math.MaxInt64-n {
+		current := w.Facts[i]
+		if current.Unit != "" && current.Unit != unitFor(kind, e.Key) {
 			return ErrFact
 		}
-		mark := incrementMark(id, e.Key, episode(e.Quote), e.Value, src.ID)
-		if slices.Contains(w.Losses, mark) {
+		ep := episode(e.Quote)
+		mark := incrementMark(id, e.Key, ep, e.Value, src.ID)
+		if slices.Contains(w.Losses, mark) || current.Ref == src.ID && current.Quote == e.Quote {
 			return nil // the same revision was already applied
 		}
-		if ep := episode(e.Quote); ep != "" {
+		if ep != "" {
 			if prev, seen := appliedAmount(w.Losses, id, e.Key, ep); seen {
 				if prev == e.Value {
 					return nil // one episode re-reported with the same figure
@@ -435,6 +462,17 @@ func (s Scenario) validateEffect(src Source, w *World, e Effect) error {
 				w.put(Fact{Subject: id, Key: e.Key, Value: "unknown", Since: at, Ref: src.ID, Quote: e.Quote, Unit: unitFor(kind, e.Key), Status: "disputed"})
 				return nil
 			}
+			// Engine only receives active facts. The last cited loss can
+			// still be recognized even if its subtraction exhausted the unit.
+			if ep == episode(current.Quote) && hasAny(current.Quote, lossWords...) &&
+				numberToken(current.Quote, strings.TrimPrefix(e.Value, "-")) {
+				return nil
+			}
+		}
+		base, ok := number(current.Value)
+		if !ok || current.Status != "" && current.Status != "known" || base < 0 ||
+			n < 0 && base+n < 0 || n > 0 && base > math.MaxInt64-n {
+			return ErrFact
 		}
 		w.Losses = append(w.Losses, mark)
 		w.put(Fact{Subject: id, Key: e.Key, Value: strconv.FormatInt(base+n, 10), Since: at, Ref: src.ID, Quote: e.Quote, Unit: unitFor(kind, e.Key), Status: "known"})
@@ -442,7 +480,7 @@ func (s Scenario) validateEffect(src Source, w *World, e Effect) error {
 	}
 	// set
 	i, active := w.active(at, id, e.Key)
-	if active && w.Facts[i].Value == e.Value {
+	if active && w.Facts[i].Value == e.Value && w.Facts[i].Ref == src.ID {
 		return nil
 	}
 	w.put(Fact{Subject: id, Key: e.Key, Value: e.Value, Since: at, Ref: src.ID, Quote: e.Quote, Unit: unitFor(kind, e.Key), Status: statusFor(e.Value)})
@@ -487,12 +525,12 @@ func (s Scenario) validateControl(id string, e Effect) error {
 	switch e.Value {
 	case "A", "B":
 		confirmed = s.controlAssociation(e.Quote, id, e.Value)
-		if !confirmed && e.Value == "A" && hasAny(e.Quote, "занят", "взят", "переш", "оставл") {
+		if !confirmed && e.Value == "A" && s.sameClause(e.Quote, id, "занят только", "взят только") {
 			// "Занят только мост M, район R7 удержала сторона B": the only
 			// named side holds another place, so the occupied object is the
 			// opposing side. The reverse attribution (M=B) is never inferred.
 			for other := range s.Entities {
-				if other != id && s.controlAssociation(e.Quote, other, "B") {
+				if other != id && s.kind(other) == "place" && s.controlAssociation(e.Quote, other, "B") {
 					confirmed = true
 					break
 				}
@@ -597,8 +635,8 @@ func (s Scenario) validateDefense(id string, e Effect) error {
 	case "none":
 		// "none" needs the absence of guards stated about this object, in one
 		// sentence: "R7: идёт проверка. В G охраны нет." is about G.
-		if !s.sameClause(e.Quote, id, "охраны нет", "без охраны", "охрана отсутствует", "не охраняется", "оставлен", "оставлена", "оставлено") ||
-			s.sameClause(e.Quote, id, "караул", "пограничник", "гарнизон", "охраняется", "охрана есть",
+		if !s.sameClause(e.Quote, id, "охраны нет", "нет охраны", "без охраны", "охрана отсутствует", "не охраняется", "полностью оставлен", "оставлен полностью", "оставлена полностью") ||
+			s.sameClause(e.Quote, id, "караул", "пограничник", "гарнизон", "охрана есть", "не оставлен", "не без охраны",
 				"отведен", "отведён", "основные силы", "нет сведений", "приказ", "остались", "неизвест") ||
 			strings.Contains(e.Quote, "?") {
 			return ErrFact
@@ -612,7 +650,7 @@ func (s Scenario) validateDefense(id string, e Effect) error {
 			return ErrFact
 		}
 	case "unknown":
-		if !s.sameClause(e.Quote, id, "неизвест", "оспор") {
+		if !s.sameClause(e.Quote, id, "неизвест", "оспор", "основные силы", "нет сведений", "неясно") {
 			return ErrFact
 		}
 	default:
@@ -624,7 +662,7 @@ func (s Scenario) validateDefense(id string, e Effect) error {
 var (
 	peopleWords   = []string{"человек", "людей", "бойц", "солдат", "люд"}
 	aircraftWords = []string{"самолёт", "самолет", "авиа", "истребител", "бомбардиров", "штурмовик", "борт"}
-	lossWords     = []string{"потеря", "потеряно", "потеряла", "потеряли", "погиб"}
+	lossWords     = []string{"потер", "погиб", "утрач", "выбыл", "лишил"}
 )
 
 func validateNumber(w *World, id, at string, e Effect) error {
@@ -656,7 +694,7 @@ func validateNumber(w *World, id, at string, e Effect) error {
 			return ErrFact
 		}
 	}
-	if e.Op == "add" && hasAny(e.Quote, "остал") {
+	if e.Op == "add" && (n == 0 || n < 0 && !hasAny(e.Quote, lossWords...) || hasAny(e.Quote, "остал")) {
 		return ErrFact
 	}
 	if _, ok := w.active(at, id, e.Key); !ok && e.Op == "add" {
@@ -681,7 +719,8 @@ func (s Scenario) validateMinister(w *World, id string, e Effect) (string, error
 			return "", ErrFact // the appointment must name the person it makes
 		}
 	}
-	if e.Op == "set" && strings.Contains(norm(e.Quote), "старая речь") {
+	if e.Op == "set" && (!hasAny(e.Quote, "назнач", "избран", "вступил", "возглавил", "стал премьер", "стала премьер") ||
+		hasAny(e.Quote, "старая речь", "старой речи", "не назнач", "не избран", "намерен", "планир")) {
 		return "", ErrFact
 	}
 	if e.Op == "set" && value != "" {
@@ -707,38 +746,54 @@ func unitFor(kind, key string) string {
 		return "vehicles"
 	case "prime_minister":
 		return "person"
-	case "stage":
-		return "stage"
-	case "control":
-		return "control"
+	case "promised_by":
+		return "date"
+	case "location":
+		return "place"
+	case "parties":
+		return "countries"
+	case "policy":
+		return "text"
 	}
-	return ""
+	return key
 }
 
 func (s Scenario) markUnknown(w *World, src Source, text string) {
-	for id, aliases := range s.Entities {
-		matched := false
-		for _, a := range append([]string{id}, aliases...) {
-			if len([]rune(a)) >= 2 && mentioned(text, a) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
+	for _, id := range slices.Sorted(maps.Keys(s.Entities)) {
+		if !s.subjectMentioned(text, id) {
 			continue
 		}
 		key := ""
 		switch s.kind(id) {
 		case "unit":
-			key = "personnel"
+			switch {
+			case hasAny(text, "самолёт", "самолет", "авиа"):
+				key = "operational_aircraft"
+			case hasAny(text, "местополож", "дислокац", "прибыл"):
+				key = "location"
+			case hasAny(text, "готовност"):
+				key = "readiness"
+			case hasAny(text, "числен", "состав", "людей", "человек", "потер"):
+				key = "personnel"
+			}
 		case "place":
-			if hasAny(text, "занят", "взят", "контрол", "переш", "удерж", "оставл") {
-				key = "control"
-			} else {
+			if hasAny(text, "охран", "погранич", "силы", "оборон") {
 				key = "defense"
+			} else if hasAny(text, "занят", "взят", "контрол", "переш", "удерж", "оставл") {
+				key = "control"
 			}
 		case "office":
 			key = "prime_minister"
+		case "asset":
+			key = "state"
+		case "agreement":
+			key = "status"
+		case "project":
+			if hasAny(text, "срок", "дату") {
+				key = "promised_by"
+			} else if hasAny(text, "проект", "этап", "стади", "работ") {
+				key = "stage"
+			}
 		}
 		if key == "" {
 			continue
@@ -752,4 +807,4 @@ func (f Fact) String() string {
 }
 
 // Keys is the small predicate catalog exposed to extraction.
-var Keys = []string{"control", "defense", "personnel", "operational_aircraft", "location", "readiness", "stage", "promised_by", "status", "parties", "prime_minister", "policy"}
+var Keys = []string{"control", "defense", "personnel", "operational_aircraft", "location", "readiness", "state", "stage", "promised_by", "status", "parties", "prime_minister", "policy"}

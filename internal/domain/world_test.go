@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -226,4 +227,58 @@ func TestWorldUncertaintyAndEnd(t *testing.T) {
 			t.Fatal("expired fact still current")
 		}
 	}
+}
+
+func TestWorldLossReplayAfterExhaustion(t *testing.T) {
+	s, w := trainingWorld(t)
+	loss := Effect{Subject: "unit42", Key: "personnel", Op: "add", Value: "-100", Quote: "Бой B27: unit42 потеряла 100 человек."}
+	worldPost(t, &w, s, "E27.1", s.Day, loss)
+	worldPost(t, &w, s, "E27.1", s.Day, loss)
+	loss.Quote = "Сводка B27: потери unit42 — 100 человек."
+	worldPost(t, &w, s, "E28.1", s.Day, loss)
+	worldFact(t, w, s.Day, "unit42", "personnel", "0")
+}
+
+func TestWorldEvidenceAndCatalogBoundaries(t *testing.T) {
+	s, w := trainingWorld(t)
+	for _, f := range w.At(s.Day) {
+		if !slices.Contains(Keys, f.Key) || f.Unit == "" {
+			t.Errorf("missing predicate or unit: %s", f)
+		}
+	}
+	for _, e := range []Effect{
+		{Subject: "M", Key: "control", Op: "set", Value: "A", Quote: "Мост M осмотрели, район R7 удержала сторона B."},
+		{Subject: "R7", Key: "defense", Op: "set", Value: "none", Quote: "На участке R7 оставлен отряд."},
+		{Subject: "unit42", Key: "location", Op: "set", Value: "M", Quote: "unit42 вошла в город G."},
+		{Subject: "unit42", Key: "personnel", Op: "add", Value: "-20", Quote: "В unit42 прибыли 20 человек."},
+		{Subject: "ES.ports", Key: "stage", Op: "set", Value: "completed", Quote: "Программа обновления портов: составлена смета."},
+		{Subject: "GB.cabinet", Key: "prime_minister", Op: "set", Value: "GB.reed", Quote: "Из старой речи: премьер-министр Артур Рид выступил в Палате."},
+	} {
+		src := Source{ID: "E39.1", Date: s.Day, Text: e.Quote}
+		if ValidateExtraction(src, Extraction{Effects: []Effect{e}}, w.At(s.Day), s.Entities) == nil {
+			t.Errorf("accepted %q", e.Quote)
+		}
+	}
+}
+
+func TestWorldHistoricalMacau1936(t *testing.T) {
+	b, err := os.ReadFile("../../data/geography-macau-1936.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := loadWithGeography(t, string(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, ok := s.Resolve("Macao")
+	if !ok || id != "MACAU" || !s.Fictional {
+		t.Fatalf("alias %q, fictional scenario %v", id, s.Fictional)
+	}
+	for _, p := range s.Places {
+		if p.ID == id && p.Version != "" && p.From <= s.Day && s.Day <= p.Until &&
+			p.Source == "https://www.loc.gov/item/2002628197/" && len(p.Facilities) == 0 {
+			return
+		}
+	}
+	t.Fatal("missing dated map evidence")
 }

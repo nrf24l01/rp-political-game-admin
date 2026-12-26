@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS action (
 CREATE TABLE IF NOT EXISTS assistant (user_id bigint PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS excluded_thread (thread_id bigint PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS thread_name (thread_id bigint PRIMARY KEY, title text NOT NULL);
+ALTER TABLE question_input ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
 CREATE INDEX IF NOT EXISTS latest_rev ON pub_revision(game_id, msg_id, rev DESC);
 CREATE INDEX IF NOT EXISTS job_running ON job(expires_at) WHERE status IN ('pending','active','sending','accepted');
 CREATE INDEX IF NOT EXISTS slot_due ON npc_slot(due_at) WHERE status IN ('waiting','prepared','active');

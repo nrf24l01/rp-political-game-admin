@@ -560,3 +560,10 @@ func (r *Repo) TakeImportPreview(ctx context.Context, tx pgx.Tx, user int64) (st
 		where game_id=1 and user_id=$1 and expires_at>now() returning file_hash`, user).Scan(&hash)
 	return hash, err
 }
+
+// GameRowExists is the readiness check that migrations completed and the single
+// game row is readable. It is the only SQL the composition root may call.
+func (r *Repo) GameRowExists(ctx context.Context, q Pool) error {
+	var one int
+	return q.QueryRow(ctx, `select 1 from game where id=1`).Scan(&one)
+}

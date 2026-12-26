@@ -137,7 +137,10 @@ func (s *Service) StartSlots(ctx context.Context) {
 		for _, slot := range slots {
 			country, err := s.Repo.NPCCountryState(ctx, tx, slot.Country, true)
 			if err != nil || country.Player != nil || country.Order == nil || !country.NPCEnabled {
-				_ = s.Repo.CancelSlot(ctx, tx, slot.Day, slot.Cycle, slot.Country)
+				if err := s.Repo.CancelSlot(ctx, tx, slot.Day, slot.Cycle, slot.Country); err != nil {
+					metrics.Error("db", "internal")
+					slog.Warn("npc_slot_cancel_failed")
+				}
 				continue
 			}
 			generation, err := s.Repo.ActivateSlot(ctx, tx, slot.Day, slot.Cycle, slot.Country)
@@ -158,7 +161,10 @@ func (s *Service) StartSlots(ctx context.Context) {
 		}
 		return nil
 	})
-	_ = err
+	if err != nil {
+		metrics.Error("db", "internal")
+		slog.Warn("npc_schedule_failed", "code", "transaction")
+	}
 }
 
 // publishPrepared rechecks versions and ownership, claims one sending slot, then

@@ -22,10 +22,11 @@ type state struct {
 	badAuth  int
 	badPath  int
 	msgID    int64
+	llmUp    bool
 }
 
 func main() {
-	st := &state{served: map[int64]bool{}}
+	st := &state{served: map[int64]bool{}, llmUp: true}
 	addr := envOr("MOCK_ADDR", ":8080")
 	token := envOr("MOCK_BOT_TOKEN", "42:test-token")
 	key := envOr("MOCK_LLM_KEY", "test-key")
@@ -53,8 +54,22 @@ func main() {
 		})
 	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+	mux.HandleFunc("/control/llm", func(w http.ResponseWriter, r *http.Request) {
+		up := r.URL.Query().Get("up") != "0"
+		st.mu.Lock()
+		st.llmUp = up
+		st.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
 
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		st.mu.Lock()
+		up := st.llmUp
+		st.mu.Unlock()
+		if !up {
+			http.Error(w, "provider unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		if r.Header.Get("Authorization") != "Bearer "+key {
 			st.mu.Lock()
 			st.badAuth++

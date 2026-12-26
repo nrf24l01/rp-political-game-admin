@@ -16,7 +16,6 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/bundle"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/provider"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/runtime"
-	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 )
 
 func providerFor(t *testing.T) (runtime.ChatModel, runtime.Config) {
@@ -33,7 +32,6 @@ func providerFor(t *testing.T) (runtime.ChatModel, runtime.Config) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	metrics.SetCostTariffs(cfg.LLM.CostInputPer1M, cfg.LLM.CostOutputPer1M)
 	deadlines := make(map[string]time.Duration, len(cfg.LLM.StageDeadlines))
 	for stage, d := range cfg.LLM.StageDeadlines {
 		deadlines[stage] = d.Std()
