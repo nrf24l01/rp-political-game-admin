@@ -55,9 +55,13 @@ func (r *Repo) SetAdminDM(ctx context.Context, tx pgx.Tx, id int64) error {
 	return err
 }
 
-// BindGroup writes the registered group and its events topic atomically.
+// BindGroup writes the registered group and its events topic atomically. A
+// repeated identical binding does not increase the revision.
 func (r *Repo) BindGroup(ctx context.Context, tx pgx.Tx, chat, events int64) error {
-	_, err := tx.Exec(ctx, `update game set tg_chat=$1,events_thread=$2,config_revision=config_revision+1 where id=1`, chat, events)
+	_, err := tx.Exec(ctx, `update game
+		set tg_chat=$1,events_thread=$2,
+		    config_revision=config_revision + (case when tg_chat=$1 and events_thread=$2 then 0 else 1 end)
+		where id=1`, chat, events)
 	return err
 }
 
@@ -536,4 +540,23 @@ func (r *Repo) AdminDM(ctx context.Context, q Pool) (int64, error) {
 func (r *Repo) Binding(ctx context.Context, q Pool) (chat, thread int64, err error) {
 	err = q.QueryRow(ctx, `select tg_chat,events_thread from game where id=1`).Scan(&chat, &thread)
 	return
+}
+
+// SaveImportPreview binds the confirmed import to one file hash for a short
+// window. A changed file requires a new preview.
+func (r *Repo) SaveImportPreview(ctx context.Context, tx pgx.Tx, user int64, hash string) error {
+	_, err := tx.Exec(ctx, `insert into import_preview(game_id,user_id,file_hash,expires_at)
+		values(1,$1,$2,now()+interval '30 minutes')
+		on conflict(game_id,user_id) do update set file_hash=excluded.file_hash,expires_at=excluded.expires_at`,
+		user, hash)
+	return err
+}
+
+// TakeImportPreview consumes the stored hash. An empty result means the preview
+// expired or never happened; a mismatch means the file changed.
+func (r *Repo) TakeImportPreview(ctx context.Context, tx pgx.Tx, user int64) (string, error) {
+	var hash string
+	err := tx.QueryRow(ctx, `delete from import_preview
+		where game_id=1 and user_id=$1 and expires_at>now() returning file_hash`, user).Scan(&hash)
+	return hash, err
 }
