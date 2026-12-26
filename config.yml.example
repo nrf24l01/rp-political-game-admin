@@ -2,7 +2,8 @@
 #   cp config.yml.example config.yml && vim config.yml
 # config.yml is ignored by git; never commit tokens/keys.
 telegram:
-  admin_user_id: 193600001
+  # Put your own numeric Telegram ID. 0 means "not filled in".
+  admin_user_id: 0
   # Впишите токен BotFather. Можно не коммитить: файл только ваш.
   bot_token: ""
   base_url: https://api.telegram.org
