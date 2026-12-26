@@ -2,7 +2,6 @@ package game
 
 import (
 	"errors"
-	"fmt"
 
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/battles"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/countries"
@@ -44,8 +43,4 @@ func Code(err error) string {
 		return "snapshot.stale"
 	}
 	return "internal"
-}
-
-func wrapf(base error, format string, args ...any) error {
-	return fmt.Errorf("%s: %w", fmt.Sprintf(format, args...), base)
 }

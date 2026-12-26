@@ -7,11 +7,6 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-type NPCSeed struct {
-	Code  string
-	Order int
-}
-
 func (r *Repo) NPCSeed(ctx context.Context, pool Pool) ([]NPCSeedN, error) {
 	rows, err := pool.Query(ctx, `select code,npc_order,active,npc_enabled from country
 		where game_id=1 and player_id is null and npc_order is not null order by npc_order`)

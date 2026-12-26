@@ -66,18 +66,6 @@ func (r *Repo) InsertInitialProjection(ctx context.Context, tx pgx.Tx, state []b
 	return err
 }
 
-// PublishSnapshot writes a new immutable snapshot and advances readiness. It
-// refuses to move ready past head.
-func (r *Repo) PublishSnapshot(ctx context.Context, tx pgx.Tx, head int64, blocked bool, world, plans, sources []byte) (string, error) {
-	var day string
-	err := tx.QueryRow(ctx, `update game set ready=$1,blocked=$2 where id=1 and head>=$1 and ready<=$1 returning game_day::text`, head, blocked).Scan(&day)
-	if err != nil {
-		return "", err
-	}
-	_, err = tx.Exec(ctx, `insert into snapshot(game_id,seq,game_day,facts,plans,source_map) values(1,$1,$2,$3,$4,$5)`, head, day, world, plans, sources)
-	return day, err
-}
-
 // RevisionState is the newest stored revision of one public message.
 type RevisionState struct {
 	Rev       int64
