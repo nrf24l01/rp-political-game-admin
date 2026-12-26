@@ -20,7 +20,7 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/provider"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game"
-	"github.com/nrf24l01/rp-political-game-admin/internal/game/telegram"
+	"github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
 	"github.com/nrf24l01/rp-political-game-admin/internal/testkit"
 )
 
@@ -248,13 +248,14 @@ func TestSection00(t *testing.T) {
 			t.Logf("REQ %d: %.300s", i, r)
 		}
 	})
-	cfg := game.Config{Admin: 900, Chat: -100, BotID: 42, TZ: "UTC", Cycles: []string{"11:00", "19:00"},
+	cfg := game.Config{Admin: 900, BotID: 42, TZ: "UTC", Cycles: []string{"11:00", "19:00"},
 		Step: 5 * time.Minute, Window: 15 * time.Minute, Buffer: 48 * time.Hour, Scenario: "../../data/scenario.json"}
 	start := func() (*game.Game, *bus.Bus, *bus.Bus, func()) {
 		run, cancelRun := context.WithCancel(t.Context())
 		gb := testkit.Connect(t, srv.ClientURL(), "game")
 		eb := testkit.Connect(t, srv.ClientURL(), "engine")
-		g := game.New(db, gb, cfg)
+		g, err := game.New(db, gb, cfg)
+		testkit.Must(t, err)
 		testkit.Must(t, g.Init(run))
 		g.Messenger = telegram.New(botSrv.URL, "42:test")
 		go func() { _ = g.Serve(run) }()

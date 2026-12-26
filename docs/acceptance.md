@@ -32,7 +32,7 @@
 | 25 | /status и ответы бота не индексируются | `TestStatusNotIndexed` |
 | 26 | Люди, техника, объекты, прорывы, контроль раздельно | `TestBattleDistinctSidesAndAssets26` |
 | 27 | Бывший глава не действует на дату ответа | `TestWorldSuccession01And27` |
-| 28 | Чистая установка только через Telegram, порты закрыты | `scripts/compose-smoke.sh` (`make docker-verify`/ручной запуск) |
+| 28 | Чистая установка только через Telegram, порты закрыты | `tests/smoke/run.sh` (`make smoke`) |
 
 ## Транспортные проверки
 
@@ -47,7 +47,26 @@
 | T07 | `TestUnknownDeliveryNoRetry07` |
 | T08 | `TestSection00` (маркеры в перехваченном `ai.v1.>`) |
 | T09 | `TestT09Oneof`, `TestSecretsNeverEnterPublicTools`, `TestRevocationInvalidatesAttempt08` |
-| T10 | `TestNPCSlotIdempotent`, `scripts/compose-smoke.sh` (повторный старт с томами) |
+| T10 | `TestNPCSlotIdempotent`, `tests/smoke/run.sh` (повторный старт с томами) |
+
+## Дополнительные проверки рефакторинга
+
+| ID | Что проверяется | Тест |
+|---|---|---|
+| R01 | Один `compose.yaml`, нет локальных конфигов в Git | `git ls-files`, `tests/smoke/run.sh` |
+| R04 | Токен и ключ из YAML дошли до клиентов | `tests/smoke/run.sh` (mock path/auth) |
+| R05 | Коды `config.*`, отсутствие секретов в сообщениях | `internal/config/config_test.go` |
+| R06 | Старые схемы мигрируют повторяемо | `tests/upgrade/migrations_test.go` |
+| R07 | Нет SQL в Telegram-обработчиках и импорта хранилища движком | `internal/architecture/architecture_test.go` |
+| R08 | Команда и кнопка дают одинаковый результат | `internal/game/countries_test.go` |
+| R09 | Повтор update/импорта; закрытый раунд не подтверждает запись | `internal/game/*_test.go`, `TestSection00` |
+| R10 | Приватные маркеры не попадают в логи/JetStream | `TestSecretsNeverEnterPublicTools`, `TestSection00` |
+| R11 | Переходы доставки, включая `unknown` | `internal/game/delivery_test.go` |
+| R12 | 26 слотов и идемпотентность | `TestScheduleSixteen`, `TestNPCSlotIdempotent` |
+| R13 | Потеря NATS/БД, 401 Telegram, 429 провайдера | `run.sh integration`, smoke |
+| R14 | Чистая генерация, lint, race, integration, e2e, upgrade | `make verify` |
+| R15 | Пара образов публикуется только после smoke | `.github/workflows/ci.yml` |
+| R16 | Все пути документации существуют | `make verify`, README |
 
 ## Живая проверка на модели (внешний ключ)
 
