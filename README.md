@@ -62,8 +62,9 @@ docker compose pull
 docker compose up -d --wait
 ```
 
-Пара образов закреплена в `compose.yaml` по digest и обновляется одним
-release-PR после проверки и smoke; отдельного «сначала game, потом engine» нет. Перед обновлением с прежней
+После первого релиза пара образов закреплена в `compose.yaml` по digest и
+обновляется одним release-PR после проверки и smoke; отдельного «сначала game,
+потом engine» нет. До первого релиза используется `latest` как bootstrap. Перед обновлением с прежней
 версии прочитайте [docs/operations.md](docs/operations.md): резервная копия
 PostgreSQL и JetStream, перенос `data/import.json` в `data/local/import.json`,
 совместимость схемы и порядок отката.
