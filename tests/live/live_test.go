@@ -11,21 +11,35 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/schema"
+	"github.com/nrf24l01/rp-political-game-admin/internal/config"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/bundle"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/provider"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/runtime"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 )
 
 func providerFor(t *testing.T) runtime.Model {
 	t.Helper()
-	base := os.Getenv("LLM_BASE_URL")
 	key := os.Getenv("LLM_API_KEY")
-	modelName := os.Getenv("LLM_MODEL")
-	if base == "" || key == "" || modelName == "" {
-		t.Skip("LLM_BASE_URL, LLM_API_KEY and LLM_MODEL are required for live tests")
+	if key == "" {
+		t.Skip("LLM_API_KEY is required for live tests; model endpoint and deadlines are in config.yml")
 	}
-	m, err := provider.New(base, key, modelName, 240*time.Second)
+	path := os.Getenv("CONFIG_PATH")
+	if path == "" {
+		path = "../../config.yml"
+	}
+	cfg, err := config.LoadFrom(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics.SetCostTariffs(cfg.LLM.CostInputPer1M, cfg.LLM.CostOutputPer1M)
+	deadlines := make(map[string]time.Duration, len(cfg.LLM.StageDeadlines))
+	for stage, d := range cfg.LLM.StageDeadlines {
+		deadlines[stage] = d.Std()
+	}
+	runtime.ConfigureDeadlines(deadlines)
+	m, err := provider.NewConfigured(cfg.LLM.BaseURL, key, cfg.LLM.Model, cfg.LLM.Timeout.Std(), cfg.LLM.ReasoningEffort)
 	if err != nil {
 		t.Fatal(err)
 	}

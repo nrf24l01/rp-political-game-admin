@@ -50,21 +50,13 @@ services:
       nats: {condition: service_healthy}
     environment:
       TEST_MODE: ${TEST_MODE:?}
-      LOG_LEVEL: ${LOG_LEVEL:-info}
       NATS_URL: ${NATS_URL:?}
       NATS_GAME_USER: ${NATS_GAME_USER:?}
       NATS_GAME_PASSWORD: ${NATS_GAME_PASSWORD:?}
       DATABASE_URL: ${DATABASE_URL:?}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
-      TELEGRAM_BASE_URL: ${TELEGRAM_BASE_URL:-https://api.telegram.org}
-      ADMIN_USER_ID: ${ADMIN_USER_ID:?}
-      GAME_CHAT_ID: ${GAME_CHAT_ID:?}
-      GAME_TZ: ${GAME_TZ:-Europe/Moscow}
-      NPC_CYCLE_STARTS: ${NPC_CYCLE_STARTS:-11:00,19:00}
-      NPC_STEP: ${NPC_STEP:-5m}
-      TOPIC_BUFFER_TTL: ${TOPIC_BUFFER_TTL:-48h}
-      SCENARIO_PATH: ${SCENARIO_PATH:-/data/scenario.json}
     volumes:
+      - ./config.yml:/app/config.yml:ro
       - type: bind
         source: ./data
         target: /data
@@ -83,17 +75,12 @@ services:
       nats: {condition: service_healthy}
     environment:
       TEST_MODE: ${TEST_MODE:?}
-      LOG_LEVEL: ${LOG_LEVEL:-info}
       NATS_URL: ${NATS_URL:?}
       NATS_ENGINE_USER: ${NATS_ENGINE_USER:?}
       NATS_ENGINE_PASSWORD: ${NATS_ENGINE_PASSWORD:?}
-      LLM_BASE_URL: ${LLM_BASE_URL:?}
       LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:?}
-      LLM_TIMEOUT: ${LLM_TIMEOUT:-240s}
-      LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-}
-      LLM_COST_INPUT_PER_1M: ${LLM_COST_INPUT_PER_1M:-}
-      LLM_COST_OUTPUT_PER_1M: ${LLM_COST_OUTPUT_PER_1M:-}
+    volumes:
+      - ./config.yml:/app/config.yml:ro
     healthcheck: *app-health
 
 networks:

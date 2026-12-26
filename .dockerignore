@@ -6,6 +6,7 @@
 !contracts/
 !internal/
 !templates/
+!config.yml
 **/*_test.go
 **/.env*
 **/*.key

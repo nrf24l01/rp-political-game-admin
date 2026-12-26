@@ -5,7 +5,9 @@
 ## Быстрый старт
 
 1. Скопируйте `.env.example` в `.env`, задайте `TELEGRAM_BOT_TOKEN`, `ADMIN_USER_ID`, `GAME_CHAT_ID`, пароли БД и NATS.
-2. Для проверки без внешних ключей оставьте `TEST_MODE=true`. Для реальной работы задайте `TEST_MODE=false`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`.
+2. Все настройки приложения (Telegram ID, расписание, LLM endpoint/модель/таймауты, уровень логов, путь к сценарию) — в `config.yml`. В `.env` остаются только deploy-переменные и секреты: `DATABASE_URL`, `NATS_URL`/креды, `TELEGRAM_BOT_TOKEN`, `LLM_API_KEY`, `TEST_MODE`.
+
+Для проверки без внешних ключей оставьте `TEST_MODE=true`. Для реальной работы задайте `TEST_MODE=false`, `LLM_API_KEY` в `.env` и нужный `llm`-блок в `config.yml`.
 3. `docker compose up -d --build`
 4. Ведущий пишет боту в личку `/start`, затем в нужной ветке форума — `/bind_events`.
 5. Задайте игровой день, включите расписание командой `/schedule_on` в личке. Автопостинг по умолчанию выключен.
@@ -37,7 +39,7 @@ make build         # статические бинарники в bin/
 make test          # быстрые unit-тесты
 make integration   # настоящие PostgreSQL и JetStream, изолированные схемы
 make e2e           # сквозной сценарий раздела 00 с имитаторами Telegram/LLM
-make live          # реальные LLM_* из окружения: 7 стадий, tool calling, полный сценарий (нужен ключ)
+make live          # реальные стадии и сценарий по config.yml (нужен LLM_API_KEY в окружении)
 make verify        # генерация без расхождений, gofmt, vet, race, интеграция, e2e
 make docker-verify # то же в контейнере, если локального Go нет
 ```

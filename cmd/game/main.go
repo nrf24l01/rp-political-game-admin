@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"time"
@@ -15,13 +16,18 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/store"
 )
 
-func main() { app.Run("game", run) }
-
-func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)) error {
+func main() {
 	cfg, err := game.LoadConfig()
 	if err != nil {
-		return err
+		fmt.Fprintln(os.Stderr, "invalid_config")
+		os.Exit(1)
 	}
+	app.Run("game", cfg.LogLevel, func(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)) error {
+		return run(ctx, b, ready, cfg)
+	})
+}
+
+func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool), cfg game.Config) error {
 	p, err := store.Open(ctx, os.Getenv("DATABASE_URL"))
 	if err != nil {
 		return err
@@ -32,7 +38,7 @@ func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)
 		return err
 	}
 	metrics.RegisterProjectStats(g.ProjectStats)
-	client := telegram.New(app.Env("TELEGRAM_BASE_URL", "https://api.telegram.org"), os.Getenv("TELEGRAM_BOT_TOKEN"))
+	client := telegram.New(cfg.BaseURL, os.Getenv("TELEGRAM_BOT_TOKEN"))
 	g.Messenger = client
 	ready(func(c context.Context) bool { return p.Ping(c) == nil })
 

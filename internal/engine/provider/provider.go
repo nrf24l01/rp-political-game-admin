@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
@@ -27,6 +26,11 @@ type model struct {
 // New builds real models. An empty key is allowed only for explicit local providers.
 // Tool-less calls request a JSON object; tool-calling calls keep the plain format.
 func New(base, key, name string, timeout time.Duration) (*model, error) {
+	return NewConfigured(base, key, name, timeout, "")
+}
+
+// NewConfigured builds models with explicit reasoning effort from config.yml.
+func NewConfigured(base, key, name string, timeout time.Duration, effortName string) (*model, error) {
 	if name == "" {
 		return nil, errors.New("missing_model")
 	}
@@ -41,7 +45,7 @@ func New(base, key, name string, timeout time.Duration) (*model, error) {
 	}
 	httpClient := &http.Client{Timeout: timeout, Transport: &costTransport{base: http.DefaultTransport}}
 	var effort openai.ReasoningEffortLevel
-	switch strings.ToLower(os.Getenv("LLM_REASONING_EFFORT")) {
+	switch strings.ToLower(effortName) {
 	case "low":
 		effort = openai.ReasoningEffortLevelLow
 	case "high":

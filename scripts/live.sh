@@ -1,8 +1,7 @@
 #!/bin/sh
 set -eu
-: "${LLM_BASE_URL:?set LLM_BASE_URL}"
 : "${LLM_API_KEY:?set LLM_API_KEY}"
-: "${LLM_MODEL:?set LLM_MODEL}"
+# LLM endpoint/model/deadlines are read from config.yml (CONFIG_PATH overrides).
 project="rp1936-live-$$"
 compose() {
   docker compose -p "$project" -f compose.test.yaml "$@"

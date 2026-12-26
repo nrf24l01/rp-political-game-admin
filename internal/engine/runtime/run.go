@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"time"
 
 	"github.com/cloudwego/eino/schema"
@@ -46,15 +45,25 @@ var stageLimits = map[string]limits{
 	"review":     {Iterations: 1, Calls: 0, InputTokens: 14000, OutputTokens: 1200, Deadline: 90 * time.Second},
 }
 
+// ConfigureDeadlines applies per-stage deadlines from config.yml before workers start.
+func ConfigureDeadlines(deadlines map[string]time.Duration) {
+	for stage, d := range deadlines {
+		if d <= 0 {
+			continue
+		}
+		if l, ok := stageLimits[stage]; ok {
+			l.Deadline = d
+			stageLimits[stage] = l
+		}
+	}
+}
+
 // Run performs the whole stage: model, allowed tools, one semantic repair, strict JSON.
 // It returns ErrInvalid for untrusted output and ErrTemporary for provider failures.
 func Run(ctx context.Context, m Model, stage string, input any, tools []Tool, validate func(string, json.RawMessage) error) (json.RawMessage, error) {
 	l, ok := stageLimits[stage]
 	if !ok || validate == nil {
 		return nil, ErrInvalid
-	}
-	if userDeadline := stageDeadline(); userDeadline > 0 {
-		l.Deadline = userDeadline
 	}
 	runCtx, cancel := context.WithTimeout(ctx, l.Deadline)
 	defer cancel()
@@ -213,9 +222,6 @@ func RepairOnce(ctx context.Context, m Model, stage string, input any, previous,
 	if !ok || validate == nil {
 		return nil, ErrInvalid
 	}
-	if userDeadline := stageDeadline(); userDeadline > 0 {
-		l.Deadline = userDeadline
-	}
 	runCtx, cancel := context.WithTimeout(ctx, l.Deadline)
 	defer cancel()
 	runCtx = metrics.WithStage(runCtx, stage)
@@ -314,13 +320,4 @@ func Usage(msg *schema.Message) (int, int) {
 		return 0, 0
 	}
 	return msg.ResponseMeta.Usage.PromptTokens, msg.ResponseMeta.Usage.CompletionTokens
-}
-
-func stageDeadline() time.Duration {
-	if v := os.Getenv("LLM_STAGE_DEADLINE"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			return d
-		}
-	}
-	return 0
 }

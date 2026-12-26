@@ -25,9 +25,9 @@ func Env(name, def string) string {
 	}
 	return def
 }
-func Run(role string, start func(context.Context, *bus.Bus, func(func(context.Context) bool)) error) {
+func Run(role, logLevel string, start func(context.Context, *bus.Bus, func(func(context.Context) bool)) error) {
 	var level slog.Level
-	if level.UnmarshalText([]byte(Env("LOG_LEVEL", "info"))) != nil {
+	if logLevel == "" || level.UnmarshalText([]byte(logLevel)) != nil {
 		level = slog.LevelInfo
 	}
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level})).With("role", role, "version", Version))

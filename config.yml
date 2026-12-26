@@ -1,0 +1,38 @@
+# Application configuration. Deployment endpoints and secrets stay in .env:
+# DATABASE_URL, NATS_URL, NATS_*_USER/PASSWORD, TELEGRAM_BOT_TOKEN, LLM_API_KEY.
+telegram:
+  admin_user_id: 193600001
+  game_chat_id: -1001936000001
+  base_url: https://api.telegram.org
+  reactions: false
+
+game:
+  timezone: Europe/Moscow
+  scenario_path: /data/scenario.json
+
+schedule:
+  cycles: ["11:00", "19:00"]
+  step: 5m
+  window: 15m
+  topic_buffer_ttl: 48h
+
+llm:
+  base_url: https://api.openai.com/v1
+  model: gpt-4o-mini
+  timeout: 240s
+  # empty | low | medium | high (provider-dependent; leave empty if rejected)
+  reasoning_effort: ""
+  # optional fallback tariff in USD per 1M tokens when usage.cost is absent
+  cost_input_per_1m: 0
+  cost_output_per_1m: 0
+  stage_deadlines:
+    extract: 60s
+    npc_plan: 90s
+    npc_select: 30s
+    npc_write: 45s
+    battle: 180s
+    answer: 60s
+    review: 90s
+
+logging:
+  level: info

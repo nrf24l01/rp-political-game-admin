@@ -2,28 +2,42 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"time"
 
 	"github.com/nrf24l01/rp-political-game-admin/internal/app"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
+	"github.com/nrf24l01/rp-political-game-admin/internal/config"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/provider"
+	"github.com/nrf24l01/rp-political-game-admin/internal/engine/runtime"
+	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 )
 
-func main() { app.Run("engine", run) }
+func main() {
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid_config")
+		os.Exit(1)
+	}
+	app.Run("engine", cfg.Logging.Level, func(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)) error {
+		return run(ctx, b, ready, cfg)
+	})
+}
 
-func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool)) error {
-	timeout, err := time.ParseDuration(app.Env("LLM_TIMEOUT", "240s"))
-	if err != nil || timeout <= 0 {
+func run(ctx context.Context, b *bus.Bus, ready func(func(context.Context) bool), cfg config.File) error {
+	timeout := cfg.LLM.Timeout.Std()
+	if timeout <= 0 {
 		timeout = 240 * time.Second
 	}
-	model, err := provider.New(
-		app.Env("LLM_BASE_URL", "https://api.openai.com/v1"),
-		os.Getenv("LLM_API_KEY"),
-		app.Env("LLM_MODEL", "gpt-4o-mini"),
-		timeout,
-	)
+	metrics.SetCostTariffs(cfg.LLM.CostInputPer1M, cfg.LLM.CostOutputPer1M)
+	deadlines := make(map[string]time.Duration, len(cfg.LLM.StageDeadlines))
+	for stage, d := range cfg.LLM.StageDeadlines {
+		deadlines[stage] = d.Std()
+	}
+	runtime.ConfigureDeadlines(deadlines)
+	model, err := provider.NewConfigured(cfg.LLM.BaseURL, os.Getenv("LLM_API_KEY"), cfg.LLM.Model, timeout, cfg.LLM.ReasoningEffort)
 	if err != nil {
 		return err
 	}

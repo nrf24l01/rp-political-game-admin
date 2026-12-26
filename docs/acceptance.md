@@ -51,7 +51,7 @@
 
 ## Живая проверка на модели (внешний ключ)
 
-`make live` с `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` (и при необходимости `LLM_REASONING_EFFORT=low`, `LLM_TIMEOUT=240s`) запускает:
+`make live` с `LLM_API_KEY` в окружении и настройками `llm` в `config.yml` (endpoint, model, timeout, reasoning_effort, stage_deadlines) запускает:
 
 - `TestProviderToolCalling` — реальный вызов инструмента через Eino `WithTools`;
 - `TestStages` — все 7 промптов (`extract`, `answer`, `npc_plan`, `npc_select`, `npc_write`, `review`, `battle`) со схемами и предметной валидацией;
