@@ -22,3 +22,11 @@ coverage.out
 
 # Original task source materials, not part of the delivered tree
 1936-agent/
+
+# Web UI dependency tree and TS build artefacts
+web/node_modules/
+web/*.tsbuildinfo
+
+# Built web UI: embedded via go:embed, rebuilt by make web-build.
+internal/web/static/dist/*
+!internal/web/static/dist/.gitkeep

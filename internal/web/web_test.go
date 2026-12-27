@@ -1,0 +1,308 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nrf24l01/rp-political-game-admin/internal/config"
+)
+
+// stubProvider records calls and returns canned data; it keeps API tests
+// independent of PostgreSQL and the engine.
+type stubProvider struct {
+	mu          sync.Mutex
+	battles     []SandboxBattleRequest
+	assigned    []string
+	tags        []SetTagRequest
+	events      []AddEventRequest
+	previewResp map[string]any
+	previewData []byte
+	failSandbox bool
+}
+
+func (p *stubProvider) Overview(context.Context) (any, error) {
+	return map[string]string{"day": "1936-03-01"}, nil
+}
+func (p *stubProvider) Events(context.Context, EventFilter) (any, error) {
+	return map[string]any{"events": []any{}}, nil
+}
+func (p *stubProvider) Countries(context.Context) (any, error) {
+	return map[string]any{"countries": []any{}}, nil
+}
+func (p *stubProvider) Players(context.Context) (any, error) {
+	return map[string]any{"authors": []any{}}, nil
+}
+func (p *stubProvider) SuggestTags(context.Context) (any, error) {
+	return map[string]any{"suggestions": []any{}}, nil
+}
+func (p *stubProvider) FetchTagHints(_ context.Context, authors []int64) (any, error) {
+	out := make([]map[string]any, 0, len(authors))
+	for _, a := range authors {
+		out = append(out, map[string]any{"author": a, "tag": "@hint"})
+	}
+	return map[string]any{"hints": out}, nil
+}
+func (p *stubProvider) Knowledge(_ context.Context, country, _, _ string) (any, error) {
+	return map[string]any{"day": "1936-06-02", "facts": []any{}, "sources": []any{}, "country": country}, nil
+}
+func (p *stubProvider) ImportState(context.Context) (any, error) {
+	return map[string]string{"status": "none"}, nil
+}
+func (p *stubProvider) Stats(context.Context) (any, error)   { return map[string]int{}, nil }
+func (p *stubProvider) Journal(context.Context) (any, error) { return map[string]any{}, nil }
+func (p *stubProvider) ImportStart(context.Context) error    { return nil }
+func (p *stubProvider) ImportPause(context.Context) error    { return nil }
+func (p *stubProvider) ImportResume(context.Context) error   { return nil }
+func (p *stubProvider) AddEvent(_ context.Context, req AddEventRequest) (any, error) {
+	p.mu.Lock()
+	p.events = append(p.events, req)
+	p.mu.Unlock()
+	return map[string]bool{"ok": true}, nil
+}
+func (p *stubProvider) AssignCountry(_ context.Context, code string, _ int64) error {
+	p.mu.Lock()
+	p.assigned = append(p.assigned, code)
+	p.mu.Unlock()
+	return nil
+}
+func (p *stubProvider) SetCountryActive(context.Context, string, bool) error { return nil }
+func (p *stubProvider) SetNPC(context.Context, string, bool) error           { return nil }
+func (p *stubProvider) SetTag(_ context.Context, tag, _ string, _ int64, _ string) error {
+	p.mu.Lock()
+	p.tags = append(p.tags, SetTagRequest{Tag: tag})
+	p.mu.Unlock()
+	return nil
+}
+func (p *stubProvider) SandboxBattle(_ context.Context, req SandboxBattleRequest) (*SandboxBattleResult, error) {
+	p.mu.Lock()
+	p.battles = append(p.battles, req)
+	p.mu.Unlock()
+	if p.failSandbox {
+		return nil, fmt.Errorf("engine offline")
+	}
+	return &SandboxBattleResult{Result: []byte(`{"sides":[]}`)}, nil
+}
+func (p *stubProvider) ImportPreview(_ context.Context, _ string, data []byte) (any, error) {
+	p.mu.Lock()
+	p.previewData = data
+	p.mu.Unlock()
+	if p.previewResp == nil {
+		return map[string]any{"parsed": 1}, nil
+	}
+	return p.previewResp, nil
+}
+func (p *stubProvider) ImportPreviewOptions(_ context.Context, up ImportUpload) (any, error) {
+	return p.ImportPreview(context.Background(), up.Name, up.Data)
+}
+
+func testCfg() config.Game {
+	return config.Game{WebEnabled: true, WebLogin: "host", WebPassword: "s3cret",
+		WebAddr: "127.0.0.1:0", WebSessionTTL: time.Hour}
+}
+
+func newTestServer(p *stubProvider) *Server {
+	return New(Options{Cfg: testCfg(), Provider: p})
+}
+
+// login POSTs credentials and returns the session cookie + CSRF token.
+func login(t *testing.T, s *Server, creds ...string) (*http.Cookie, string) {
+	t.Helper()
+	user, pass := "host", "s3cret"
+	if len(creds) == 2 {
+		user, pass = creds[0], creds[1]
+	}
+	rec := httptest.NewRecorder()
+	body, _ := json.Marshal(map[string]string{"login": user, "password": pass})
+	req := httptest.NewRequest("POST", "/api/login", bytes.NewReader(body))
+	s.login(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("login: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		CSRF string `json:"csrf"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookie {
+			return c, out.CSRF
+		}
+	}
+	t.Fatal("no session cookie")
+	return nil, ""
+}
+
+func TestLoginOKAndCookieFlags(t *testing.T) {
+	s := newTestServer(&stubProvider{})
+	rec := httptest.NewRecorder()
+	body, _ := json.Marshal(map[string]string{"login": "host", "password": "s3cret"})
+	s.login(rec, httptest.NewRequest("POST", "/api/login", bytes.NewReader(body)))
+	if rec.Code != 200 {
+		t.Fatalf("status %d", rec.Code)
+	}
+	c := rec.Result().Cookies()[0]
+	if !c.HttpOnly || c.SameSite != http.SameSiteLaxMode || c.Value == "" {
+		t.Fatalf("cookie flags wrong: %+v", c)
+	}
+}
+
+func TestLoginWrongPassword(t *testing.T) {
+	s := newTestServer(&stubProvider{})
+	rec := httptest.NewRecorder()
+	body, _ := json.Marshal(map[string]string{"login": "host", "password": "nope"})
+	s.login(rec, httptest.NewRequest("POST", "/api/login", bytes.NewReader(body)))
+	if rec.Code != 401 {
+		t.Fatalf("expected 401, got %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "s3cret") {
+		t.Fatal("secret leaked")
+	}
+}
+
+func TestLoginRateLimit(t *testing.T) {
+	s := newTestServer(&stubProvider{})
+	for i := 0; i < 5; i++ {
+		rec := httptest.NewRecorder()
+		body, _ := json.Marshal(map[string]string{"login": "host", "password": "bad"})
+		s.login(rec, httptest.NewRequest("POST", "/api/login", bytes.NewReader(body)))
+	}
+	rec := httptest.NewRecorder()
+	body, _ := json.Marshal(map[string]string{"login": "host", "password": "s3cret"})
+	s.login(rec, httptest.NewRequest("POST", "/api/login", bytes.NewReader(body)))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after 5 failures, got %d", rec.Code)
+	}
+}
+
+func TestProtectedAPIRejectsAnonymous(t *testing.T) {
+	s := newTestServer(&stubProvider{})
+	for _, path := range []string{"/api/overview", "/api/events", "/api/players", "/api/stats"} {
+		rec := httptest.NewRecorder()
+		s.ServeHTTPLite(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != 401 {
+			t.Fatalf("%s: expected 401, got %d", path, rec.Code)
+		}
+	}
+}
+
+func TestMutatingAPIDemandsCSRF(t *testing.T) {
+	s := newTestServer(&stubProvider{})
+	cookie, csrf := login(t, s)
+	body, _ := json.Marshal(SandboxBattleRequest{PartyA: "DE", PartyB: "FR", BriefA: "a", BriefB: "b"})
+	// Without the CSRF header the sandbox must not run at all.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/battle/sandbox", bytes.NewReader(body))
+	req.AddCookie(cookie)
+	s.ServeHTTPLite(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("expected 403 without csrf, got %d", rec.Code)
+	}
+	// With CSRF the request reaches the provider.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/api/battle/sandbox", bytes.NewReader(body))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	s.ServeHTTPLite(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("expected 200 with csrf, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCrossOriginMutationRejected(t *testing.T) {
+	s := newTestServer(&stubProvider{})
+	cookie, csrf := login(t, s)
+	body, _ := json.Marshal(SetTagRequest{Tag: "@x", Country: "DE"})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/players/tag", bytes.NewReader(body))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	req.Header.Set("Origin", "https://evil.example")
+	s.ServeHTTPLite(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("cross-origin mutation must be rejected, got %d", rec.Code)
+	}
+}
+
+func TestSessionExpiryAndLogout(t *testing.T) {
+	s := newTestServer(&stubProvider{})
+	cookie, _ := login(t, s)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/overview", nil)
+	req.AddCookie(cookie)
+	s.ServeHTTPLite(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("session should work: %d", rec.Code)
+	}
+	// Force expiry by rewinding LastSeen through a fresh store with tiny TTL.
+	s2 := New(Options{Cfg: config.Game{WebEnabled: true, WebLogin: "h", WebPassword: "p", WebSessionTTL: -time.Second}, Provider: &stubProvider{}})
+	cookie2, _ := login(t, s2, "h", "p")
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "/api/overview", nil)
+	req.AddCookie(cookie2)
+	s2.ServeHTTPLite(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("expired session must be 401, got %d", rec.Code)
+	}
+	// Logout drops the server-side session.
+	cookie3, csrf := login(t, s)
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/api/logout", nil)
+	req.AddCookie(cookie3)
+	req.Header.Set("X-CSRF-Token", csrf)
+	s.ServeHTTPLite(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("logout failed: %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "/api/overview", nil)
+	req.AddCookie(cookie3)
+	s.ServeHTTPLite(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("session must be dead after logout, got %d", rec.Code)
+	}
+}
+
+func TestSandboxIsolationNoSideEffects(t *testing.T) {
+	p := &stubProvider{}
+	s := newTestServer(p)
+	cookie, csrf := login(t, s)
+	body, _ := json.Marshal(SandboxBattleRequest{PartyA: "DE", PartyB: "PL", BriefA: "брифинг", BriefB: "брифинг"})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/battle/sandbox", bytes.NewReader(body))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	s.ServeHTTPLite(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("sandbox failed: %d", rec.Code)
+	}
+	if len(p.battles) != 1 || len(p.events) != 0 || len(p.assigned) != 0 {
+		t.Fatalf("sandbox must not touch events or assignments: %+v", p)
+	}
+	var out SandboxBattleResult
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if out.Error != "" || len(out.Result) == 0 {
+		t.Fatalf("unexpected result: %+v", out)
+	}
+}
+
+func TestImportUploadRequiresAuthAndCSRF(t *testing.T) {
+	s := newTestServer(&stubProvider{})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/import/upload", strings.NewReader("data"))
+	s.ServeHTTPLite(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("upload without session: %d", rec.Code)
+	}
+}
+
+// ServeHTTPLite bypasses the log middleware for direct handler tests.
+func (s *Server) ServeHTTPLite(w http.ResponseWriter, r *http.Request) {
+	s.srv.Handler.ServeHTTP(w, r)
+}

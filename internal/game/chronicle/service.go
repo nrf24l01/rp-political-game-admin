@@ -44,6 +44,7 @@ type Post struct {
 	Body, Origin, Country, Day string
 	Sent, Edited               time.Time
 	Void                       bool
+	SenderTag                  string
 }
 type Projection struct {
 	World   domain.World
@@ -227,7 +228,7 @@ func (s *Service) AppendPost(ctx context.Context, tx pgx.Tx, p Post) error {
 	if !p.Edited.IsZero() {
 		edit = &p.Edited
 	}
-	if err := s.Repo.InsertRevision(ctx, tx, p.ID, rev+1, head, p.Sent, edit, p.Day, p.User, p.Origin, p.Body, p.Void, p.Country, p.Update); err != nil {
+	if err := s.Repo.InsertRevisionTagged(ctx, tx, p.ID, rev+1, head, p.Sent, edit, p.Day, p.User, p.Origin, p.Body, p.Void, p.Country, p.Update, p.SenderTag); err != nil {
 		return err
 	}
 	event := "new"
@@ -294,8 +295,16 @@ func (s *Service) Rebuild(ctx context.Context, tx pgx.Tx, head int64) error {
 }
 func (s *Service) Source(ctx context.Context, tx pgx.Tx, m jobs.Meta) (domain.Source, error) {
 	src := domain.Source{ID: ref(m.Msg, m.Rev), Date: m.Day}
-	body, country, err := s.Repo.SourceText(ctx, tx, m.Msg, m.Rev)
-	src.Text, src.Country = body, country
+	body, country, author, tag, err := s.Repo.SourceText(ctx, tx, m.Msg, m.Rev)
+	src.Text, src.Country, src.Author, src.AuthorTag = body, country, author, tag
+	// No historical tag: attach the current getChatMember hint as a clearly
+	// separate current value. The stored record stays empty and author_tag is
+	// never overwritten by it.
+	if tag == "" && author > 0 {
+		if hint, herr := s.Repo.TagHint(ctx, tx, author); herr == nil && hint != "" {
+			src.CurrentTagHint = hint
+		}
+	}
 	return src, err
 }
 func (s *Service) preparePost(ctx context.Context, tx pgx.Tx, r *jobs.Run, p *pb.PublicPost) error {

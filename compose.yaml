@@ -60,14 +60,19 @@ services:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
 
   game:
-    image: ${GAME_IMAGE:-ghcr.io/nrf24l01/rp-political-game-admin/game@sha256:71f0f197c23ca453f9a73b7de5f7775cfe98d0f0f98a85b342d2acd18012f4e8} # release e666da07d35ab45de59c01a0aff0719d678d0b9f
+    image: ${GAME_IMAGE:-ghcr.io/nrf24l01/rp-political-game-admin/game:latest}
     restart: unless-stopped
     stop_grace_period: 35s
     networks: [database, bus, providers]
     depends_on:
       postgres: {condition: service_healthy}
       nats: {condition: service_healthy}
+    # Веб-панель ведущего: слушается только на loopback хоста. Порт наружу
+    # других интерфейсов не публикуется; /metrics остаётся внутри контейнера.
+    ports:
+      - "127.0.0.1:8080:8080"
     environment:
+      WEB_ADDR: 0.0.0.0:8080
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:-game}
@@ -97,7 +102,7 @@ services:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/ready"]
 
   engine:
-    image: ${ENGINE_IMAGE:-ghcr.io/nrf24l01/rp-political-game-admin/engine@sha256:780027779b2dac299d418a87abbb763eb9055003b4e7091af09f16498f4b83ba} # release e666da07d35ab45de59c01a0aff0719d678d0b9f
+    image: ${ENGINE_IMAGE:-ghcr.io/nrf24l01/rp-political-game-admin/engine:latest}
     restart: unless-stopped
     stop_grace_period: 35s
     networks: [bus, providers]

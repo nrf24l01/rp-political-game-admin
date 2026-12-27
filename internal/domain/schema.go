@@ -111,6 +111,18 @@ type Source struct {
 	Text    string `json:"text"`
 	Date    string `json:"date,omitempty"`
 	Country string `json:"country,omitempty"`
+	// Author is the Telegram user id of the author, when known.
+	Author int64 `json:"author,omitempty"`
+	// AuthorTag is the historical Telegram tag as known at the event moment
+	// (Message.sender_tag of the post). It travels into the model context
+	// with the message but never grants permissions on its own. It stays
+	// empty when Telegram did not send one; the current getChatMember hint
+	// never lands here.
+	AuthorTag string `json:"author_tag,omitempty"`
+	// CurrentTagHint is the actual current tag from getChatMember, attached
+	// only when no historical sender_tag is stored. It is explicitly a
+	// current value and must not be presented as history to the model.
+	CurrentTagHint string `json:"current_tag_hint,omitempty"`
 }
 type Extraction struct {
 	Effects    []Effect `json:"effects"`

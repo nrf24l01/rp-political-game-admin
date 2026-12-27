@@ -79,5 +79,6 @@ func run(ctx context.Context, l *app.Lifecycle, cfg config.Engine) error {
 		}
 		return nil
 	})
-	return engine.Run(ctx, l.Bus, (&engine.Service{Model: model, Bus: l.Bus, Config: limits}).Workflow)
+	svc := &engine.Service{Model: model, Bus: l.Bus, Config: limits}
+	return engine.RunSandbox(ctx, l.Bus, svc)
 }

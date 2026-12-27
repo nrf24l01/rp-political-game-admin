@@ -96,9 +96,15 @@ func (r *Repo) HasLaterPost(ctx context.Context, tx pgx.Tx, day string, sent tim
 }
 
 func (r *Repo) InsertRevision(ctx context.Context, tx pgx.Tx, msg, rev, seq int64, sent time.Time, edited *time.Time, day string, author int64, origin, body string, voided bool, country string, updateID int64) error {
-	_, err := tx.Exec(ctx, `insert into pub_revision(game_id,msg_id,rev,seq,posted_at,edited_at,game_day,author_id,origin,body,voided,country,update_id)
-		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,nullif($11,''),$12)`,
-		msg, rev, seq, sent, edited, day, author, origin, body, voided, country, updateID)
+	return r.InsertRevisionTagged(ctx, tx, msg, rev, seq, sent, edited, day, author, origin, body, voided, country, updateID, "")
+}
+
+// InsertRevisionTagged also stores the historical sender tag as it was known
+// at the moment of the event; legacy callers keep the plain signature.
+func (r *Repo) InsertRevisionTagged(ctx context.Context, tx pgx.Tx, msg, rev, seq int64, sent time.Time, edited *time.Time, day string, author int64, origin, body string, voided bool, country string, updateID int64, tag string) error {
+	_, err := tx.Exec(ctx, `insert into pub_revision(game_id,msg_id,rev,seq,posted_at,edited_at,game_day,author_id,origin,body,voided,country,update_id,sender_tag)
+		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,nullif($11,''),$12,$13)`,
+		msg, rev, seq, sent, edited, day, author, origin, body, voided, country, updateID, tag)
 	return err
 }
 
@@ -144,9 +150,11 @@ func (r *Repo) ActivePostsInOrder(ctx context.Context, tx pgx.Tx) ([]PostRef, er
 	})
 }
 
-func (r *Repo) SourceText(ctx context.Context, tx pgx.Tx, msg, rev int64) (body, country string, err error) {
-	err = tx.QueryRow(ctx, `select body,coalesce(country,'') from pub_revision where game_id=1 and msg_id=$1 and rev=$2 and not voided`, msg, rev).
-		Scan(&body, &country)
+// SourceText returns the stored body, country, author id and the historical
+// sender tag of one revision.
+func (r *Repo) SourceText(ctx context.Context, tx pgx.Tx, msg, rev int64) (body, country string, author int64, tag string, err error) {
+	err = tx.QueryRow(ctx, `select body,coalesce(country,''),author_id,sender_tag from pub_revision where game_id=1 and msg_id=$1 and rev=$2 and not voided`, msg, rev).
+		Scan(&body, &country, &author, &tag)
 	return
 }
 

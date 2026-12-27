@@ -15,6 +15,7 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 	"github.com/nrf24l01/rp-political-game-admin/internal/postgres"
 	client "github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
+	"github.com/nrf24l01/rp-political-game-admin/internal/web"
 )
 
 func main() {
@@ -167,6 +168,18 @@ func run(ctx context.Context, l *app.Lifecycle, cfg config.Game) error {
 		})
 	}()
 	go background(ctx, g)
+
+	// The admin web panel: optional, loopback-only, session-authenticated.
+	// Without credentials in config.yml the panel stays off entirely.
+	if cfg.WebEnabled {
+		g.WebHub = web.NewHub()
+		srv := web.New(web.Options{Cfg: cfg, Provider: g})
+		go func() { errs <- srv.ListenAndServe(ctx, cfg.WebAddr) }()
+		go g.RunWebImportLoop(ctx)
+		slog.Info("web_started", "addr", cfg.WebAddr)
+	} else {
+		slog.Info("web_disabled", "reason", "web.login or web.password missing in config.yml")
+	}
 
 	select {
 	case <-ctx.Done():

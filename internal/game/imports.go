@@ -26,6 +26,7 @@ type importItem = administration.Item
 var (
 	ErrConflict      = administration.ErrConflict
 	ErrImportChanged = errors.New("import_changed")
+	errImportInvalid = errors.New("invalid_import")
 )
 
 type importFile struct {
@@ -97,7 +98,7 @@ func (g *Game) importCommit(ctx context.Context, tx pgx.Tx, user int64, f *impor
 	})
 }
 
-func (g *Game) ImportPreview(ctx context.Context) (fresh, duplicate int, hash string, err error) {
+func (g *Game) ImportPreviewCmd(ctx context.Context) (fresh, duplicate int, hash string, err error) {
 	f, err := g.readImport()
 	if err != nil {
 		return 0, 0, "", err
@@ -113,7 +114,7 @@ func (g *Game) ImportPreview(ctx context.Context) (fresh, duplicate int, hash st
 	return fresh, duplicate, f.Hash, err
 }
 
-func (g *Game) ImportCommit(ctx context.Context, hash string) (int, error) {
+func (g *Game) ImportCommitCmd(ctx context.Context, hash string) (int, error) {
 	f, err := g.readImport()
 	if err != nil {
 		return 0, err

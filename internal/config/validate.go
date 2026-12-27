@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -25,6 +26,13 @@ type Game struct {
 	Reactions     bool
 	NPCCountries  []string
 	BotHTTPActive bool
+
+	// Web UI settings. WebEnabled is true only with both credentials.
+	WebEnabled    bool
+	WebLogin      string
+	WebPassword   Secret
+	WebAddr       string
+	WebSessionTTL time.Duration
 }
 
 // ForGame validates only the settings the game process needs. A missing LLM key
@@ -68,10 +76,82 @@ func ForGame(f *File) (Game, error) {
 		Scenario: f.Game.ScenarioPath, BaseURL: f.Telegram.BaseURL, LogLevel: f.Logging.Level,
 		Reactions: f.Telegram.Reactions,
 	}
+	w, err := webSettings(f)
+	if err != nil {
+		return c, err
+	}
+	c.WebEnabled, c.WebLogin, c.WebPassword, c.WebAddr, c.WebSessionTTL =
+		w.enabled, w.login, w.password, w.addr, w.ttl
 	if f.NPC.Countries != nil {
 		c.NPCCountries = append([]string{}, f.NPC.Countries...)
 	}
 	return c, nil
+}
+
+// webSettings validates the optional web UI section and applies defaults.
+// The UI is enabled only when both login and password are present, so an
+// operator can never expose the panel with an empty password by accident.
+func webSettings(f *File) (struct {
+	enabled  bool
+	login    string
+	password Secret
+	addr     string
+	ttl      time.Duration
+}, error) {
+	w := f.Web
+	if w.Login == "" && w.Password == "" {
+		return struct {
+			enabled  bool
+			login    string
+			password Secret
+			addr     string
+			ttl      time.Duration
+		}{}, nil
+	}
+	if w.Login == "" || w.Password == "" {
+		return struct {
+			enabled  bool
+			login    string
+			password Secret
+			addr     string
+			ttl      time.Duration
+		}{}, &Error{Code: "config.invalid", Field: "web.login/web.password",
+			Hint: "web UI requires both login and password; remove the section to disable it"}
+	}
+	addr := strings.TrimSpace(w.Addr)
+	if addr == "" {
+		addr = "127.0.0.1:8080"
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host == "" || port == "" {
+		return struct {
+			enabled  bool
+			login    string
+			password Secret
+			addr     string
+			ttl      time.Duration
+		}{}, &Error{Code: "config.invalid", Field: "web.addr", Hint: "use host:port, e.g. 127.0.0.1:8080"}
+	}
+	ttl := w.SessionTTL.Std()
+	if ttl == 0 {
+		ttl = 12 * time.Hour
+	}
+	if ttl < time.Minute || ttl > 7*24*time.Hour {
+		return struct {
+			enabled  bool
+			login    string
+			password Secret
+			addr     string
+			ttl      time.Duration
+		}{}, &Error{Code: "config.invalid", Field: "web.session_ttl", Hint: "between 1m and 7d"}
+	}
+	return struct {
+		enabled  bool
+		login    string
+		password Secret
+		addr     string
+		ttl      time.Duration
+	}{true, w.Login, w.Password, addr, ttl}, nil
 }
 
 // LLMSettings is the model configuration the engine needs.

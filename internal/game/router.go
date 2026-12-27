@@ -166,7 +166,7 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, imp *imp
 			origin = "admin"
 		}
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "events", "", "public_post")
-		return g.appendPost(ctx, tx, Post{ID: m.ID, User: m.User, Update: u.ID, Body: m.Text, Origin: origin, Sent: m.Sent, Edited: m.Edited})
+		return g.appendPost(ctx, tx, Post{ID: m.ID, User: m.User, Update: u.ID, Body: m.Text, Origin: origin, Sent: m.Sent, Edited: m.Edited, SenderTag: m.Tag})
 	}
 	if m.Thread <= 0 {
 		return nil

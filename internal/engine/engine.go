@@ -34,3 +34,16 @@ var (
 func Run(ctx context.Context, b *bus.Bus, work Workflow) error {
 	return worker.Run(ctx, b, work)
 }
+
+// RunSandbox registers the direct request/reply subjects used by the web
+// admin UI (isolated test battles, tag suggestions), then consumes jobs.
+// Sandbox traffic never enters JetStream and is answered only in replies.
+func RunSandbox(ctx context.Context, b *bus.Bus, svc *Service) error {
+	if _, err := svc.SubscribeBattle(); err != nil {
+		return err
+	}
+	if _, err := svc.SubscribeTags(); err != nil {
+		return err
+	}
+	return worker.Run(ctx, b, svc.Workflow)
+}

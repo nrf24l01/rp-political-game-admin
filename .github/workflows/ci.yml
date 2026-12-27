@@ -1,11 +1,9 @@
-name: CI, candidate images and promotion
+name: Verify and publish to GHCR
 
 on:
   push:
     branches: [main]
     paths-ignore:
-      - compose.yaml
-      - release.txt
       - docs/**
       - "**/*.md"
   pull_request:
@@ -14,13 +12,10 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
-
-env:
-  REPO: ${{ github.repository }}
 
 jobs:
   verify:
@@ -39,13 +34,14 @@ jobs:
           go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.9
           go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.32.0
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-      - name: Build
+      - uses: oven-sh/setup-bun@v2
+      - name: Build (web UI, game, engine)
         run: make build
       - name: Full gate
         run: make verify
 
   publish:
-    name: Publish candidate pair by commit SHA
+    name: Build, smoke-test and push game and engine
     needs: verify
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -55,90 +51,47 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build both targets and push immutable tags
-        env:
-          REPO_LC: ${{ github.repository }}
-        run: |
-          repo=$(echo "$REPO_LC" | tr '[:upper:]' '[:lower:]')
-          for target in game engine; do
-            docker build -f deploy/Dockerfile --target "$target" \
-              --build-arg VERSION="${GITHUB_SHA}" \
-              --cache-from "type=gha,scope=$target" --cache-to "type=gha,mode=max,scope=$target" \
-              -t "ghcr.io/$repo/$target:${GITHUB_SHA}" .
-            docker push "ghcr.io/$repo/$target:${GITHUB_SHA}"
-          done
-
-  smoke:
-    name: Smoke the published pair
-    needs: publish
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: read
-    steps:
-      - uses: actions/checkout@v6
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: true
-      - name: Run one-compose smoke on the published pair
-        env:
-          REPO_LC: ${{ github.repository }}
+      - name: Set image references
         run: |
-          repo=$(echo "$REPO_LC" | tr '[:upper:]' '[:lower:]')
-          export GAME_IMAGE="ghcr.io/$repo/game:${GITHUB_SHA}"
-          export ENGINE_IMAGE="ghcr.io/$repo/engine:${GITHUB_SHA}"
-          export SMOKE_USE_ENV_IMAGES=1
-          docker pull "$GAME_IMAGE"
-          docker pull "$ENGINE_IMAGE"
-          sh tests/smoke/run.sh
-
-  release:
-    name: Pin verified pair by digest in a release PR
-    needs: smoke
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-      packages: read
-    steps:
-      - uses: actions/checkout@v6
+          echo "GAME_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}/game:$GITHUB_SHA" >> "$GITHUB_ENV"
+          echo "ENGINE_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}/engine:$GITHUB_SHA" >> "$GITHUB_ENV"
+      - uses: docker/build-push-action@v7
         with:
-          ref: main
-          fetch-depth: 0
-      - uses: docker/setup-buildx-action@v4
+          context: .
+          file: deploy/Dockerfile
+          target: game
+          build-args: VERSION=${{ github.sha }}
+          tags: ${{ env.GAME_IMAGE }}
+          load: true
+          cache-from: type=gha,scope=game
+          cache-to: type=gha,mode=max,scope=game
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: engine
+          build-args: VERSION=${{ github.sha }}
+          tags: ${{ env.ENGINE_IMAGE }}
+          load: true
+          cache-from: type=gha,scope=engine
+          cache-to: type=gha,mode=max,scope=engine
+      - name: Smoke-test both local images
+        run: SMOKE_USE_ENV_IMAGES=1 sh tests/smoke/run.sh
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Pin both digests and open the release PR
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO_LC: ${{ github.repository }}
+      - name: Push tested images by commit and latest
         run: |
-          repo=$(echo "$REPO_LC" | tr '[:upper:]' '[:lower:]')
-          game="ghcr.io/$repo/game:${GITHUB_SHA}"
-          engine="ghcr.io/$repo/engine:${GITHUB_SHA}"
-          sh deploy/pin-release.sh "$game" "$engine" "$GITHUB_SHA"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          branch="release/${GITHUB_SHA}"
-          git checkout -b "$branch"
-          git add compose.yaml release.txt
-          git commit -m "release: pin verified image pair ${GITHUB_SHA}"
-          git push origin "$branch"
-          gh pr create --base main --head "$branch" \
-            --title "release: pin verified pair ${GITHUB_SHA}" \
-            --body "Pins the game and engine images that passed verify and smoke by OCI digest. Merging changes only image references; it does not build a new pair."
+          docker push "$GAME_IMAGE"
+          docker push "$ENGINE_IMAGE"
+          for image in "$GAME_IMAGE" "$ENGINE_IMAGE"; do
+            latest="${image%:*}:latest"
+            docker tag "$image" "$latest"
+            docker push "$latest"
+          done

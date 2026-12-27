@@ -12,6 +12,9 @@ type Messenger interface {
 	Send(context.Context, telegram.Out) (telegram.Message, error)
 	React(context.Context, int64, int64, string) error
 	Ack(context.Context, string) error
+	// GetChatMember returns the current membership of one user. Optional:
+	// the web tag hints degrade gracefully when the transport lacks it.
+	GetChatMember(context.Context, int64, int64) (telegram.ChatMember, error)
 }
 
 type senderAdapter struct{ m Messenger }

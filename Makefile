@@ -6,11 +6,12 @@ LOCAL_TAG ?= local-$(VERSION)
 GO_LDFLAGS := -s -w -X github.com/nrf24l01/rp-political-game-admin/internal/app.Version=$(VERSION)
 GOFILES := cmd contracts internal
 
-.PHONY: help build images dev dev-stop generate check-generated test lint integration e2e upgrade verify docker-verify smoke live metrics
+.PHONY: help build web-install web-build images dev dev-stop generate check-generated test lint integration e2e upgrade verify docker-verify smoke live metrics
 
 help:
 	@printf '%s\n' \
-		'make build           compile game and engine into bin/' \
+		'make build           build the web UI (Bun) and compile game and engine into bin/' \
+		'make web-build       build the Vue admin UI with Bun into internal/web/static/dist' \
 		'make images          build both local Docker targets' \
 		'make dev             run an isolated local stand (config.dev.yml)' \
 		'make dev-stop        stop only that stand' \
@@ -27,7 +28,16 @@ help:
 		'make live            explicit manual model run (needs a key)' \
 		'make metrics         both /metrics from inside the containers'
 
-build:
+web-install:
+	cd web && bun install
+
+# Frontend build: Bun only (no Vite/npm). Output goes to
+# internal/web/static/dist for go:embed; .gitkeep keeps the embed valid
+# before the first build.
+web-build: web-install
+	cd web && bun check ./src && bun run build
+
+build: web-build
 	CGO_ENABLED=0 go build -trimpath -ldflags="$(GO_LDFLAGS)" -o bin/ ./cmd/...
 
 images:

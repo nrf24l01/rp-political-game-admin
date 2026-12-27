@@ -1,0 +1,16 @@
+{
+  "name": "rp1936-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun run build.ts",
+    "dev": "bun run dev.ts"
+  },
+  "dependencies": {
+    "vue": "^3.5.13",
+    "vue-router": "^4.5"
+  },
+  "devDependencies": {
+    "@vue/compiler-sfc": "^3.5"
+  }
+}

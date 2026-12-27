@@ -81,6 +81,10 @@ func sideInput(items []domain.Source) map[string]any {
 			b.WriteString("\n\n")
 		}
 		b.WriteString(s.Text)
+		// The historical tag rides with the message into the context.
+		if s.AuthorTag != "" {
+			fmt.Fprintf(&b, " (автор: %s)", s.AuthorTag)
+		}
 		ids = append(ids, s.ID)
 	}
 	return map[string]any{"id": strings.Join(ids, ","), "refs": ids, "text": b.String()}

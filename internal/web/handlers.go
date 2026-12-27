@@ -1,0 +1,422 @@
+package web
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// DTOs shared by the HTTP layer and the frontend.
+
+// ImportUpload is an uploaded result.json with optional manual boundaries
+// (an id or t.me link) and hand-selected message ids for unreliable topics.
+type ImportUpload struct {
+	Name       string
+	Data       []byte
+	Boundaries string
+	Selected   []int64
+}
+
+// EventFilter is the overview query: country, free text search and date
+// bounds. All filtering happens in SQL over stored revisions; no model call.
+type EventFilter struct {
+	Country string `json:"country"`
+	Query   string `json:"query"`
+	From    string `json:"from"`
+	To      string `json:"to"`
+	Limit   int    `json:"limit"`
+}
+
+// AddEventRequest is a manual host correction: an event with a source.
+type AddEventRequest struct {
+	Country string `json:"country"`
+	Day     string `json:"day"`
+	Text    string `json:"text"`
+	Source  string `json:"source"`
+}
+
+// SetTagRequest binds a Telegram tag to a country/player manually.
+type SetTagRequest struct {
+	Tag     string `json:"tag"`
+	Country string `json:"country"`
+	Player  int64  `json:"player"`
+}
+
+// SandboxBattleRequest carries hand-entered briefs; nothing here is read from
+// Telegram or written back to game storage.
+type SandboxBattleRequest struct {
+	PartyA        string `json:"party_a"`
+	PartyB        string `json:"party_b"`
+	BriefA        string `json:"brief_a"`
+	BriefB        string `json:"brief_b"`
+	PoolsA        string `json:"pools_a"`
+	PoolsB        string `json:"pools_b"`
+	UseCurrentDay bool   `json:"use_current_day"`
+	ManualState   string `json:"manual_state"`
+}
+
+// SandboxBattleResult is the private answer shown only to the host.
+type SandboxBattleResult struct {
+	Result json.RawMessage `json:"result"`
+	Cost   *float64        `json:"cost"`
+	Error  string          `json:"error,omitempty"`
+}
+
+// login authenticates the host against config credentials. Failures are
+// rate-limited per address; responses are identical for wrong login and
+// wrong password.
+func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	key := remoteKey(r)
+	if s.lim.locked(key) {
+		s.fail(w, http.StatusTooManyRequests, "слишком много попыток, повторите позже")
+		return
+	}
+	var req struct {
+		Login    string `json:"login"`
+		Password string `json:"password"`
+	}
+	lim := &ioLimited{r: r, left: 4096}
+	if json.NewDecoder(lim).Decode(&req) != nil {
+		s.fail(w, http.StatusBadRequest, "неверный запрос")
+		return
+	}
+	if !subtleCompare(req.Login, s.opt.Cfg.WebLogin) || !subtleCompare(req.Password, string(s.opt.Cfg.WebPassword)) {
+		s.lim.fail(key)
+		s.fail(w, http.StatusUnauthorized, "неверный логин или пароль")
+		return
+	}
+	s.lim.reset(key)
+	id, sess, err := s.sess.new(req.Login)
+	if err != nil {
+		s.fail(w, http.StatusInternalServerError, "внутренняя ошибка")
+		return
+	}
+	setSessionCookie(w, id, s.opt.Cfg.WebSessionTTL, r.TLS != nil)
+	s.writeJSON(w, http.StatusOK, map[string]any{"login": sess.Login, "csrf": sess.CSRF})
+}
+
+// subtleCompare is constant-time equality that tolerates unequal lengths
+// without short-circuiting early on content.
+func subtleCompare(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func remoteKey(r *http.Request) string {
+	host, _, err := splitHost(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func splitHost(addr string) (string, string, error) {
+	i := len(addr) - 1
+	for ; i >= 0; i-- {
+		if addr[i] == ':' {
+			return addr[:i], addr[i+1:], nil
+		}
+	}
+	return addr, "", nil
+}
+
+// logout drops the server session and clears the cookie.
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		sess, ok := s.sess.get(c.Value)
+		if ok && !csrfOK(r, sess) {
+			s.fail(w, http.StatusForbidden, "csrf")
+			return
+		}
+		s.sess.drop(c.Value)
+	}
+	clearSessionCookie(w)
+	s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// me tells the shell who is logged in; the frontend redirects guests.
+func (s *Server) me(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.current(w, r)
+	if !ok {
+		s.writeJSON(w, http.StatusOK, map[string]any{"login": ""})
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"login": sess.Login, "csrf": sess.CSRF})
+}
+
+func (s *Server) events(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	out, err := s.opt.Provider.Events(r.Context(), EventFilter{
+		Country: q.Get("country"), Query: q.Get("query"),
+		From: q.Get("from"), To: q.Get("to"), Limit: limit,
+	})
+	if err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
+// knowledge serves the snapshot knowledge view: facts and their sources with
+// real per-country visibility, no model calls.
+func (s *Server) knowledge(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	out, err := s.opt.Provider.Knowledge(r.Context(), q.Get("country"), q.Get("query"), q.Get("day"))
+	if err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
+// fetchTagHints pulls current tags from getChatMember for authors whose
+// historical sender_tag is unknown. Result is a display hint, never history.
+func (s *Server) fetchTagHints(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.current(w, r)
+	if !ok {
+		s.fail(w, http.StatusUnauthorized, "требуется вход")
+		return
+	}
+	if !csrfOK(r, sess) {
+		s.fail(w, http.StatusForbidden, "csrf")
+		return
+	}
+	var req struct {
+		Authors []int64 `json:"authors"`
+	}
+	if r.ContentLength > 0 {
+		lim := &ioLimited{r: r, left: 1 << 20}
+		if json.NewDecoder(lim).Decode(&req) != nil {
+			s.fail(w, http.StatusBadRequest, "неверный JSON")
+			return
+		}
+	}
+	out, err := s.opt.Provider.FetchTagHints(r.Context(), req.Authors)
+	if err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) country(fn func(w http.ResponseWriter, r *http.Request, code string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := s.current(w, r)
+		if !ok {
+			s.fail(w, http.StatusUnauthorized, "требуется вход")
+			return
+		}
+		if !csrfOK(r, sess) {
+			s.fail(w, http.StatusForbidden, "csrf")
+			return
+		}
+		fn(w, r, r.PathValue("code"))
+	}
+}
+
+func (s *Server) assignCountry(w http.ResponseWriter, r *http.Request, code string) {
+	var req struct {
+		Player int64 `json:"player"`
+	}
+	if json.NewDecoder(r.Body).Decode(&req) != nil {
+		s.fail(w, http.StatusBadRequest, "неверный JSON")
+		return
+	}
+	if err := s.opt.Provider.AssignCountry(r.Context(), code, req.Player); err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) countryActive(w http.ResponseWriter, r *http.Request, code string) {
+	var req struct {
+		Active bool `json:"active"`
+	}
+	if json.NewDecoder(r.Body).Decode(&req) != nil {
+		s.fail(w, http.StatusBadRequest, "неверный JSON")
+		return
+	}
+	if err := s.opt.Provider.SetCountryActive(r.Context(), code, req.Active); err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) npcEnabled(w http.ResponseWriter, r *http.Request, code string) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if json.NewDecoder(r.Body).Decode(&req) != nil {
+		s.fail(w, http.StatusBadRequest, "неверный JSON")
+		return
+	}
+	if err := s.opt.Provider.SetNPC(r.Context(), code, req.Enabled); err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) setTag(ctx context.Context, req SetTagRequest) (any, error) {
+	if req.Tag == "" {
+		return nil, errUser("укажите тег")
+	}
+	if err := s.opt.Provider.SetTag(ctx, req.Tag, req.Country, req.Player, "manual"); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+func (s *Server) sandbox(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.current(w, r)
+	if !ok {
+		s.fail(w, http.StatusUnauthorized, "требуется вход")
+		return
+	}
+	if !csrfOK(r, sess) {
+		s.fail(w, http.StatusForbidden, "csrf")
+		return
+	}
+	var req SandboxBattleRequest
+	lim := &ioLimited{r: r, left: 1 << 20}
+	if json.NewDecoder(lim).Decode(&req) != nil {
+		s.fail(w, http.StatusBadRequest, "неверный JSON")
+		return
+	}
+	s.Hub.Publish("sandbox_started", map[string]string{"party_a": req.PartyA, "party_b": req.PartyB})
+	out, err := s.opt.Provider.SandboxBattle(r.Context(), req)
+	if err != nil {
+		s.Hub.Publish("sandbox_error", map[string]string{"error": safeMessage(err)})
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.Hub.Publish("sandbox_done", map[string]bool{"ok": out.Error == ""})
+	s.writeJSON(w, http.StatusOK, out)
+}
+
+// stream serves the progress feed over Server-Sent Events.
+func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		s.fail(w, http.StatusInternalServerError, "sse_unsupported")
+		return
+	}
+	id, ch := s.Hub.Subscribe()
+	defer s.Hub.Unsubscribe(id)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	fl.Flush()
+	keep := time.NewTicker(20 * time.Second)
+	defer keep.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev := <-ch:
+			raw, err := json.Marshal(ev)
+			if err != nil {
+				return
+			}
+			_, _ = w.Write(append([]byte("data: "), append(raw, '\n', '\n')...))
+			fl.Flush()
+		case <-keep.C:
+			_, _ = w.Write([]byte(": keepalive\n\n"))
+			fl.Flush()
+		}
+	}
+}
+
+func (s *Server) importUpload(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.current(w, r)
+	if !ok {
+		s.fail(w, http.StatusUnauthorized, "требуется вход")
+		return
+	}
+	if !csrfOK(r, sess) {
+		s.fail(w, http.StatusForbidden, "csrf")
+		return
+	}
+	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		s.fail(w, http.StatusBadRequest, "файл слишком большой или повреждён")
+		return
+	}
+	file, head, err := r.FormFile("file")
+	if err != nil {
+		s.fail(w, http.StatusBadRequest, "прикрепите result.json")
+		return
+	}
+	defer func() { _ = file.Close() }()
+	buf := make([]byte, 0, head.Size)
+	chunk := make([]byte, 64<<10)
+	for {
+		n, rerr := file.Read(chunk)
+		buf = append(buf, chunk[:n]...)
+		if rerr != nil || int64(len(buf)) > 16<<20 {
+			break
+		}
+	}
+	out, err := s.opt.Provider.ImportPreviewOptions(r.Context(), ImportUpload{
+		Name: head.Filename, Data: buf,
+		Boundaries: r.FormValue("boundaries"),
+		Selected:   parseIDList(r.FormValue("selected")),
+	})
+	if err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) importStart(w http.ResponseWriter, r *http.Request) {
+	s.providerVoid(w, r, s.opt.Provider.ImportStart)
+}
+func (s *Server) importPause(w http.ResponseWriter, r *http.Request) {
+	s.providerVoid(w, r, s.opt.Provider.ImportPause)
+}
+func (s *Server) importResume(w http.ResponseWriter, r *http.Request) {
+	s.providerVoid(w, r, s.opt.Provider.ImportResume)
+}
+
+func (s *Server) providerVoid(w http.ResponseWriter, r *http.Request, fn func(context.Context) error) {
+	sess, ok := s.current(w, r)
+	if !ok {
+		s.fail(w, http.StatusUnauthorized, "требуется вход")
+		return
+	}
+	if !csrfOK(r, sess) {
+		s.fail(w, http.StatusForbidden, "csrf")
+		return
+	}
+	if err := fn(r.Context()); err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// errUser is a plain provider error whose text is safe to show.
+type errUser string
+
+func (e errUser) Error() string { return string(e) }
+
+// parseIDList reads a comma-separated id list from a form field.
+func parseIDList(s string) []int64 {
+	if s == "" {
+		return nil
+	}
+	var out []int64
+	for _, part := range strings.Split(s, ",") {
+		if id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil {
+			out = append(out, id)
+		}
+	}
+	return out
+}

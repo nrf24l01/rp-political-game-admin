@@ -20,6 +20,7 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/schedule"
 	"github.com/nrf24l01/rp-political-game-admin/internal/game/secrets"
 	"github.com/nrf24l01/rp-political-game-admin/internal/postgres"
+	"github.com/nrf24l01/rp-political-game-admin/internal/web"
 )
 
 // Game is the composition root of the inbound Telegram adapter and the game
@@ -42,6 +43,10 @@ type Game struct {
 	chronicle *chronicle.Service
 	secrets   *secrets.Service
 	admin     *administration.Service
+	hmacKey   [32]byte
+	// WebHub fans out import and sandbox progress to the admin panel; nil
+	// when the web UI is disabled.
+	WebHub *web.Hub
 }
 
 // New wires the game service. A failure to seed the HMAC key stops startup
@@ -52,6 +57,7 @@ func New(p *pgxpool.Pool, b *bus.Bus, c Config) (*Game, error) {
 	if _, err := rand.Read(key[:]); err != nil {
 		return nil, fmt.Errorf("hmac_seed: %w", err)
 	}
+	g.hmacKey = key
 	js, err := jobs.New(jobs.Deps{
 		Repo: g.repo, Bus: b, Now: func() time.Time { return g.Now() }, Key: key,
 		Prepare: g.prepare, Apply: g.apply, Read: g.tool, Reserve: g.reserve,

@@ -48,18 +48,86 @@ func (s *Service) grant(r *jobs.Run) []byte {
 func rowsToSources(rows []postgres.SourceRow) []domain.Source {
 	out := make([]domain.Source, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, domain.Source{ID: r.ID, Text: r.Body, Date: r.Day, Country: r.Country})
+		// Author is intentionally omitted here: the answer and NPC contexts
+		// must not carry raw Telegram ids (an author may be the admin).
+		// The extract stage receives the author through chronicle.Source.
+		out = append(out, domain.Source{
+			ID: r.ID, Text: r.Body, Date: r.Day, Country: r.Country,
+			AuthorTag: r.SenderTag,
+		})
 	}
 	return out
 }
 
-func (s *Service) snapshotWorld(ctx context.Context, tx pgx.Tx, r *jobs.Run) (domain.World, error) {
+// attachTagHints fills the current tag hint (getChatMember) for authors whose
+// historical sender_tag was never recorded. The hint is a current value and
+// travels in CurrentTagHint only: it never replaces AuthorTag, which stays
+// the historical sender_tag (or empty when Telegram did not send one).
+func (s *Service) attachTagHints(ctx context.Context, tx pgx.Tx, rows []postgres.SourceRow) []domain.Source {
+	srcs := rowsToSources(rows)
+	missing := map[int64]bool{}
+	for _, r := range rows {
+		if r.Author.Valid && r.SenderTag == "" {
+			missing[r.Author.Int64] = true
+		}
+	}
+	if len(missing) == 0 {
+		return srcs
+	}
+	// Match rows back to sources by id: one hint covers all revisions of the
+	// same author.
+	for author := range missing {
+		hint, err := s.Repo.TagHint(ctx, tx, author)
+		if err == nil && hint != "" {
+			for i, r := range rows {
+				if r.Author.Int64 == author {
+					srcs[i].CurrentTagHint = hint
+				}
+			}
+		}
+	}
+	return srcs
+}
+
+// snapshotWorldAt loads the whole snapshot facts of one pinned snapshot and
+// drops backdated effects whose disclosing post was not visible that day.
+func (s *Service) snapshotWorldAt(ctx context.Context, tx pgx.Tx, snapshot int64, day string) (domain.World, error) {
 	var w domain.World
-	raw, err := s.Repo.SnapshotFacts(ctx, tx, int64(r.Job.Expected.Snapshot))
+	raw, err := s.Repo.SnapshotFacts(ctx, tx, snapshot)
 	if err != nil {
 		return w, err
 	}
 	if err := json.Unmarshal(raw, &w); err != nil {
+		return w, err
+	}
+	// A backdated effect can predate the post that disclosed it. Do not expose
+	// that post through a fact's quote or grant its ID to a historical question.
+	var refs []string
+	for _, f := range w.Facts {
+		if strings.HasPrefix(f.Ref, "E") && f.Since <= day {
+			refs = append(refs, f.Ref)
+		}
+	}
+	if len(refs) == 0 {
+		return w, nil
+	}
+	ids, err := s.Repo.VisibleRefs(ctx, tx, snapshot, day, refs)
+	if err != nil {
+		return w, err
+	}
+	visible := domain.Allowed{}
+	for _, id := range ids {
+		visible[id] = true
+	}
+	w.Facts = slices.DeleteFunc(w.Facts, func(f domain.Fact) bool {
+		return strings.HasPrefix(f.Ref, "E") && !visible[f.Ref]
+	})
+	return w, nil
+}
+
+func (s *Service) snapshotWorld(ctx context.Context, tx pgx.Tx, r *jobs.Run) (domain.World, error) {
+	w, err := s.snapshotWorldAt(ctx, tx, int64(r.Job.Expected.Snapshot), r.Meta.Day)
+	if err != nil {
 		return w, err
 	}
 	// A backdated effect can predate the post that disclosed it. Do not expose
@@ -163,6 +231,103 @@ func PublicRun(r *jobs.Run) bool {
 		(r.Job.Kind == bus.Answer || r.Job.Kind == bus.Battle || r.Job.Kind == bus.NPC)
 }
 
+// KnowledgePage is the web read model of one snapshot view: the world facts
+// as stored at that day and the public sources behind them.
+type KnowledgePage struct {
+	Day      string          `json:"day"`
+	Snapshot int64           `json:"snapshot"`
+	Facts    []FactView      `json:"facts"`
+	Sources  []domain.Source `json:"sources"`
+}
+
+// FactView is one fact with the source that disclosed it.
+type FactView struct {
+	Subject string `json:"subject"`
+	Key     string `json:"key"`
+	Value   string `json:"value"`
+	Ref     string `json:"ref"`
+	Since   string `json:"since"`
+	Until   string `json:"until"`
+	Status  string `json:"status"`
+}
+
+// Preview mirrors the exact visibility pipeline of Public for one NPC country
+// view: snapshot facts for the day, VisibleRefs filtering for backdated
+// effects, the same evidence selection. It registers nothing and calls no
+// model: a pure read of what the engine is allowed to know for that country.
+// country=="" means the full host view (all stored facts and sources).
+func (s *Service) Preview(ctx context.Context, tx pgx.Tx, day, country, query string) (*KnowledgePage, error) {
+	head, err := s.Repo.CurrentHead(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	w, err := s.snapshotWorldAt(ctx, tx, head, day)
+	if err != nil {
+		return nil, err
+	}
+	cat := s.catalog(day)
+	ids := mentions(cat, query)
+	if country != "" {
+		ids[country] = true
+	}
+	var required, related []string
+	for _, f := range w.Facts {
+		if f.Ref != "" {
+			required = append(required, f.Ref)
+		}
+	}
+	for _, f := range w.Reports {
+		if f.Since <= day && (ids[f.Subject] || country != "") {
+			related = append(related, f.Ref)
+		}
+	}
+	rows, err := s.Repo.ContextSources(ctx, tx, head, day, strings.TrimSpace(query),
+		required, related, namePatterns(cat, slices.Collect(maps.Keys(ids))), country)
+	if err != nil {
+		return nil, err
+	}
+	sources := s.attachTagHints(ctx, tx, rows)
+	if sources == nil {
+		sources = []domain.Source{}
+	}
+	page := &KnowledgePage{Day: day, Snapshot: head, Sources: sources}
+	// Country view: the same subject ownership rule the NPC context uses —
+	// a fact is shown to country X only when the subject belongs to X or the
+	// fact was disclosed by a source of X. The host view sees everything.
+	facts := w.At(day)
+	for _, f := range facts {
+		if country != "" && !factVisibleTo(f, country, page.Sources) {
+			continue
+		}
+		page.Facts = append(page.Facts, FactView{
+			Subject: f.Subject, Key: f.Key, Value: f.Value, Ref: f.Ref,
+			Since: f.Since, Until: f.Until, Status: f.Status,
+		})
+	}
+	if page.Facts == nil {
+		page.Facts = []FactView{}
+	}
+	return page, nil
+}
+
+// factVisibleTo keeps facts whose subject is owned by the country, whose
+// status is public knowledge, or whose disclosing source belongs to it.
+func factVisibleTo(f domain.Fact, country string, sources []domain.Source) bool {
+	owner, _, _ := strings.Cut(f.Subject, ".")
+	if owner == country {
+		return true
+	}
+	if f.Status != "" && f.Status != "known" {
+		return false
+	}
+	for _, src := range sources {
+		if (src.ID == f.Ref || f.Ref != "" && src.ID == f.Ref) && src.Country == country {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) Public(ctx context.Context, tx pgx.Tx, r *jobs.Run, query string) (domain.Context, error) {
 	if !PublicRun(r) {
 		return domain.Context{}, ErrInvalid
@@ -212,7 +377,7 @@ func (s *Service) Public(ctx context.Context, tx pgx.Tx, r *jobs.Run, query stri
 	if err != nil {
 		return domain.Context{}, err
 	}
-	c.Evidence = rowsToSources(rows)
+	c.Evidence = s.attachTagHints(ctx, tx, rows)
 	return c, s.RecordPublic(ctx, tx, r, slices.Collect(maps.Keys(c.Allowed())))
 }
 

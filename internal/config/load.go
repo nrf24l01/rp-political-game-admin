@@ -72,6 +72,15 @@ type NPC struct {
 	Countries []string `yaml:"countries"`
 }
 
+// Web is the host-side admin UI. It is enabled only when both credentials are
+// set; otherwise the game binary starts without the web listener.
+type Web struct {
+	Login      string   `yaml:"login"`
+	Password   Secret   `yaml:"password"`
+	Addr       string   `yaml:"addr"`
+	SessionTTL Duration `yaml:"session_ttl"`
+}
+
 // File is the raw structure of config.yml after normalization.
 type File struct {
 	Telegram Telegram `yaml:"telegram"`
@@ -80,6 +89,7 @@ type File struct {
 	LLM      LLM      `yaml:"llm"`
 	Logging  Logging  `yaml:"logging"`
 	NPC      NPC      `yaml:"npc"`
+	Web      Web      `yaml:"web"`
 }
 
 const maxConfigSize = 1 << 20
@@ -208,6 +218,9 @@ func normalize(f *File) {
 	}
 	if v := os.Getenv("LLM_API_KEY"); v != "" {
 		f.LLM.APIKey = Secret(v)
+	}
+	if v := os.Getenv("WEB_ADDR"); v != "" {
+		f.Web.Addr = v
 	}
 	if f.NPC.Countries != nil {
 		for i, c := range f.NPC.Countries {

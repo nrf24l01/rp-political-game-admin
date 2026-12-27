@@ -10,12 +10,21 @@
 !deploy/
 !tests/
 !data/
+!web/
 !config.yml.example
 **/*_test.go.bak
 **/.env*
 **/*.key
 **/*.pem
 **/*.dump
+
+# The frontend carries its own dependency tree; the image builds dist itself
+# and embeds it. Host build output is excluded so the image is reproducible;
+# the committed .gitkeep stays so go:embed works before any build.
+web/node_modules/
+internal/web/static/dist/
+!internal/web/static/dist/.gitkeep
+**/*.tsbuildinfo
 
 # Everything below is outside the allow-list above.
 data/import.json

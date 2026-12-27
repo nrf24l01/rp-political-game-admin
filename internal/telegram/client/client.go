@@ -43,7 +43,47 @@ type Message struct {
 	Unsupported                   bool
 	Sent, Edited                  time.Time
 	Target                        *Message
+	// Tag is the historical sender tag (Message.sender_tag) as Telegram
+	// reported it when the message arrived. It is stored with the post and
+	// passed to the model context; it never grants permissions. Empty when
+	// Telegram did not send one.
+	Tag string
 }
+
+// GetChatMember returns the current chat membership of one user. It is a
+// current-state lookup only: its result is a hint, never history.
+func (c *Client) GetChatMember(ctx context.Context, chatID, userID int64) (ChatMember, error) {
+	var member struct {
+		Status      string `json:"status"`
+		Tag         string `json:"tag"`
+		CustomTitle string `json:"custom_title"`
+	}
+	err := c.call(ctx, "getChatMember", map[string]any{
+		"chat_id": chatID, "user_id": userID,
+	}, &member)
+	if err != nil {
+		return ChatMember{}, err
+	}
+	return ChatMember{Status: member.Status, Tag: member.Tag, CustomTitle: member.CustomTitle}, nil
+}
+
+// ChatMember is the current membership info of one user in one chat.
+// Tag or CustomTitle is the actual display tag to show in the UI as a hint.
+type ChatMember struct {
+	Status      string
+	Tag         string
+	CustomTitle string
+}
+
+// DisplayName returns the actual tag of the member: the member tag or the
+// administrator custom title.
+func (m ChatMember) DisplayName() string {
+	if m.Tag != "" {
+		return m.Tag
+	}
+	return m.CustomTitle
+}
+
 type Update struct {
 	ID int64
 	Message
@@ -182,8 +222,10 @@ type chat struct {
 	Title string `json:"title"`
 }
 type user struct {
-	ID    int64 `json:"id"`
-	IsBot bool  `json:"is_bot"`
+	ID          int64  `json:"id"`
+	IsBot       bool   `json:"is_bot"`
+	Username    string `json:"username"`
+	CustomTitle string `json:"custom_title"`
 }
 type topic struct {
 	Name string `json:"name"`
@@ -197,6 +239,11 @@ type metadata struct {
 	From         user   `json:"from"`
 	TopicCreated *topic `json:"forum_topic_created"`
 	TopicEdited  *topic `json:"forum_topic_edited"`
+	// SenderTag is the Telegram-level sender tag of the message
+	// (https://core.telegram.org/bots/api#message, Message.sender_tag).
+	// It is the only historical tag: usernames and custom titles of the User
+	// object are current values and must not be presented as historical.
+	SenderTag string `json:"sender_tag"`
 }
 
 func (a metadata) topicName() string {
@@ -212,6 +259,10 @@ func (a metadata) topicName() string {
 func (a metadata) message() Message {
 	m := Message{ID: a.MessageID, Chat: a.Chat.ID, Thread: a.Thread, User: a.From.ID,
 		Private: a.Chat.Type == "private", Bot: a.From.IsBot}
+	// The historical tag comes only from the Telegram-level field. A missing
+	// value stays empty: the current username or custom title must never be
+	// stored as if it were known at the event moment.
+	m.Tag = a.SenderTag
 	if a.Chat.Type == "group" || a.Chat.Type == "supergroup" {
 		m.Title, m.Topic = a.Chat.Title, a.topicName()
 	}

@@ -4,16 +4,18 @@ import (
 	"context"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // SourceRow is a public event revision as stored, before domain conversion.
 type SourceRow struct {
-	ID, Body, Day, Country string
+	ID, Body, Day, Country, SenderTag string
+	Author                            pgtype.Int8
 }
 
 const visiblePosts = `with posts as (
 	select m.key as id,m.value::bigint as generation,p.msg_id,p.rev,p.body,p.game_day,p.posted_at,
-		coalesce(p.country,'') as country,p.origin
+		coalesce(p.country,'') as country,p.origin,p.sender_tag,p.author_id
 	from snapshot s cross join lateral jsonb_each_text(s.source_map) m
 	join pub_revision p on m.key='E'||p.msg_id||'.'||p.rev
 	where s.game_id=1 and s.seq=$1 and p.game_id=s.game_id and p.seq<=s.seq
@@ -21,7 +23,7 @@ const visiblePosts = `with posts as (
 ) `
 
 const newest = ` order by game_day desc,posted_at desc,msg_id desc `
-const publicFields = `select id,body,game_day::text,country from posts `
+const publicFields = `select id,body,game_day::text,country,sender_tag,author_id from posts `
 const textMatch = `(to_tsvector('russian',body) @@ plainto_tsquery('russian',$3)
 	or strpos(lower(body),lower($3))>0)`
 
@@ -37,7 +39,7 @@ const contextPosts = `, picks as (
 func collectSources(rows pgx.Rows) ([]SourceRow, error) {
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (SourceRow, error) {
 		var s SourceRow
-		err := row.Scan(&s.ID, &s.Body, &s.Day, &s.Country)
+		err := row.Scan(&s.ID, &s.Body, &s.Day, &s.Country, &s.SenderTag, &s.Author)
 		return s, err
 	})
 }

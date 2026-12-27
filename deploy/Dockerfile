@@ -1,6 +1,16 @@
 # syntax=docker/dockerfile:1
 # Build context is the repository root. Two runtime targets: game and engine.
+# The Vue admin panel is built first and embedded into the game binary.
 ARG GO_IMAGE=golang:1.27-alpine@sha256:8a5910f31396cd4d89662f56c68b3ae31d374308270a1c3bd96672ee5ed43414
+
+# Frontend build. dist lands in internal/web/static/dist for go:embed.
+FROM oven/bun:1-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645 AS web
+WORKDIR /web
+COPY web/package.json web/bun.lock* ./
+RUN bun install --frozen-lockfile 2>/dev/null || bun install
+COPY web/ ./
+RUN bun run build
+
 FROM ${GO_IMAGE} AS build
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -9,6 +19,8 @@ COPY cmd ./cmd
 COPY contracts ./contracts
 COPY internal ./internal
 COPY deploy ./deploy
+# The built UI lands over the embedded placeholder after the sources.
+COPY --from=web /internal/web/static/dist ./internal/web/static/dist
 ARG VERSION=dev
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
@@ -44,6 +56,9 @@ COPY Makefile ./
 COPY cmd ./cmd
 COPY contracts ./contracts
 COPY internal ./internal
+# Verify compiles game with go:embed before any web build: the placeholder
+# keeps the embed valid.
+COPY web ./web
 COPY deploy ./deploy
 COPY tests ./tests
 COPY data ./data

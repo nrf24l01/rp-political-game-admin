@@ -39,6 +39,9 @@ func (f *fakeMessenger) Send(_ context.Context, out telegram.Out) (telegram.Mess
 }
 func (f *fakeMessenger) React(context.Context, int64, int64, string) error { return nil }
 func (f *fakeMessenger) Ack(context.Context, string) error                 { return nil }
+func (f *fakeMessenger) GetChatMember(context.Context, int64, int64) (telegram.ChatMember, error) {
+	return telegram.ChatMember{}, nil
+}
 
 func setup(t *testing.T) (*Game, *bus.Bus) {
 	t.Helper()

@@ -11,7 +11,7 @@
 ## Быстрый цикл
 
 ```bash
-make build      # два бинарника в bin/
+make build      # сборка веб-панели (Bun) и два бинарника в bin/
 make test       # быстрые unit-тесты, без сети и БД
 make lint       # gofmt + go vet
 make verify     # генерация, lint, race, integration, e2e, upgrade

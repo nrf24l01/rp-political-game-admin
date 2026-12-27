@@ -44,6 +44,16 @@ llm:
 logging:
   level: info
 
+# Веб-панель ведущего. Включается только если заполнены ОБА поля; без них
+# панель полностью отключена и слушатель не поднимается.
+web:
+  # Внутри контейнера адрес переопределяется переменной WEB_ADDR (compose),
+  # локальный запуск без Docker слушает этот адрес.
+  addr: 127.0.0.1:8080
+  login: ""
+  password: ""
+  session_ttl: 12h
+
 # Initial list of countries the neural network writes for, in schedule order.
 # Used for a fresh installation; afterwards the admin can enable/disable each
 # NPC country from the Telegram menu «Игроки». Countries assigned to a player
