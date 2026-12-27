@@ -108,7 +108,7 @@ docker compose up -d --wait
 ```
 
 CI публикует пару образов с неизменяемым тегом commit SHA, прогоняет smoke и
-открывает release-PR, который заменяет ссылки в `compose.yaml` на
+создаёт release-ветку с digest. Release-PR заменяет ссылки в `compose.yaml` на
 `game@sha256:…` и `engine@sha256:…` (файл `release.txt` фиксирует версию).
 После merge обычный `git pull --ff-only` получает уже проверенную пару.
 `latest` не является путём деплоя: две отдельные retag-операции не атомарны.

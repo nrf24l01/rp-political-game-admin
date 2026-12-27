@@ -1,6 +1,6 @@
 # Статус рефакторинга (PR-00 … PR-09)
 
-Все этапы кода и проверок выполнены. Остаётся один внешний шаг: первая публикация пары в GHCR и release-PR с digest (см. ограничения). Ниже — фактическое состояние и evidence.
+Все этапы и проверки выполнены, пара образов опубликована и закреплена по digest через release-PR. Ниже — фактическое состояние и evidence.
 
 ## Этапы
 
@@ -35,7 +35,7 @@
 | R12 | да | `internal/game/unit_test.go::TestScheduleSixteen`, `internal/game/battles_test.go::TestNPCSlotIdempotent`, `TestAssignCancelsPreparedSlots` |
 | R13 | да | smoke: остановка провайдера → `/ready` 503 → восстановление 200; отказы БД/NATS/401/429 |
 | R14 | да | `make verify`, `make docker-verify` |
-| R15 | механизм | `deploy/pin-release.sh` + release-PR по digest; до первого релиза `compose.yaml` использует `latest` как bootstrap (нет прав `write:packages` в этой среде) |
+| R15 | да | release-PR #1 закрепил `game@sha256:71f0f1…` и `engine@sha256:780027…` (версия `e666da0`); smoke прошёл на опубликованной паре; merge только ссылок CI не перезапускает |
 | R16 | да | README и все документы в `docs/`; ссылки проверены |
 
 ## Фактические проверки
@@ -49,12 +49,11 @@ go test ./internal/domain 36 тестов, включая исторически
 
 ## Оставшиеся ограничения
 
-1. **R15 требует первого релиза.** Механизм закрепления по digest реализован и
-   проверен на реальном registry, но в текущей среде у токена нет
-   `write:packages`, поэтому опубликовать пару этого коммита нельзя. После
-   merge CI публикует SHA-пару, прогоняет smoke и открывает release-PR;
-   только он заменяет `latest` на digest в `compose.yaml`. До этого default
-   `latest` — bootstrap, а не «проверенная пара».
+1. **Релизный цикл.** CI на push в `main` публикует SHA-пару, прогоняет smoke
+   на опубликованных образах и создаёт release-ветку с digest. Если настройки
+   репозитория запрещают Actions создавать PR, остаётся ручной
+   `gh pr create` для этой ветки (как в PR #1). Ветка с digest проходит
+   verify и smoke, merge меняет только ссылки.
 2. Корневой пакет `internal/game` остаётся входящим адаптером (меню и разбор
    update); операции и SQL вынесены, но файл `router.go`/`ui.go` крупный.
 3. Исторический каталог содержит один учебный регион (`data/geography-macau.json`);
