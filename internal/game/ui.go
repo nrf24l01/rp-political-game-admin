@@ -323,7 +323,7 @@ func splitNonEmpty(v string) []string {
 }
 
 func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, command string) ([]telegram.Out, error) {
-	user, chat, edit := u.User, u.Chat, u.ID
+	user, chat, edit := u.User, u.Chat, u.Message.ID
 	parts := strings.Split(command, ":")
 	isAdmin := g.IsAdmin(user)
 	if !isAdmin {

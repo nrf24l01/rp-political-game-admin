@@ -960,7 +960,7 @@ func (g *Game) callback(ctx context.Context, tx pgx.Tx, u telegram.Update, edits
 	}
 	command, version := act.Command, act.Version
 	if version != g.configVersion(ctx, tx) {
-		menu := g.mainMenu(ctx, tx, u.User, u.Chat, u.ID)
+		menu := g.mainMenu(ctx, tx, u.User, u.Chat, u.Message.ID)
 		menu.Text = menus.Text("action_invalid") + "\n" + menu.Text
 		*edits = append(*edits, menu)
 		return nil
