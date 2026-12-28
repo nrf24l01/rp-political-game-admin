@@ -13,6 +13,7 @@ const router = createRouter({
     { path: '/battle', name: 'battle', component: () => import('./views/Sandbox.vue') },
     { path: '/import', name: 'import', component: () => import('./views/Import.vue') },
     { path: '/journal', name: 'journal', component: () => import('./views/Journal.vue') },
+    { path: '/llmlog', name: 'llmlog', component: () => import('./views/LLMLog.vue') },
     { path: '/login', name: 'login', component: () => import('./views/Login.vue') },
   ],
 })

@@ -21,6 +21,9 @@ type session struct {
 	CSRF     string
 	Created  time.Time
 	LastSeen time.Time
+	// TelegramID links the account to a trusted Telegram host for audit.
+	// It is resolved at login from the configured account list.
+	TelegramID int64
 }
 
 // sessions is an in-memory store with TTL sweeping. Sessions do not survive a
@@ -35,7 +38,7 @@ func newSessions(ttl time.Duration) *sessions {
 	return &sessions{m: map[string]*session{}, ttl: ttl}
 }
 
-func (s *sessions) new(login string) (id string, sess *session, err error) {
+func (s *sessions) new(login string, telegramID int64) (id string, sess *session, err error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", nil, err
@@ -45,7 +48,9 @@ func (s *sessions) new(login string) (id string, sess *session, err error) {
 	if _, err := rand.Read(csrf); err != nil {
 		return "", nil, err
 	}
-	sess = &session{Login: login, CSRF: base64.RawURLEncoding.EncodeToString(csrf), Created: time.Now(), LastSeen: time.Now()}
+	// Separate sessions per account: each login gets its own session and its
+	// own CSRF secret.
+	sess = &session{Login: login, TelegramID: telegramID, CSRF: base64.RawURLEncoding.EncodeToString(csrf), Created: time.Now(), LastSeen: time.Now()}
 	s.mu.Lock()
 	s.m[id] = sess
 	s.mu.Unlock()

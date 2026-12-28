@@ -43,6 +43,10 @@ type Message struct {
 	Unsupported                   bool
 	Sent, Edited                  time.Time
 	Target                        *Message
+	// AuthorName is the display name of the sender (first+last name from the
+	// User object). It is stored with the observed tag for the players table
+	// and never used as a tag.
+	AuthorName string
 	// Tag is the historical sender tag (Message.sender_tag) as Telegram
 	// reported it when the message arrived. It is stored with the post and
 	// passed to the model context; it never grants permissions. Empty when
@@ -225,8 +229,18 @@ type user struct {
 	ID          int64  `json:"id"`
 	IsBot       bool   `json:"is_bot"`
 	Username    string `json:"username"`
+	FirstName   string `json:"first_name"`
+	LastName    string `json:"last_name"`
 	CustomTitle string `json:"custom_title"`
 }
+
+// displayName renders the person's name from the User object. It is display
+// metadata only and never substitutes for the historical sender_tag.
+func (u user) displayName() string {
+	name := strings.TrimSpace(u.FirstName + " " + u.LastName)
+	return name
+}
+
 type topic struct {
 	Name string `json:"name"`
 }
@@ -258,7 +272,7 @@ func (a metadata) topicName() string {
 
 func (a metadata) message() Message {
 	m := Message{ID: a.MessageID, Chat: a.Chat.ID, Thread: a.Thread, User: a.From.ID,
-		Private: a.Chat.Type == "private", Bot: a.From.IsBot}
+		Private: a.Chat.Type == "private", Bot: a.From.IsBot, AuthorName: a.From.displayName()}
 	// The historical tag comes only from the Telegram-level field. A missing
 	// value stays empty: the current username or custom title must never be
 	// stored as if it were known at the event moment.

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from './lib/api'
 
@@ -11,15 +11,26 @@ const toast = ref<{ text: string; error?: boolean } | null>(null)
 // One shared SSE feed: import and sandbox progress land as toasts here;
 // dedicated views also subscribe for their own panels.
 let es: EventSource | null = null
-onMounted(async () => {
-  try {
-    const me = await api.me()
-    login.value = me.login
-  } catch { /* guest */ }
+// SSE feed only for an authenticated host: a guest session gets 401 on
+// /api/stream, so opening it is pointless noise.
+async function openSSE() {
+  const me = await api.me().catch(() => ({ login: '' }))
+  login.value = me.login
+  if (!me.login) {
+    closeSSE()
+    return
+  }
   connect()
-})
+}
+function closeSSE() {
+  if (es) {
+    es.close()
+    es = null
+  }
+}
+
 function connect() {
-  if (es) es.close()
+  closeSSE()
   es = new EventSource('/api/stream')
   es.onmessage = (m) => {
     try {
@@ -33,7 +44,18 @@ function connect() {
     } catch { /* ignore */ }
   }
 }
-onBeforeUnmount(() => es?.close())
+// Re-evaluate the SSE subscription on navigation: a route behind the guard
+// means an authenticated host; /login means a guest.
+onMounted(openSSE)
+watch(() => route.name, (to) => {
+  if (to === 'login') {
+    closeSSE()
+    login.value = ''
+  } else {
+    openSSE()
+  }
+})
+onBeforeUnmount(() => closeSSE())
 
 function showToast(text: string, error = false) {
   toast.value = { text, error }
@@ -41,7 +63,15 @@ function showToast(text: string, error = false) {
 }
 
 async function logout() {
-  await api.logout().catch(() => {})
+  try {
+    await api.logout()
+  } catch (e) {
+    // Surface the failure and stay: the session may still be alive on the
+    // server, so silently leaving to /login would mask a failed logout.
+    showToast(e instanceof Error ? e.message : 'выход не удался', true)
+    return
+  }
+  closeSSE()
   router.push('/login')
 }
 </script>
@@ -56,6 +86,7 @@ async function logout() {
       <router-link class="nav-item" to="/battle">Тестовый бой</router-link>
       <router-link class="nav-item" to="/import">Импорт</router-link>
       <router-link class="nav-item" to="/journal">Журнал</router-link>
+      <router-link class="nav-item" to="/llmlog">Запросы к ИИ</router-link>
       <div class="footer">
         <div class="dim">{{ login }}</div>
         <button class="btn small mt" @click="logout">Выйти</button>

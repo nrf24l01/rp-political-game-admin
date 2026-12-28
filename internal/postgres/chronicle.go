@@ -153,7 +153,7 @@ func (r *Repo) ActivePostsInOrder(ctx context.Context, tx pgx.Tx) ([]PostRef, er
 // SourceText returns the stored body, country, author id and the historical
 // sender tag of one revision.
 func (r *Repo) SourceText(ctx context.Context, tx pgx.Tx, msg, rev int64) (body, country string, author int64, tag string, err error) {
-	err = tx.QueryRow(ctx, `select body,coalesce(country,''),author_id,sender_tag from pub_revision where game_id=1 and msg_id=$1 and rev=$2 and not voided`, msg, rev).
+	err = tx.QueryRow(ctx, `select body,coalesce(country,''),coalesce(author_id,0),coalesce(sender_tag,'') from pub_revision where game_id=1 and msg_id=$1 and rev=$2 and not voided`, msg, rev).
 		Scan(&body, &country, &author, &tag)
 	return
 }

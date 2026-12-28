@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,6 +14,15 @@ import (
 type Intent struct {
 	Chat, Thread, ReplyTo, Edit int64
 	Body                        string
+	// Buttons is an optional keyboard; it survives the commit so a menu
+	// sent through the Handle path keeps its buttons.
+	Buttons [][]TelegramButton
+}
+
+// TelegramButton is one keyboard button of an intent: label and callback data.
+type TelegramButton struct {
+	Text string `json:"text"`
+	Data string `json:"callback_data"`
 }
 
 // ClaimedIntent is a ready-to-send row owned by this process.
@@ -23,16 +33,21 @@ type ClaimedIntent struct {
 	ReplyTo int64
 	Edit    int64
 	Body    string
+	Buttons [][]TelegramButton
 }
 
 // AddIntents records delivery intents inside the caller's transaction. The
 // unique key makes a repeated update idempotent.
 func (r *Repo) AddIntents(ctx context.Context, tx pgx.Tx, botID, updateID int64, items []Intent) error {
 	for i, it := range items {
+		buttons, err := json.Marshal(it.Buttons)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `insert into delivery_intent
-			(id,bot_id,update_id,ordinal,chat_id,thread_id,reply_to,edit_msg,body,status)
-			values($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending') on conflict do nothing`,
-			uuid.NewString(), botID, updateID, i+1, it.Chat, it.Thread, it.ReplyTo, it.Edit, it.Body); err != nil {
+			(id,bot_id,update_id,ordinal,chat_id,thread_id,reply_to,edit_msg,body,buttons,status)
+			values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,'pending') on conflict do nothing`,
+			uuid.NewString(), botID, updateID, i+1, it.Chat, it.Thread, it.ReplyTo, it.Edit, it.Body, string(buttons)); err != nil {
 			return err
 		}
 	}
@@ -49,13 +64,17 @@ func (r *Repo) ClaimUpdate(ctx context.Context, botID, updateID int64) ([]Claime
 	)
 	update delivery_intent d set status='sending',attempts=attempts+1,updated_at=now()
 	from claimed c where d.id=c.id
-	returning d.id::text,d.chat_id,d.thread_id,d.reply_to,d.edit_msg,d.body`, botID, updateID)
+	returning d.id::text,d.chat_id,d.thread_id,d.reply_to,d.edit_msg,d.body,d.buttons`, botID, updateID)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (ClaimedIntent, error) {
 		var c ClaimedIntent
-		err := row.Scan(&c.ID, &c.Chat, &c.Thread, &c.ReplyTo, &c.Edit, &c.Body)
+		var buttons []byte
+		err := row.Scan(&c.ID, &c.Chat, &c.Thread, &c.ReplyTo, &c.Edit, &c.Body, &buttons)
+		if err == nil && len(buttons) > 0 {
+			err = json.Unmarshal(buttons, &c.Buttons)
+		}
 		return c, err
 	})
 }
@@ -70,13 +89,17 @@ func (r *Repo) ClaimPending(ctx context.Context, limit int) ([]ClaimedIntent, er
 	)
 	update delivery_intent d set status='sending',attempts=attempts+1,updated_at=now()
 	from claimed c where d.id=c.id
-	returning d.id::text,d.chat_id,d.thread_id,d.reply_to,d.edit_msg,d.body`, limit)
+	returning d.id::text,d.chat_id,d.thread_id,d.reply_to,d.edit_msg,d.body,d.buttons`, limit)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (ClaimedIntent, error) {
 		var c ClaimedIntent
-		err := row.Scan(&c.ID, &c.Chat, &c.Thread, &c.ReplyTo, &c.Edit, &c.Body)
+		var buttons []byte
+		err := row.Scan(&c.ID, &c.Chat, &c.Thread, &c.ReplyTo, &c.Edit, &c.Body, &buttons)
+		if err == nil && len(buttons) > 0 {
+			err = json.Unmarshal(buttons, &c.Buttons)
+		}
 		return c, err
 	})
 }

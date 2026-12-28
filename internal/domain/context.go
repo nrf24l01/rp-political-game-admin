@@ -7,8 +7,12 @@ type Context struct {
 	State    []Fact              `json:"state"`
 	Evidence []Source            `json:"evidence"`
 	Entities map[string][]string `json:"entities,omitempty"`
-	Keys     []string            `json:"keys,omitempty"`
-	Places   []Place             `json:"map,omitempty"`
+	// Countries lists the host-created country codes of the catalog
+	// (country_title). Validation metadata: it rides with the job input so
+	// the workflows can pass the explicit set back to the domain.
+	Countries []string `json:"countries,omitempty"`
+	Keys      []string `json:"keys,omitempty"`
+	Places    []Place  `json:"map,omitempty"`
 }
 type Input struct {
 	Context

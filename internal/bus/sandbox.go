@@ -80,3 +80,8 @@ type SandboxTagSuggestion struct {
 	Confidence float64 `json:"confidence"`
 	Reason     string  `json:"reason"`
 }
+
+// LLMLogSubject carries the provider HTTP journal from the engine to the
+// game. Closed channel: only the engine publishes, only the game consumes;
+// the payloads contain redacted bodies and never credentials.
+const LLMLogSubject = "ai.v1.llmlog"

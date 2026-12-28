@@ -8,14 +8,16 @@ import (
 )
 
 func (r *Repo) NPCSeed(ctx context.Context, pool Pool) ([]NPCSeedN, error) {
-	rows, err := pool.Query(ctx, `select code,npc_order,active,npc_enabled from country
-		where game_id=1 and player_id is null and npc_order is not null order by npc_order`)
+	// NPC membership is the npc_enabled switch alone; dynamic countries have
+	// no npc_order. The duplicated npc_enabled select is collapsed to one.
+	rows, err := pool.Query(ctx, `select code,npc_enabled,active,npc_enabled from country
+		where game_id=1 and player_id is null and npc_enabled order by code`)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (NPCSeedN, error) {
 		var s NPCSeedN
-		err := row.Scan(&s.Code, &s.Order, &s.Active, &s.Enabled)
+		err := row.Scan(&s.Code, &s.Enabled, &s.Active, &s.Enabled)
 		return s, err
 	})
 }
@@ -40,7 +42,7 @@ func (r *Repo) ExpireWaitingSlots(ctx context.Context, pool Pool, windowSeconds 
 func (r *Repo) CancelDisabledSlots(ctx context.Context, pool Pool) error {
 	_, err := pool.Exec(ctx, `update npc_slot s set status='cancelled' where s.game_id=1 and s.status='waiting'
 		and exists (select 1 from country c where c.game_id=s.game_id and c.code=s.country_code
-			and (c.player_id is not null or not c.npc_enabled or c.npc_order is null))`)
+			and (c.player_id is not null or not c.npc_enabled))`)
 	return err
 }
 
@@ -59,7 +61,7 @@ func (r *Repo) DueSlots(ctx context.Context, tx pgx.Tx, windowSeconds float64) (
 	rows, err := tx.Query(ctx, `select local_day::text,cycle,country_code from npc_slot s
 		where game_id=1 and status='waiting' and due_at<=now() and due_at>now()-make_interval(secs => $1)
 		and exists (select 1 from country c where c.game_id=s.game_id and c.code=s.country_code
-			and c.active and c.npc_enabled and c.player_id is null and c.npc_order is not null)
+			and c.active and c.npc_enabled and c.player_id is null)
 		for update skip locked limit 1`, windowSeconds)
 	if err != nil {
 		return nil, err
@@ -74,18 +76,19 @@ func (r *Repo) DueSlots(ctx context.Context, tx pgx.Tx, windowSeconds float64) (
 // NPCCountryState reports whether a country is still a free, active NPC country.
 type NPCCountryState struct {
 	Player     *int64
-	Order      *int
 	Active     bool
 	NPCEnabled bool
 }
 
 func (r *Repo) NPCCountryState(ctx context.Context, tx pgx.Tx, code string, requireActive bool) (NPCCountryState, error) {
 	var s NPCCountryState
-	q := `select player_id,active,npc_order,npc_enabled from country where game_id=1 and code=$1`
+	// NPC membership is npc_enabled alone: any ownerless country can host
+	// the neural network, including dynamic ones outside the scenario seed.
+	q := `select player_id,active,npc_enabled from country where game_id=1 and code=$1`
 	if requireActive {
 		q += ` and active`
 	}
-	err := tx.QueryRow(ctx, q, code).Scan(&s.Player, &s.Active, &s.Order, &s.NPCEnabled)
+	err := tx.QueryRow(ctx, q, code).Scan(&s.Player, &s.Active, &s.NPCEnabled)
 	return s, err
 }
 

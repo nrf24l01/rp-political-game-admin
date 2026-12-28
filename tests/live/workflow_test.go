@@ -52,7 +52,7 @@ func (m *recordingModel) Generate(ctx context.Context, msgs []*schema.Message, t
 		for _, c := range out.ToolCalls {
 			toolsUsed = append(toolsUsed, c.Function.Name)
 		}
-		m.t.Logf("MODEL OK in %s tools=%v content_len=%d content=%s", time.Since(start), toolsUsed, len(out.Content), truncate(out.Content, 2500))
+		m.t.Logf("MODEL OK in %s tools=%v content_len=%d", time.Since(start), toolsUsed, len(out.Content))
 	}
 	return out, err
 }
@@ -135,7 +135,7 @@ func TestLiveWorkflow(t *testing.T) {
 	g, err := game.New(db, gb, cfg)
 	testkit.Must(t, err)
 	testkit.Must(t, g.Init(ctx))
-	g.Messenger = telegram.New(botSrv.URL, "42:live")
+	g.SetMessenger(telegram.New(botSrv.URL, "42:live"))
 	go func() { _ = g.Serve(ctx) }()
 	go func() { _ = engine.Run(ctx, eb, (&engine.Service{Model: model, Bus: eb, Config: limits}).Workflow) }()
 
@@ -224,13 +224,27 @@ func TestLiveWorkflow(t *testing.T) {
 	})
 
 	// Second battle after the publication must receive M=A and R7=B in its model input.
+	// The two inputs arrive from real sides: 101/102 are bound to GB/DE the way
+	// an assigned player is, so /check's buffer replay resolves their sides.
+	_, err = db.Exec(ctx, `update country set player_id=101 where code='GB'`)
+	testkit.Must(t, err)
+	_, err = db.Exec(ctx, `update country set player_id=102 where code='DE'`)
+	testkit.Must(t, err)
 	upd(-100, 21, 101, 8, "Цель — занять мост M. Группа A1, 200 человек наступает на мост M.")
 	upd(-100, 21, 102, 9, "Цель — удержать район R7. Группа B1, 100 человек занимает оборону у R7.")
 	upd(-100, 21, 900, 10, "/check GB DE")
 	waitLive(t, "second battle done", 600*time.Second, func() bool {
 		var n int
 		_ = db.QueryRow(ctx, `select count(*) from job where kind='battle' and status='done'`).Scan(&n)
-		return n >= 2
+		if n >= 2 {
+			return true
+		}
+		var status, ec string
+		_ = db.QueryRow(ctx, `select status,coalesce(error_code,'') from job where kind='battle' order by created_at desc limit 1`).Scan(&status, &ec)
+		if status == "failed" {
+			t.Fatalf("second battle failed: %s", ec)
+		}
+		return false
 	})
 	var battleInput string
 	for _, msg := range model.snapshot() {
@@ -264,6 +278,10 @@ func TestLiveWorkflow(t *testing.T) {
 	// One NPC slot: real plan/select/write/review through the Game tools.
 	g.Now = func() time.Time { return time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC) }
 	_, err = db.Exec(ctx, `update game set enabled_at=now()`)
+	testkit.Must(t, err)
+	// ES is a free NPC country of the scenario; the schedule only starts
+	// slots for countries with npc_enabled set.
+	_, err = db.Exec(ctx, `update country set npc_enabled=true where code='ES'`)
 	testkit.Must(t, err)
 	_, err = db.Exec(ctx, `insert into npc_slot(game_id,local_day,cycle,country_code,due_at,status,generation)
 		values(1,'2036-01-01',0,'ES',now(),'waiting',0)`)

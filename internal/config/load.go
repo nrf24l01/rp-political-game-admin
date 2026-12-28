@@ -32,11 +32,14 @@ func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 func (d Duration) Std() time.Duration { return time.Duration(d) }
 
 type Telegram struct {
-	AdminUserID          int64  `yaml:"admin_user_id"`
-	BotToken             Secret `yaml:"bot_token"`
-	BaseURL              string `yaml:"base_url"`
-	Reactions            bool   `yaml:"reactions"`
-	AllowInsecureBaseURL bool   `yaml:"allow_insecure_base_url"`
+	AdminUserID int64 `yaml:"admin_user_id"`
+	// AdminUserIDs lists additional trusted hosts. The primary owner
+	// (admin_user_id) is always included implicitly.
+	AdminUserIDs         []int64 `yaml:"admin_user_ids"`
+	BotToken             Secret  `yaml:"bot_token"`
+	BaseURL              string  `yaml:"base_url"`
+	Reactions            bool    `yaml:"reactions"`
+	AllowInsecureBaseURL bool    `yaml:"allow_insecure_base_url"`
 	// GameChatID is no longer used. It is detected only to emit a migration hint.
 	GameChatID int64 `yaml:"game_chat_id"`
 }
@@ -72,13 +75,22 @@ type NPC struct {
 	Countries []string `yaml:"countries"`
 }
 
-// Web is the host-side admin UI. It is enabled only when both credentials are
+// WebUser is one extra panel account bound to a trusted Telegram host for
+// audit. The single web.login/web.password stays compatible.
+type WebUser struct {
+	Login      string `yaml:"login"`
+	Password   Secret `yaml:"password"`
+	TelegramID int64  `yaml:"telegram_id"`
+}
+
+// Web is the host-side admin UI. It is enabled only when credentials are
 // set; otherwise the game binary starts without the web listener.
 type Web struct {
-	Login      string   `yaml:"login"`
-	Password   Secret   `yaml:"password"`
-	Addr       string   `yaml:"addr"`
-	SessionTTL Duration `yaml:"session_ttl"`
+	Login      string    `yaml:"login"`
+	Password   Secret    `yaml:"password"`
+	Users      []WebUser `yaml:"users"`
+	Addr       string    `yaml:"addr"`
+	SessionTTL Duration  `yaml:"session_ttl"`
 }
 
 // File is the raw structure of config.yml after normalization.

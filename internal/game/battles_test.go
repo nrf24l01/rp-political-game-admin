@@ -75,6 +75,11 @@ func TestBattleThreadIsolation(t *testing.T) {
 func TestNPCSlotIdempotent(t *testing.T) {
 	g, _ := setup(t)
 	ctx := t.Context()
+	// A fresh game starts with an empty NPC list; enable ES as the host would.
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		_, eerr := g.setNPCEnabled(ctx, tx, 900, "ES", true)
+		return eerr
+	}))
 	_, err := g.DB.Exec(ctx, `update game set enabled_at=now()`)
 	testkit.Must(t, err)
 	var countries int

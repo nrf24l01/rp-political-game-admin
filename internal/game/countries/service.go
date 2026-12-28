@@ -3,6 +3,7 @@ package countries
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -12,8 +13,9 @@ import (
 
 // Service owns country assignment and NPC switches.
 type Service struct {
-	Repo  *postgres.Repo
-	Admin int64
+	Repo *postgres.Repo
+	// Admins lists trusted hosts; the primary owner is first.
+	Admins []int64
 }
 
 var (
@@ -35,7 +37,7 @@ type Assignment struct {
 // Authorization is repeated here, not inferred from a rendered button.
 func (s *Service) Assign(ctx context.Context, tx pgx.Tx, actorID int64, code string, playerID int64) (Assignment, error) {
 	out := Assignment{Code: Normalize(code), PlayerID: playerID}
-	if actorID != s.Admin {
+	if !slices.Contains(s.Admins, actorID) {
 		return out, ErrForbidden
 	}
 	if playerID <= 0 {
@@ -77,7 +79,7 @@ func (s *Service) Assign(ctx context.Context, tx pgx.Tx, actorID int64, code str
 // setCountryActive pauses or resumes NPC calculation for one country without
 // changing its owner or its NPC switch.
 func (s *Service) SetActive(ctx context.Context, tx pgx.Tx, actorID int64, code string, active bool) error {
-	if actorID != s.Admin {
+	if !slices.Contains(s.Admins, actorID) {
 		return ErrForbidden
 	}
 	code = Normalize(code)
@@ -94,7 +96,7 @@ func (s *Service) SetActive(ctx context.Context, tx pgx.Tx, actorID int64, code 
 // setNPCEnabled flips the administrator switch for a free NPC country. Disabling
 // cancels future and prepared slots; enabling never reopens sent or unknown ones.
 func (s *Service) SetNPCEnabled(ctx context.Context, tx pgx.Tx, actorID int64, code string, enabled bool) (int64, error) {
-	if actorID != s.Admin {
+	if !slices.Contains(s.Admins, actorID) {
 		return 0, ErrForbidden
 	}
 	code = Normalize(code)

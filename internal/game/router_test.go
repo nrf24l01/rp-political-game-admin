@@ -46,7 +46,7 @@ func TestFrozenRoundDoesNotConfirmSaved(t *testing.T) {
 		values(1,20,1,5,1,-100,'A','200 человек',now(),5,900)`)
 	testkit.Must(t, err)
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
-		_, err := g.freezeRound(ctx, tx, 20)
+		_, err := g.freezeRound(ctx, tx, 20, 900)
 		return err
 	}))
 

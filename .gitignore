@@ -5,6 +5,11 @@ config.local.yml
 .env
 .env.*
 
+# Local exports and test artefacts, never part of the repo
+/test-data/
+/.playwright-mcp/
+__pycache__/
+
 # Local game data and user imports
 data/import.json
 data/local/

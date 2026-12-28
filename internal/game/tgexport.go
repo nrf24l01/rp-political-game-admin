@@ -27,17 +27,21 @@ type TgMessage struct {
 
 // ParseTelegramExport reads a Telegram Desktop result.json. eventsThread is
 // the registered «События» topic id. A message counts as reliably inside the
-// topic only when its reply_to_message_id points at the topic root; the
-// Desktop export carries no message_thread_id, so anything else stays
-// unsorted and requires manual selection. fromID..toID bound the range
-// inclusive (toID==0 means «to the end»).
+// topic when a chain of in-chat reply_to_message_id links reaches the topic
+// root, including through parents that lie outside the selected range or are
+// not themselves events. The Desktop export carries no message_thread_id, so
+// anything else stays unsorted and requires manual selection. fromID..toID
+// bound the range inclusive (toID==0 means «to the end»). Replies that point
+// into another chat (reply_to_peer_id of a foreign id) never count, service
+// messages and media-only posts never become events.
 func ParseTelegramExport(raw []byte, eventsThread, fromID, toID int64) ([]TgMessage, error) {
 	var doc struct {
-		Name     string `json:"name"`
+		ID       json.Number `json:"id"`
 		Messages []struct {
 			ID               int64           `json:"id"`
 			Type             string          `json:"type"`
 			Date             string          `json:"date"`
+			DateUnixtime     string          `json:"date_unixtime"`
 			From             string          `json:"from"`
 			FromID           string          `json:"from_id"`
 			Actor            string          `json:"actor"`
@@ -45,15 +49,29 @@ func ParseTelegramExport(raw []byte, eventsThread, fromID, toID int64) ([]TgMess
 			SenderTag        string          `json:"sender_tag"`
 			Text             json.RawMessage `json:"text"`
 			ReplyToMessageID int64           `json:"reply_to_message_id"`
-			SavedFrom        string          `json:"saved_from"`
+			ReplyToPeerID    string          `json:"reply_to_peer_id"`
+			Photo            json.RawMessage `json:"photo"`
 		} `json:"messages"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, fmt.Errorf("%w: result.json", errImportInvalid)
 	}
+	chatID, _ := doc.ID.Int64()
+	if chatID == 0 {
+		chatID, _ = parseTgID(doc.ID.String())
+	}
+	// Index of every export entry (including service and out-of-range ones):
+	// message id -> the in-chat message it replies to. Only links inside the
+	// exported chat are followed; foreign peer ids are dropped here so a
+	// chain never crosses into another topic owner's chat.
+	replies := make(map[int64]int64, len(doc.Messages))
+	for _, m := range doc.Messages {
+		replies[m.ID] = tgReplyTarget(chatID, m.ReplyToMessageID, m.ReplyToPeerID)
+	}
 	out := make([]TgMessage, 0, len(doc.Messages))
 	for _, m := range doc.Messages {
-		// Service messages (joined, migrated, pinned) never become events.
+		// Service messages (joined, migrated, pinned) and media-only posts
+		// without text never become events.
 		if m.Type != "message" || len(m.Text) == 0 {
 			continue
 		}
@@ -62,26 +80,97 @@ func ParseTelegramExport(raw []byte, eventsThread, fromID, toID int64) ([]TgMess
 		}
 		author, ref := tgAuthor(m.FromID, m.From, m.ActorID, m.Actor)
 		text, err := tgText(m.Text)
-		if err != nil {
+		if err != nil || text == "" {
 			continue
 		}
-		date, derr := time.Parse("2006-01-02T15:04:05", m.Date)
-		if derr != nil {
-			date = time.Time{}
-		}
-		// Only a direct reply to the topic root is a reliable topic signal.
-		inTopic := eventsThread != 0 && m.ReplyToMessageID == eventsThread
+		replyTo := replies[m.ID]
+		date := tgDate(m.DateUnixtime, m.Date)
+		// A reliable topic signal is a reply chain of any depth that reaches
+		// the topic root; cycles and missing parents end the walk safely.
+		inTopic := eventsThread != 0 && tgChainRoot(replies, replyTo, eventsThread) == eventsThread
 		out = append(out, TgMessage{
 			ID: m.ID, Author: author, AuthorRef: ref,
 			// The historical tag is only an explicit sender_tag field of the
 			// export. Display names and current usernames of from/actor are
 			// never tags; without the field the tag stays empty.
 			AuthorTag: m.SenderTag,
-			Date:      date, Text: text, ReplyTo: m.ReplyToMessageID, InTopic: inTopic,
-			Reply: m.ReplyToMessageID != 0 || strings.Contains(text, "t.me/"),
+			Date:      date, Text: text, ReplyTo: replyTo, InTopic: inTopic,
+			Reply: replyTo != 0 || strings.Contains(text, "t.me/"),
 		})
 	}
 	return out, nil
+}
+
+// tgReplyTarget keeps a reply link only when it points inside the exported
+// chat. A reply without reply_to_peer_id is always in-chat: the Desktop
+// export omits the peer for ordinary replies. An unknown/foreign peer id
+// makes the link unusable for topic detection and returns 0; when the export
+// carries no parseable chat id a peer id cannot be verified and the link is
+// dropped as a safety measure (direct replies without a peer stay intact).
+func tgReplyTarget(chatID, replyTo int64, peerID string) int64 {
+	if replyTo == 0 {
+		return 0
+	}
+	if peerID == "" {
+		return replyTo
+	}
+	if chatID == 0 {
+		return 0
+	}
+	peer, err := parseTgID(peerID)
+	if err != nil || peer != chatID {
+		return 0
+	}
+	return replyTo
+}
+
+// tgChainRoot walks reply parents up to the root and returns the root id (or
+// 0). Every resolution, including failures, is memoised with path compression
+// so a long thread or a wide cycle costs linear work overall; cycles and
+// missing parents stop the walk safely.
+func tgChainRoot(replies map[int64]int64, from, root int64) int64 {
+	// resolved[id] = root reachable from id, or -1 when the chain ends or
+	// loops without reaching the root.
+	resolved := make(map[int64]int64)
+	var walk func(int64, map[int64]bool) int64
+	walk = func(cur int64, path map[int64]bool) int64 {
+		if cur == 0 {
+			return -1
+		}
+		if r, ok := resolved[cur]; ok {
+			return r
+		}
+		if cur == root {
+			resolved[cur] = root
+			return root
+		}
+		if path[cur] {
+			// Cycle: the reply graph is static, so this outcome is stable.
+			resolved[cur] = -1
+			return -1
+		}
+		path[cur] = true
+		r := walk(replies[cur], path)
+		delete(path, cur)
+		resolved[cur] = r
+		return r
+	}
+	if r := walk(from, map[int64]bool{}); r >= 0 {
+		return r
+	}
+	return 0
+}
+
+// tgDate prefers date_unixtime, which the export always carries, and falls
+// back to the ISO date string for hand-written fixtures.
+func tgDate(unix, iso string) time.Time {
+	if u, err := strconv.ParseInt(unix, 10, 64); err == nil && u > 0 {
+		return time.Unix(u, 0).UTC()
+	}
+	if t, err := time.Parse("2006-01-02T15:04:05", iso); err == nil {
+		return t
+	}
+	return time.Time{}
 }
 
 func tgAuthor(fromID, from, actorID, actor string) (int64, string) {

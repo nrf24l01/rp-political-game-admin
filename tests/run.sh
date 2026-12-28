@@ -10,19 +10,24 @@ cd "$(dirname "$0")/.."
 
 tier="${1:-}"
 case "$tier" in
-integration) tags="integration"; packages="./internal/..." ;;
+integration) tags="integration"; packages="./internal/... ./cmd/engine" ;;
 e2e) tags="e2e"; packages="./tests/e2e" ;;
 upgrade) tags="upgrade"; packages="./tests/upgrade" ;;
 live) tags="live"; packages="./tests/live" ;;
 *) echo "usage: $0 integration|e2e|upgrade|live" >&2; exit 2 ;;
 esac
 
+# Only the live tier needs the extended timeout: reasoning-model stages and
+# multi-minute battle workflows run against the real provider.
+timeout=10m
+[ "$tier" = "live" ] && timeout=20m
+
 if [ "${CONTAINER_TEST:-}" = "1" ]; then
 	if [ -z "${TEST_DATABASE_URL:-}" ]; then
 		echo "CONTAINER_TEST=1 requires TEST_DATABASE_URL" >&2
 		exit 2
 	fi
-	exec go test -race -count=1 -tags "$tags" -timeout 10m $packages
+	exec go test -race -count=1 -tags "$tags" -timeout "$timeout" $packages
 fi
 
 command -v docker >/dev/null 2>&1 || { echo "docker is required for $tier tests" >&2; exit 2; }
@@ -65,4 +70,6 @@ if [ -z "$port" ]; then
 fi
 
 export TEST_DATABASE_URL="postgres://postgres:$password@127.0.0.1:$port/postgres?sslmode=disable"
-exec go test -race -count=1 -tags "$tags" -timeout 10m $packages
+status=0
+go test -race -count=1 -tags "$tags" -timeout "$timeout" $packages || status=$?
+exit "$status"

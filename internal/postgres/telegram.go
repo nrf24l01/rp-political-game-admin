@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"strconv"
 )
 
 // This file owns every SQL statement reachable from a Telegram update handler.
@@ -128,26 +129,31 @@ type BufferItem struct {
 	Msg, Author, Update int64
 	Body                string
 	Sent, Edited        time.Time
+	// SenderTag is the historical tag Telegram reported on arrival. It
+	// stays with the message: when the buffer is replayed into a bound
+	// battle after /bind_war, the side is resolved from it, never from a
+	// current getChatMember hint.
+	SenderTag string
 }
 
-func (r *Repo) PutBuffer(ctx context.Context, tx pgx.Tx, thread, msg, author int64, body string, sent time.Time, edited *time.Time, expires time.Time, updateID int64) error {
-	_, err := tx.Exec(ctx, `insert into thread_buffer(game_id,thread_id,msg_id,author_id,body,sent_at,edited_at,expires_at,update_id)
-		values(1,$1,$2,$3,$4,$5,$6,$7,$8)
-		on conflict(game_id,thread_id,msg_id) do update set body=excluded.body,edited_at=excluded.edited_at,update_id=excluded.update_id
+func (r *Repo) PutBuffer(ctx context.Context, tx pgx.Tx, thread, msg, author int64, tag, body string, sent time.Time, edited *time.Time, expires time.Time, updateID int64) error {
+	_, err := tx.Exec(ctx, `insert into thread_buffer(game_id,thread_id,msg_id,author_id,body,sender_tag,sent_at,edited_at,expires_at,update_id)
+		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9)
+		on conflict(game_id,thread_id,msg_id) do update set body=excluded.body,sender_tag=excluded.sender_tag,edited_at=excluded.edited_at,update_id=excluded.update_id
 		where thread_buffer.edited_at is null or excluded.edited_at >= thread_buffer.edited_at`,
-		thread, msg, author, body, sent, edited, expires, updateID)
+		thread, msg, author, body, tag, sent, edited, expires, updateID)
 	return err
 }
 
 func (r *Repo) BufferedMessages(ctx context.Context, tx pgx.Tx, thread int64) ([]BufferItem, error) {
-	rows, err := tx.Query(ctx, `select msg_id,author_id,body,sent_at,coalesce(edited_at,sent_at),update_id from thread_buffer
+	rows, err := tx.Query(ctx, `select msg_id,author_id,body,sender_tag,sent_at,coalesce(edited_at,sent_at),update_id from thread_buffer
 		where game_id=1 and thread_id=$1 and expires_at>now() order by sent_at,msg_id`, thread)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (BufferItem, error) {
 		var b BufferItem
-		err := row.Scan(&b.Msg, &b.Author, &b.Body, &b.Sent, &b.Edited, &b.Update)
+		err := row.Scan(&b.Msg, &b.Author, &b.Body, &b.SenderTag, &b.Sent, &b.Edited, &b.Update)
 		return b, err
 	})
 }
@@ -284,7 +290,9 @@ type CountryListItem struct {
 }
 
 func (r *Repo) CountryList(ctx context.Context, tx pgx.Tx) ([]CountryListItem, error) {
-	rows, err := tx.Query(ctx, `select code,title,coalesce(player_id,0),active,npc_order is not null,npc_enabled
+	// NPC membership is the npc_enabled switch alone: dynamic countries have
+	// no npc_order, so the order column is not a membership indicator.
+	rows, err := tx.Query(ctx, `select code,title,coalesce(player_id,0),active,npc_enabled,npc_enabled
 		from country where game_id=1 order by npc_order nulls last, code`)
 	if err != nil {
 		return nil, err
@@ -298,7 +306,9 @@ func (r *Repo) CountryList(ctx context.Context, tx pgx.Tx) ([]CountryListItem, e
 
 func (r *Repo) CountryDetail(ctx context.Context, tx pgx.Tx, code string) (CountryListItem, error) {
 	var c CountryListItem
-	err := tx.QueryRow(ctx, `select code,title,coalesce(player_id,0),active,npc_order is not null,npc_enabled
+	// NPC membership is presence in the schedule order, not scenario data:
+	// any country without an owner can be enabled by the host.
+	err := tx.QueryRow(ctx, `select code,title,coalesce(player_id,0),active,player_id is null,npc_enabled
 		from country where game_id=1 and code=$1`, code).
 		Scan(&c.Code, &c.Title, &c.Player, &c.Active, &c.NPC, &c.NPCEnabled)
 	return c, err
@@ -399,6 +409,13 @@ func (r *Repo) LoadUI(ctx context.Context, tx pgx.Tx, user int64) (UIState, erro
 	return s, err
 }
 
+// ClearUIFlowThread drops the bind_war wizards of every user that point at
+// one thread: a stale side-choice wizard never survives the decision.
+func (r *Repo) ClearUIFlowThread(ctx context.Context, tx pgx.Tx, flow string, thread int64) error {
+	_, err := tx.Exec(ctx, `delete from ui_state where flow=$1 and data->>'thread'=$2::text`, flow, strconv.FormatInt(thread, 10))
+	return err
+}
+
 func (r *Repo) ClearUI(ctx context.Context, tx pgx.Tx, user int64) error {
 	_, err := tx.Exec(ctx, `delete from ui_state where user_id=$1`, user)
 	return err
@@ -437,10 +454,10 @@ func (r *Repo) NextBattleInputRev(ctx context.Context, tx pgx.Tx, thread int64, 
 	return rev, err
 }
 
-func (r *Repo) InsertBattlePart(ctx context.Context, tx pgx.Tx, thread, round, msg, rev, sourceChat int64, part int, side, body string, sent, edited time.Time, updateID, author int64) error {
-	_, err := tx.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,sent_at,edited_at,update_id,author_id)
-		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-		thread, round, msg, rev, sourceChat, part, side, body, sent, edited, updateID, author)
+func (r *Repo) InsertBattlePart(ctx context.Context, tx pgx.Tx, thread, round, msg, rev, sourceChat int64, part int, side, body string, sent, edited time.Time, updateID, author int64, senderTag string) error {
+	_, err := tx.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,sender_tag,sent_at,edited_at,update_id,author_id)
+		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+		thread, round, msg, rev, sourceChat, part, side, body, senderTag, sent, edited, updateID, author)
 	return err
 }
 
@@ -448,6 +465,62 @@ func (r *Repo) AdminDMLookup(ctx context.Context, tx pgx.Tx) (int64, error) {
 	var id int64
 	err := tx.QueryRow(ctx, `select coalesce(admin_dm,0) from game where id=1`).Scan(&id)
 	return id, err
+}
+
+// UpsertAdminHost registers a trusted host's DM chat. Each host keeps its own
+// chat: a second host starting the bot never overwrites the first one's DM.
+func (r *Repo) UpsertAdminHost(ctx context.Context, tx pgx.Tx, user, chat int64) error {
+	_, err := tx.Exec(ctx, `insert into admin_host(user_id,dm_chat) values($1,$2)
+		on conflict (user_id) do update set dm_chat=excluded.dm_chat`, user, chat)
+	return err
+}
+
+// AdminHostDM returns the personal DM chat of one host, 0 when unknown.
+func (r *Repo) AdminHostDM(ctx context.Context, tx pgx.Tx, user int64) (int64, error) {
+	var chat int64
+	err := tx.QueryRow(ctx, `select dm_chat from admin_host where user_id=$1`, user).Scan(&chat)
+	if err != nil {
+		return 0, err
+	}
+	return chat, nil
+}
+
+// AllAdminHostDMs returns the DM chats of every known host plus the legacy
+// shared admin_dm, deduplicated. Notifications go to all of them.
+func (r *Repo) AllAdminHostDMs(ctx context.Context, q Pool) ([]int64, error) {
+	rows, err := q.Query(ctx, `select chat from (
+		select dm_chat as chat from admin_host where dm_chat<>0
+		union select coalesce(admin_dm,0) from game where id=1
+	) d where d.chat<>0 order by chat`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var chat int64
+		if err := rows.Scan(&chat); err != nil {
+			return nil, err
+		}
+		out = append(out, chat)
+	}
+	return out, rows.Err()
+}
+
+// SetBattleInitiator records which host froze a round; the draft stays
+// confidential to that host.
+func (r *Repo) SetBattleInitiator(ctx context.Context, tx pgx.Tx, thread, round, user int64) error {
+	_, err := tx.Exec(ctx, `update battle set initiator=$3 where game_id=1 and thread_id=$1 and round_no=$2`,
+		thread, round, user)
+	return err
+}
+
+// BattleInitiator returns the host who froze the round, 0 for legacy rows.
+func (r *Repo) BattleInitiator(ctx context.Context, tx pgx.Tx, thread, round int64) (int64, error) {
+	var user int64
+	err := tx.QueryRow(ctx, `select initiator from battle where game_id=1 and thread_id=$1 and round_no=$2`,
+		thread, round).Scan(&user)
+	return user, err
 }
 
 // CountryForUpdate locks one country row for an assignment transaction.
@@ -483,8 +556,10 @@ func (r *Repo) SetCountryActive(ctx context.Context, tx pgx.Tx, code string, act
 }
 
 func (r *Repo) SetNPCEnabled(ctx context.Context, tx pgx.Tx, code string, enabled bool) (int64, error) {
+	// NPC membership is the switch itself: any ownerless country qualifies,
+	// including dynamic ones outside the scenario seed.
 	tag, err := tx.Exec(ctx, `update country set npc_enabled=$2
-		where game_id=1 and code=$1 and player_id is null and npc_order is not null`, code, enabled)
+		where game_id=1 and code=$1 and player_id is null`, code, enabled)
 	if err != nil {
 		return 0, err
 	}
@@ -563,4 +638,16 @@ func (r *Repo) TakeImportPreview(ctx context.Context, tx pgx.Tx, user int64) (st
 func (r *Repo) GameRowExists(ctx context.Context, q Pool) error {
 	var one int
 	return q.QueryRow(ctx, `select 1 from game where id=1`).Scan(&one)
+}
+
+// MarkCommandSeen records a command once per chat+message. It returns false
+// when the same command on the same message (an edited_message carrying a new
+// update_id) was already applied, so its confirmation is not repeated.
+func (r *Repo) MarkCommandSeen(ctx context.Context, tx pgx.Tx, chat, msg int64, command string) (bool, error) {
+	tag, err := tx.Exec(ctx, `insert into cmd_seen(chat_id,msg_id,command) values($1,$2,$3) on conflict do nothing`,
+		chat, msg, command)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }

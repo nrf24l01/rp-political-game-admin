@@ -5,8 +5,16 @@
 {{define "ask_queued"}}Вопрос принят, ответ придёт в эту ветку.{{end}}
 {{define "battle_registered"}}B{{.No}} · {{if .PartyA}}{{.PartyA}}{{else}}сторона A{{end}} и {{if .PartyB}}{{.PartyB}}{{else}}сторона B{{end}} · раунд {{.Round}}{{end}}
 {{define "battle_bound"}}Ветка привязана к бою B{{.No}} · раунд {{.Round}}.{{end}}
+{{define "bind_war_bound"}}Топик привязан к бою B{{.No}}. Стороны пока не определены — выберите их в личной переписке.{{end}}
+{{define "bind_war_dm"}}Бой B{{.No}} · раунд {{.Round}}{{if .PartyA}} · {{.PartyA}} против {{.PartyB}}{{end}} · {{.Status}}. Накопленные сообщения топика подхвачены, стороны назначены. Кнопка «Рассчитать» закрывает раунд без других команд.{{end}}
+{{define "bind_war_wizard"}}Выберите сторону {{if eq .Step "b"}}B (после {{.A}}){{else}}A{{end}} для боя в выбранном топике.{{end}}
+{{define "bind_war_start_hint"}}Топик боя привязан. Чтобы выбрать стороны кнопками, напишите боту /start в личной переписке — мастер придёт туда.{{end}}
+{{define "bind_war_dm_hint"}}Бой привязан, но личка с ботом не открыта: напишите боту /start и повторите /bind_war — статус и кнопка «Рассчитать» придут в личку.{{end}}
+{{define "bind_war_done"}}Стороны боя B{{.No}}: {{.PartyA}} против {{.PartyB}}. Накопленные сообщения распределены.{{end}}
+{{define "side_conflict"}}Вы назначены другой стороне: командовать за противника нельзя.{{end}}
 {{define "check_started"}}Расчёт B{{.No}} начат.{{end}}
 {{define "check_no_inputs"}}Для этого раунда нет доступных вводных{{end}}
+{{define "check_no_parties"}}Стороны боя не определены: выберите их в личной переписке (/bind_war повторно откроет мастер).{{end}}
 {{define "input_saved"}}Вводная сохранена.{{end}}
 {{define "assign_invalid_player"}}Нужен положительный числовой Telegram ID игрока.{{end}}
 {{define "country_not_found"}}Страна не найдена в этой партии. {{end}}
@@ -35,7 +43,7 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{define "bind_only_admin"}}Привязывать ветку может только ведущий.{{end}}
 {{define "need_reply"}}Ответьте этой командой на нужное сообщение.{{end}}
 {{define "resolve_only"}}Запускать расчёт может только ведущий.{{end}}
-{{define "battle_bound_needed"}}Сначала привяжите ветку командой /battle.{{end}}
+{{define "battle_bound_needed"}}Сначала привяжите ветку боя: /bind_war в топике боя или /battle A B.{{end}}
 {{define "note_saved"}}Уточнение сохранено для раунда.{{end}}
 {{define "btn_state"}}Состояние игры{{end}}
 {{define "btn_battles"}}Бои{{end}}
@@ -49,7 +57,7 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{define "correction_saved"}}Разбор E{{.Msg}}.{{.Rev}} исправлен, зависимые данные пересобираются.{{end}}
 {{define "menu_main"}}Главное меню. Выберите действие кнопкой ниже.{{end}}
 {{define "menu_player"}}Здравствуйте. Публичная история — в ветке «События». Здесь можно задать вопрос или посмотреть подсказку.{{end}}
-{{define "menu_help_admin"}}Кнопки закрывают обычные действия. Команды остаются для опытных: /bind_events, /status, /ask, /battle, /check, /round, /close, /note, /secret, /void, /correct, /import_preview, /import_commit, /schedule_on, /reconcile.{{end}}
+{{define "menu_help_admin"}}Кнопки закрывают обычные действия. Команды остаются для опытных: /bind_events, /bind_war, /status, /ask, /battle, /check, /round, /close, /note, /secret, /void, /correct, /import_preview, /import_commit, /schedule_on, /reconcile.{{end}}
 {{define "menu_help_player"}}Пишите в «События» обычным текстом. Вопрос можно задать здесь простым сообщением или кнопкой «Задать вопрос». /status в ответ на публикацию покажет, разобрана ли она.{{end}}
 {{define "menu_events"}}{{if .Posts}}{{range .Posts}}• {{.Preview}}
 {{end}}{{else}}Пока нет публичных сообщений.{{end}}{{end}}
@@ -65,6 +73,8 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{if eq .Step "until"}}Выберите срок действия.{{else if eq .Step "text"}}Отправьте текст секрета одним сообщением.{{end}}{{end}}
 {{define "date_prompt"}}Введите игровую дату в формате ГГГГ-ММ-ДД.{{end}}
 {{define "assign_prompt"}}Введите Telegram user ID нового игрока для страны {{.Code}}.{{end}}
+{{define "npc_list_prompt"}}Отправьте список NPC-стран, по одному названию в строке. Страны из списка включаются, остальные выключаются; владельцы не меняются.{{end}}
+{{define "npc_list_done"}}Список NPC-стран заменён: включено {{.Count}}.{{end}}
 {{define "note_prompt"}}Отправьте текст уточнения для B{{.No}}. Он будет учтён только в расчёте.{{end}}
 {{define "ask_prompt"}}Напишите вопрос одним сообщением.{{end}}
 {{define "secret_saved_wizard"}}Секрет сохранён. Аудитория: {{.Audience}}.{{if .Until}} Срок до {{.Until}}.{{else}} Бессрочно.{{end}}{{end}}
@@ -79,6 +89,7 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{define "btn_help"}}Как играть{{end}}
 {{define "btn_set_date"}}Задать дату{{end}}
 {{define "btn_import_check"}}Проверить выгрузку{{end}}
+{{define "btn_npc_list"}}Список NPC-стран{{end}}
 {{define "btn_import_commit"}}Импортировать{{end}}
 {{define "btn_resolve"}}Рассчитать{{end}}
 {{define "btn_rerun"}}Повторить расчёт{{end}}

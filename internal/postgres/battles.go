@@ -27,6 +27,132 @@ func (r *Repo) NextBattleNo(ctx context.Context, tx pgx.Tx) (int64, error) {
 	return no, err
 }
 
+// RoundAuthors returns every real author with text in the topic: the
+// buffered messages and the stored battle inputs, stable order.
+func (r *Repo) RoundAuthors(ctx context.Context, tx pgx.Tx, thread int64) ([]int64, error) {
+	rows, err := tx.Query(ctx, `select author_id from (
+		select author_id from battle_input where game_id=1 and thread_id=$1
+		union select author_id from thread_buffer where game_id=1 and thread_id=$1
+	) a where a.author_id>0 order by a.author_id`, thread)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// AuthorHistoricalTags returns the distinct historical sender tags one
+// author arrived with in the topic — in the buffer and in the stored
+// inputs alike, stable order.
+func (r *Repo) AuthorHistoricalTags(ctx context.Context, tx pgx.Tx, thread, author int64) ([]string, error) {
+	rows, err := tx.Query(ctx, `select distinct sender_tag from (
+		select sender_tag from thread_buffer where game_id=1 and thread_id=$1 and author_id=$2 and sender_tag<>''
+		union select sender_tag from battle_input where game_id=1 and thread_id=$1 and author_id=$2 and sender_tag<>''
+	) t order by sender_tag`, thread, author)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var tag string
+		if err := rows.Scan(&tag); err != nil {
+			return nil, err
+		}
+		out = append(out, tag)
+	}
+	return out, rows.Err()
+}
+
+// RedistributeUnknown reassigns the stored unknown inputs of a battle to
+// the sides through the real player assignment of their authors. It runs
+// once the two sides are decided; a bound side is never touched.
+// RedistributeUnknown reassigns the stored unknown inputs of a battle to
+// the decided sides: first through the real player assignment of their
+// authors, then through the historical sender tags they arrived with. A
+// bound side is never touched; the historical tag is never overwritten by
+// a current hint.
+// RedistributeUnknown reassigns the stored unknown inputs of the current
+// open round to the decided sides, through the real player assignment of
+// their authors. Frozen and past rounds are never touched.
+func (r *Repo) RedistributeUnknown(ctx context.Context, tx pgx.Tx, thread int64, a, b string) (int64, error) {
+	tag, err := tx.Exec(ctx, `update battle_input bi set side = case c.code when $2 then 'A' when $3 then 'B' end
+		from country c, battle bt
+		where bi.game_id=1 and bi.thread_id=$1 and bi.side='unknown'
+		  and bt.game_id=1 and bt.thread_id=$1 and bt.round_no=bi.round_no and bt.status='open'
+		  and c.game_id=1 and c.player_id=bi.author_id and c.code in ($2,$3)`, thread, a, b)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// UnknownTaggedInput is one stored unknown input with its historical tag
+// and the author's real assignment; both travel so a conflicting author is
+// never assigned by guesswork.
+type UnknownTaggedInput struct {
+	Thread, Round, Msg, Rev int64
+	Part                    int
+	SenderTag, Assigned     string
+}
+
+// UnknownTaggedInputs lists the stored unknown inputs of the current open
+// round that arrived with a historical sender tag, stable order. Frozen
+// and past rounds are excluded.
+func (r *Repo) UnknownTaggedInputs(ctx context.Context, tx pgx.Tx, thread int64) ([]UnknownTaggedInput, error) {
+	rows, err := tx.Query(ctx, `select bi.thread_id,bi.round_no,bi.msg_id,bi.rev,bi.part_no,bi.sender_tag,
+			coalesce((select c.code from country c where c.game_id=1 and c.player_id=bi.author_id limit 1),'')
+		from battle_input bi, battle bt
+		where bi.game_id=1 and bi.thread_id=$1 and bi.side='unknown' and bi.sender_tag<>''
+		  and bt.game_id=1 and bt.thread_id=bi.thread_id and bt.round_no=bi.round_no and bt.status='open'
+		order by bi.sent_at,bi.source_chat,bi.msg_id,bi.part_no`, thread)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UnknownTaggedInput
+	for rows.Next() {
+		var v UnknownTaggedInput
+		if err := rows.Scan(&v.Thread, &v.Round, &v.Msg, &v.Rev, &v.Part, &v.SenderTag, &v.Assigned); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// SetInputSide pins the decided side of one stored input of the current
+// open round; the exact revision and part are addressed. Frozen and past
+// rounds never change.
+func (r *Repo) SetInputSide(ctx context.Context, tx pgx.Tx, thread, round, msg, rev int64, part int, side string) error {
+	_, err := tx.Exec(ctx, `update battle_input bi set side=$6
+		from battle bt
+		where bi.game_id=1 and bi.thread_id=$1 and bi.round_no=$2 and bi.msg_id=$3 and bi.rev=$4
+		  and bi.part_no=$5 and bi.side='unknown'
+		  and bt.game_id=1 and bt.thread_id=bi.thread_id and bt.round_no=bi.round_no and bt.status='open'`,
+		thread, round, msg, rev, part, side)
+	return err
+}
+
+// UpdateParties stores the sides of a bound battle. A side already bound is
+// never overwritten: repeated /bind_war on the same topic is idempotent and
+// keeps the first trusted decision.
+func (r *Repo) UpdateParties(ctx context.Context, tx pgx.Tx, thread int64, a, b string) error {
+	_, err := tx.Exec(ctx, `update battle set party_a=coalesce(nullif(party_a,''),nullif($2,'')),
+		party_b=coalesce(nullif(party_b,''),nullif($3,''))
+		where game_id=1 and thread_id=$1 and round_no=(select max(round_no) from battle where game_id=1 and thread_id=$1)`,
+		thread, a, b)
+	return err
+}
+
 func (r *Repo) InsertBattle(ctx context.Context, tx pgx.Tx, thread, round, no int64, a, b, status string) error {
 	_, err := tx.Exec(ctx, `insert into battle(game_id,thread_id,round_no,battle_no,party_a,party_b,status,version)
 		values(1,$1,$2,$3,nullif($4,''),nullif($5,''),$6,0)`, thread, round, no, a, b, status)
@@ -137,9 +263,9 @@ func (r *Repo) BattleVersionStatus(ctx context.Context, tx pgx.Tx, thread, round
 }
 
 // InsertBattlePart stores one parsed part of a battle input with its exact revision.
-func (r *Repo) InsertBattlePartFull(ctx context.Context, tx pgx.Tx, thread, round, msg, rev, sourceChat int64, part int, side, body string, sent time.Time, edited *time.Time, updateID, author int64) error {
-	_, err := tx.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,sent_at,edited_at,update_id,author_id)
-		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-		thread, round, msg, rev, sourceChat, part, side, body, sent, edited, updateID, author)
+func (r *Repo) InsertBattlePartFull(ctx context.Context, tx pgx.Tx, thread, round, msg, rev, sourceChat int64, part int, side, body string, sent time.Time, edited *time.Time, updateID, author int64, senderTag string) error {
+	_, err := tx.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,sender_tag,sent_at,edited_at,update_id,author_id)
+		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+		thread, round, msg, rev, sourceChat, part, side, body, senderTag, sent, edited, updateID, author)
 	return err
 }

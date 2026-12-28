@@ -4,6 +4,7 @@ package secrets
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,8 +24,9 @@ var (
 
 // Service creates restricted and arbiter notes with one rights check.
 type Service struct {
-	Repo  *postgres.Repo
-	Admin int64
+	Repo *postgres.Repo
+	// Admins lists trusted hosts; the primary owner is first.
+	Admins []int64
 }
 
 // Created is a stored secret with the resolved audience.
@@ -37,7 +39,7 @@ type Created struct {
 // Create stores a secret for the given countries and explicit users.
 func (s *Service) Create(ctx context.Context, tx pgx.Tx, actor int64, countries []string, users []int64, until, body string) (Created, error) {
 	var out Created
-	if actor != s.Admin {
+	if !slices.Contains(s.Admins, actor) {
 		return out, ErrForbidden
 	}
 	if len(countries) == 0 || strings.TrimSpace(body) == "" {
@@ -56,7 +58,7 @@ func (s *Service) Create(ctx context.Context, tx pgx.Tx, actor int64, countries 
 	if until != "" {
 		end = &until
 	}
-	aud := []int64{s.Admin}
+	aud := append([]int64{}, s.Admins...)
 	aud = append(aud, users...)
 	players, err := s.Repo.PlayerCountries(ctx, tx, countries)
 	if err != nil {
@@ -78,7 +80,7 @@ func (s *Service) Create(ctx context.Context, tx pgx.Tx, actor int64, countries 
 
 // CreateNote stores an arbiter note for a battle and returns its round.
 func (s *Service) CreateNote(ctx context.Context, tx pgx.Tx, actor int64, battleNo int64, body string) (int, error) {
-	if actor != s.Admin {
+	if !slices.Contains(s.Admins, actor) {
 		return 0, ErrForbidden
 	}
 	if strings.TrimSpace(body) == "" {
@@ -100,7 +102,7 @@ func (s *Service) CreateNote(ctx context.Context, tx pgx.Tx, actor int64, battle
 		return 0, err
 	}
 	id := uuid.NewString()
-	if err := s.Repo.AddNote(ctx, tx, id, day, []int64{s.Admin}, body, parties); err != nil {
+	if err := s.Repo.AddNote(ctx, tx, id, day, append([]int64{}, s.Admins...), body, parties); err != nil {
 		return 0, err
 	}
 	audit.Secret(id, 1, "note_created", parties, 1, day, "", true)

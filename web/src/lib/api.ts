@@ -1,4 +1,6 @@
 // API client: session cookie auth, CSRF header on mutations, SSE progress.
+// CSRF token restored from /api/me after a page reload; every mutation
+// carries it. Cleared on logout.
 let csrf = ''
 
 export class ApiError extends Error {
@@ -25,22 +27,45 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 }
 
 export const api = {
-  me: () => request<{ login: string; csrf?: string }>('GET', '/api/me'),
+  me: async () => {
+    const out = await request<{ login: string; csrf?: string }>('GET', '/api/me')
+    // A live sessioncookie survives F5: restore the CSRF so mutations (and
+    // logout itself) keep working without a re-login.
+    if (out.csrf) csrf = out.csrf
+    return out
+  },
   login: async (login: string, password: string) => {
     const out = await request<{ login: string; csrf: string }>('POST', '/api/login', { login, password })
     csrf = out.csrf
     return out
   },
-  logout: () => request<{ ok: boolean }>('POST', '/api/logout'),
+  logout: async () => {
+    const out = await request<{ ok: boolean }>('POST', '/api/logout')
+    csrf = ''
+    return out
+  },
   overview: () => request<Overview>('GET', '/api/overview'),
-  events: (f: { country?: string; query?: string; from?: string; to?: string; limit?: number }) => {
+  events: (f: { countries?: string[]; country?: string; query?: string; from?: string; to?: string; limit?: number }) => {
     const q = new URLSearchParams()
-    for (const [k, v] of Object.entries(f)) if (v) q.set(k, String(v))
+    if (f.countries?.length) q.set('countries', f.countries.join(','))
+    for (const [k, v] of Object.entries(f)) if (v && k !== 'countries') q.set(k, String(v))
     return request<{ events: EventRow[] }>('GET', `/api/events?${q}`)
   },
+  parseStatus: () => request<ParseStatus>('GET', '/api/parse-status'),
+  setNPCList: (list: string) => request<{ count: number }>('POST', '/api/countries/npc-list', { list }),
+  npcList: () => request<{ list: string }>('GET', '/api/countries/npc-list'),
   addEvent: (e: AddEventRequest) => request('POST', '/api/events', e),
+  retryExtract: (e: { msg_id: number; rev: number }) =>
+    request<{ ok: boolean }>('POST', '/api/events/retry-extract', e),
   countries: () => request<{ countries: Country[] }>('GET', '/api/countries'),
-  assignCountry: (code: string, player: number) =>
+  countryTitles: () => request<{ titles: CountryTitle[] }>('GET', '/api/countries/titles'),
+  addCountryTitle: (title: string) => request<{ code: string }>('POST', '/api/countries/titles', { title }),
+  renameCountryTitle: (code: string, title: string) => request('POST', `/api/country-titles/${encodeURIComponent(code)}`, { title }),
+deleteCountryTitle: (code: string) => request('DELETE', `/api/country-titles/${encodeURIComponent(code)}`),
+  releaseCountry: (code: string) =>
+    request<{ code: string; former_player: number; released: boolean }>(
+      'POST', `/api/countries/${encodeURIComponent(code)}/release`)
+,  assignCountry: (code: string, player: number) =>
     request('POST', `/api/countries/${encodeURIComponent(code)}/assign`, { player }),
   setCountryActive: (code: string, active: boolean) =>
     request('POST', `/api/countries/${encodeURIComponent(code)}/active`, { active }),
@@ -50,6 +75,9 @@ export const api = {
   setTag: (tag: string, country: string, player: number) => request('POST', '/api/players/tag', { tag, country, player }),
   fetchTagHints: (authors: number[] = []) => request<{ hints: { author: number; tag?: string; error?: string }[] }>('POST', '/api/players/fetch-tags', { authors }),
   suggestTags: () => request<{ suggestions: Suggestion[] }>('POST', '/api/players/suggest'),
+  resolveUnknownTag: (tag: string, author: number, texts: string[] = []) =>
+    request<{ tag: string; code?: string; known: boolean; pending?: boolean; reason?: string }>(
+      'POST', '/api/players/resolve-tag', { tag, author, texts }),
   knowledge: (country: string, query: string, day?: string) => {
     const q = new URLSearchParams()
     if (country) q.set('country', country)
@@ -73,6 +101,12 @@ export const api = {
   importPause: () => request('POST', '/api/import/pause'),
   importResume: () => request('POST', '/api/import/resume'),
   stats: () => request<Record<string, number>>('GET', '/api/stats'),
+  llmCalls: (f: LLMCallFilter) => {
+    const q = new URLSearchParams()
+    for (const [k, v] of Object.entries(f)) if (v) q.set(k, String(v))
+    return request<{ calls: LLMCallRow[] }>('GET', `/api/llmcalls?${q}`)
+  },
+  llmCall: (id: string) => request<LLMCallFull>('GET', `/api/llmcalls/${encodeURIComponent(id)}`),
   journal: () => request<{ events: EventRow[] }>('GET', '/api/journal'),
 }
 
@@ -87,6 +121,16 @@ export interface EventRow {
   body: string
   author_id: number
   sender_tag: string
+  affected: string
+  extract_failed: boolean
+}
+export interface ParseStatus {
+  posts: Record<string, string>
+  pending: number
+  active: number
+  done: number
+  failed: number
+  total: number
 }
 export interface Country {
   code: string
@@ -95,6 +139,12 @@ export interface Country {
   npc_order: number | null
   active: boolean
   npc_enabled: boolean
+}
+export interface CountryTitle {
+  code: string
+  title: string
+  aliases: string[]
+  legacy: boolean
 }
 export interface Player {
   author: number
@@ -113,7 +163,7 @@ export interface Players {
   bindings: Binding[]
   conflicts: Binding[]
 }
-export interface AddEventRequest { country: string; day: string; text: string; source: string }
+export interface AddEventRequest { country: string; countries?: string[]; day: string; text: string; source: string }
 export interface SandboxRequest {
   party_a: string
   party_b: string
@@ -156,4 +206,32 @@ export interface KnowledgePage {
   snapshot: number
   facts: FactView[]
   sources: SourceView[]
+}
+export interface LLMCallFilter {
+  from?: string
+  to?: string
+  stage?: string
+  task?: string
+  status?: string
+  limit?: number
+  offset?: number
+}
+export interface LLMCallRow {
+  attempt_id: string
+  started_at: string
+  model: string
+  stage: string
+  task: string
+  status: string
+  http_status: number
+  tokens_in: number
+  tokens_out: number
+  cost_usd: number | null
+  duration_ms: number
+  error?: string
+}
+export interface LLMCallFull extends LLMCallRow {
+  request_body: string
+  response_body: string
+  finished_at?: string
 }

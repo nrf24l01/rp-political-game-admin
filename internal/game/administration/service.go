@@ -26,8 +26,9 @@ type Item struct {
 
 // Service owns import verification and the game calendar.
 type Service struct {
-	Repo  *postgres.Repo
-	Admin int64
+	Repo *postgres.Repo
+	// Admins lists trusted hosts; used only for audit attribution.
+	Admins []int64
 }
 
 // Preview counts new and duplicate items with one batched query.
@@ -80,7 +81,7 @@ func (s *Service) Commit(ctx context.Context, tx pgx.Tx, items []Item, hash stri
 		}
 		count++
 	}
-	audit.Command(0, 0, 0, s.Admin, 0, "/import_commit", "applied", map[string]any{"items": count, "hash": hash})
+	audit.Command(0, 0, 0, s.Admins[0], 0, "/import_commit", "applied", map[string]any{"items": count, "hash": hash})
 	return count, nil
 }
 

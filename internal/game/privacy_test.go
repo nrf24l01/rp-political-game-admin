@@ -107,7 +107,7 @@ func TestRevocationInvalidatesAttempt08(t *testing.T) {
 	testkit.Must(t, err)
 	var job *pb.Job
 	err = g.transaction(ctx, func(tx pgx.Tx) error {
-		job, err = g.freezeRound(ctx, tx, thread)
+		job, err = g.freezeRound(ctx, tx, thread, 900)
 		return err
 	})
 	testkit.Must(t, err)
@@ -161,7 +161,7 @@ func TestUnknownDeliveryNoRetry07(t *testing.T) {
 	testkit.Must(t, err)
 	var job *pb.Job
 	err = g.transaction(ctx, func(tx pgx.Tx) error {
-		job, err = g.freezeRound(ctx, tx, thread)
+		job, err = g.freezeRound(ctx, tx, thread, 900)
 		return err
 	})
 	testkit.Must(t, err)
@@ -192,9 +192,16 @@ func TestUnknownDeliveryNoRetry07(t *testing.T) {
 func TestNPCCancelOnPlayer20(t *testing.T) {
 	g, _ := setup(t)
 	ctx := t.Context()
+	// A fresh game starts with an empty NPC list; enable ES as the host would.
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		_, err := g.setNPCEnabled(ctx, tx, 900, "ES", true)
+		return err
+	}))
+	var head, access, config int64
+	testkit.Must(t, g.DB.QueryRow(ctx, `select head,access_revision,config_revision from game where id=1`).Scan(&head, &access, &config))
 	var job *pb.Job
 	err := g.transaction(ctx, func(tx pgx.Tx) error {
-		j, err := g.enqueueWithInput(ctx, tx, bus.NPC, "slot-1", uuid.NewString(), 1, &pb.Versions{Snapshot: 0}, Meta{Country: "ES", Day: "1936-06-02", Thread: 10}, time.Now().Add(time.Hour))
+		j, err := g.enqueueWithInput(ctx, tx, bus.NPC, "slot-1", uuid.NewString(), 1, &pb.Versions{Snapshot: uint64(head), AccessRevision: uint64(access), ConfigRevision: uint64(config)}, Meta{Country: "ES", Day: "1936-06-02", Thread: 10}, time.Now().Add(time.Hour))
 		if err != nil {
 			return err
 		}
@@ -239,6 +246,11 @@ var _ = json.Marshal
 func TestNPCPublishHappyPath(t *testing.T) {
 	g, _ := setup(t)
 	ctx := t.Context()
+	// A fresh game starts with an empty NPC list; enable ES as the host would.
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		_, eerr := g.setNPCEnabled(ctx, tx, 900, "ES", true)
+		return eerr
+	}))
 	_, err := g.DB.Exec(ctx, `update game set enabled_at=now()`)
 	testkit.Must(t, err)
 	g.Now = func() time.Time { return time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC) }
@@ -246,6 +258,7 @@ func TestNPCPublishHappyPath(t *testing.T) {
 		values(1,'2036-01-01',0,'ES',now(),'waiting',0)`)
 	testkit.Must(t, err)
 	g.startSlots(ctx)
+
 	var job *pb.Job
 	var jobID string
 	err = g.transaction(ctx, func(tx pgx.Tx) error {
@@ -299,12 +312,12 @@ func TestBattleRerun24(t *testing.T) {
 	testkit.Must(t, err)
 	var first *pb.Job
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
-		first, err = g.freezeRound(ctx, tx, 30)
+		first, err = g.freezeRound(ctx, tx, 30, 900)
 		return err
 	}))
 	// A calculation in flight must not be duplicated.
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
-		if _, err := g.rerunRound(ctx, tx, 30); err == nil || err.Error() != "already_running" {
+		if _, err := g.rerunRound(ctx, tx, 30, 900); err == nil || err.Error() != "already_running" {
 			t.Fatalf("expected already_running, got %v", err)
 		}
 		return nil
@@ -314,7 +327,7 @@ func TestBattleRerun24(t *testing.T) {
 	testkit.Must(t, err)
 	var second *pb.Job
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
-		second, err = g.rerunRound(ctx, tx, 30)
+		second, err = g.rerunRound(ctx, tx, 30, 900)
 		return err
 	}))
 	if second == nil || second.JobId == first.JobId || second.InputId == first.InputId {

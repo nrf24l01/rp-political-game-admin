@@ -12,7 +12,7 @@ import (
 // Sender is the outbound transport port. It speaks primitives and reports a
 // definite refusal separately from an ambiguous outcome.
 type Sender interface {
-	Send(ctx context.Context, chat, thread, reply, edit int64, text string) (msgID int64, rejected bool, err error)
+	Send(ctx context.Context, chat, thread, reply, edit int64, text string, buttons [][]postgres.TelegramButton) (msgID int64, rejected bool, err error)
 	Ack(ctx context.Context, id string) error
 }
 
@@ -53,7 +53,7 @@ func (s *Service) sendIntents(ctx context.Context, items []postgres.ClaimedInten
 		if item.Edit != 0 {
 			mode = "edit"
 		}
-		msgID, rejected, err := s.Sender.Send(ctx, item.Chat, item.Thread, item.ReplyTo, item.Edit, item.Body)
+		msgID, rejected, err := s.Sender.Send(ctx, item.Chat, item.Thread, item.ReplyTo, item.Edit, item.Body, item.Buttons)
 		status, code := "sent", ""
 		switch {
 		case rejected:

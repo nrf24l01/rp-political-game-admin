@@ -53,6 +53,14 @@ func (p *stubProvider) FetchTagHints(_ context.Context, authors []int64) (any, e
 func (p *stubProvider) Knowledge(_ context.Context, country, _, _ string) (any, error) {
 	return map[string]any{"day": "1936-06-02", "facts": []any{}, "sources": []any{}, "country": country}, nil
 }
+func (p *stubProvider) CountryTitles(context.Context) (any, error) {
+	return map[string]any{"titles": []any{}}, nil
+}
+func (p *stubProvider) AddCountryTitle(_ context.Context, title string) (any, error) {
+	return map[string]string{"code": "XX", "title": title}, nil
+}
+func (p *stubProvider) RenameCountryTitle(context.Context, string, string) error { return nil }
+func (p *stubProvider) DeleteCountryTitle(context.Context, string) error         { return nil }
 func (p *stubProvider) ImportState(context.Context) (any, error) {
 	return map[string]string{"status": "none"}, nil
 }
@@ -65,6 +73,9 @@ func (p *stubProvider) AddEvent(_ context.Context, req AddEventRequest) (any, er
 	p.mu.Lock()
 	p.events = append(p.events, req)
 	p.mu.Unlock()
+	return map[string]bool{"ok": true}, nil
+}
+func (p *stubProvider) RetryExtract(context.Context, RetryExtractRequest) (any, error) {
 	return map[string]bool{"ok": true}, nil
 }
 func (p *stubProvider) AssignCountry(_ context.Context, code string, _ int64) error {
@@ -305,4 +316,30 @@ func TestImportUploadRequiresAuthAndCSRF(t *testing.T) {
 // ServeHTTPLite bypasses the log middleware for direct handler tests.
 func (s *Server) ServeHTTPLite(w http.ResponseWriter, r *http.Request) {
 	s.srv.Handler.ServeHTTP(w, r)
+}
+
+func (p *stubProvider) LLMCalls(_ context.Context, f LLMCallFilter) (any, error) {
+	return map[string]any{"calls": []any{}}, nil
+}
+func (p *stubProvider) LLMCall(_ context.Context, id string) (any, error) {
+	return map[string]any{"attempt_id": id}, nil
+}
+
+func (p *stubProvider) SetNPCList(_ context.Context, list string) (any, error) {
+	return map[string]int{"count": 2}, nil
+}
+func (p *stubProvider) NPCList(context.Context) (any, error) {
+	return map[string]string{"list": ""}, nil
+}
+
+func (p *stubProvider) ParseStatus(context.Context) (any, error) {
+	return map[string]any{"posts": map[string]string{"11": "done"}, "total": 1}, nil
+}
+
+func (p *stubProvider) ResolveUnknownTag(_ context.Context, req UnknownTagRequest) (any, error) {
+	return map[string]any{"tag": req.Tag, "code": "XX", "known": false, "pending": true}, nil
+}
+
+func (p *stubProvider) ReleaseCountry(_ context.Context, code string) (any, error) {
+	return map[string]any{"code": code, "released": true}, nil
 }

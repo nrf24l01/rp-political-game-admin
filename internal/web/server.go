@@ -25,6 +25,7 @@ type Provider interface {
 	Overview(ctx context.Context) (any, error)
 	Events(ctx context.Context, f EventFilter) (any, error)
 	AddEvent(ctx context.Context, req AddEventRequest) (any, error)
+	RetryExtract(ctx context.Context, req RetryExtractRequest) (any, error)
 	Countries(ctx context.Context) (any, error)
 	AssignCountry(ctx context.Context, code string, playerID int64) error
 	SetCountryActive(ctx context.Context, code string, active bool) error
@@ -32,8 +33,16 @@ type Provider interface {
 	Players(ctx context.Context) (any, error)
 	SetTag(ctx context.Context, tag, country string, playerID int64, source string) error
 	SuggestTags(ctx context.Context) (any, error)
+	ResolveUnknownTag(ctx context.Context, req UnknownTagRequest) (any, error)
 	FetchTagHints(ctx context.Context, authors []int64) (any, error)
 	Knowledge(ctx context.Context, country, query, day string) (any, error)
+	CountryTitles(ctx context.Context) (any, error)
+	AddCountryTitle(ctx context.Context, title string) (any, error)
+	RenameCountryTitle(ctx context.Context, code, title string) error
+	DeleteCountryTitle(ctx context.Context, code string) error
+	ReleaseCountry(ctx context.Context, code string) (any, error)
+	SetNPCList(ctx context.Context, list string) (any, error)
+	NPCList(ctx context.Context) (any, error)
 	SandboxBattle(ctx context.Context, req SandboxBattleRequest) (*SandboxBattleResult, error)
 	ImportPreview(ctx context.Context, name string, data []byte) (any, error)
 	ImportPreviewOptions(ctx context.Context, up ImportUpload) (any, error)
@@ -43,6 +52,15 @@ type Provider interface {
 	ImportResume(ctx context.Context) error
 	Stats(ctx context.Context) (any, error)
 	Journal(ctx context.Context) (any, error)
+	ParseStatus(ctx context.Context) (any, error)
+	LLMCalls(ctx context.Context, f LLMCallFilter) (any, error)
+	LLMCall(ctx context.Context, id string) (any, error)
+}
+
+// Hosted is the audit attribution: every mutating provider call carries the
+// acting panel account's linked Telegram host id.
+type Hosted interface {
+	WithHost(ctx context.Context, telegramID int64) context.Context
 }
 
 // Options configures the panel server.
@@ -88,8 +106,10 @@ func New(opt Options) *Server {
 	// Protected API: session + CSRF on every mutating call.
 	auth := s.requireAuth
 	mux.HandleFunc("GET /api/overview", auth(s.data(s.opt.Provider.Overview)))
+	mux.HandleFunc("GET /api/parse-status", auth(s.parseStatus))
 	mux.HandleFunc("GET /api/events", auth(s.events))
 	mux.HandleFunc("POST /api/events", auth(s.mutate(s.opt.Provider.AddEvent)))
+	mux.HandleFunc("POST /api/events/retry-extract", auth(s.mutate(s.opt.Provider.RetryExtract)))
 	mux.HandleFunc("GET /api/countries", auth(s.data(s.opt.Provider.Countries)))
 	mux.HandleFunc("POST /api/countries/{code}/assign", auth(s.country(s.assignCountry)))
 	mux.HandleFunc("POST /api/countries/{code}/active", auth(s.country(s.countryActive)))
@@ -98,7 +118,15 @@ func New(opt Options) *Server {
 	mux.HandleFunc("POST /api/players/tag", auth(s.mutate(s.setTag)))
 	mux.HandleFunc("POST /api/players/fetch-tags", auth(s.fetchTagHints))
 	mux.HandleFunc("POST /api/players/suggest", auth(s.data(s.opt.Provider.SuggestTags)))
+	mux.HandleFunc("POST /api/players/resolve-tag", auth(s.mutate(s.resolveUnknownTag)))
 	mux.HandleFunc("GET /api/knowledge", auth(s.knowledge))
+	mux.HandleFunc("GET /api/countries/titles", auth(s.data(s.opt.Provider.CountryTitles)))
+	mux.HandleFunc("POST /api/countries/titles", auth(s.mutate(s.addCountryTitle)))
+	mux.HandleFunc("GET /api/countries/npc-list", auth(s.data(s.opt.Provider.NPCList)))
+	mux.HandleFunc("POST /api/countries/npc-list", auth(s.mutate(s.setNPCList)))
+	mux.HandleFunc("POST /api/country-titles/{code}", auth(s.country(s.renameCountryTitle)))
+	mux.HandleFunc("DELETE /api/country-titles/{code}", auth(s.country(s.deleteCountryTitle)))
+	mux.HandleFunc("POST /api/countries/{code}/release", auth(s.country(s.releaseCountry)))
 	mux.HandleFunc("POST /api/battle/sandbox", auth(s.sandbox))
 	mux.HandleFunc("POST /api/import/upload", auth(s.importUpload))
 	mux.HandleFunc("GET /api/import", auth(s.data(s.opt.Provider.ImportState)))
@@ -107,6 +135,8 @@ func New(opt Options) *Server {
 	mux.HandleFunc("POST /api/import/resume", auth(s.importResume))
 	mux.HandleFunc("GET /api/stats", auth(s.data(s.opt.Provider.Stats)))
 	mux.HandleFunc("GET /api/journal", auth(s.data(s.opt.Provider.Journal)))
+	mux.HandleFunc("GET /api/llmcalls", auth(s.llmCalls))
+	mux.HandleFunc("GET /api/llmcalls/{id}", auth(s.llmCall))
 	mux.HandleFunc("GET /api/stream", auth(s.stream))
 	s.srv = &http.Server{Handler: s.log(mux), ReadHeaderTimeout: 5 * time.Second}
 	return s
@@ -186,6 +216,26 @@ func (s *Server) current(w http.ResponseWriter, r *http.Request) (*session, bool
 	return sess, true
 }
 
+// hostKey carries the acting web account's Telegram id through the context
+// so game operations audit the real initiator.
+type hostKey struct{}
+
+func withHostCtx(ctx context.Context, telegramID int64) context.Context {
+	return context.WithValue(ctx, hostKey{}, telegramID)
+}
+
+// withHostReq returns the request with the acting host in its context.
+func withHostReq(r *http.Request, sess *session) *http.Request {
+	return r.WithContext(withHostCtx(r.Context(), sess.TelegramID))
+}
+
+// HostFrom returns the acting Telegram host stored by the web layer, 0 when
+// absent (tests, direct calls).
+func HostFrom(ctx context.Context) int64 {
+	id, _ := ctx.Value(hostKey{}).(int64)
+	return id
+}
+
 func (s *Server) writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
@@ -250,7 +300,7 @@ func (s *Server) mutate[T any](fn func(ctx context.Context, req T) (any, error))
 				return
 			}
 		}
-		out, err := fn(r.Context(), req)
+		out, err := fn(withHostCtx(r.Context(), sess.TelegramID), req)
 		if err != nil {
 			s.fail(w, http.StatusBadRequest, safeMessage(err))
 			return

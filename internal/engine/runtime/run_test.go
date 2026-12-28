@@ -186,10 +186,10 @@ func TestConfigDeadlinesAreExplicitAndImmutable(t *testing.T) {
 	if short.Limits["answer"].Deadline != time.Minute {
 		t.Fatal("configured deadline not applied")
 	}
-	if base.Limits["answer"].Deadline != 35*time.Second {
+	if base.Limits["answer"].Deadline != 45*time.Second {
 		t.Fatal("WithDeadlines mutated the receiver or the built-in defaults")
 	}
-	if got := DefaultConfig().Limits["battle"].Deadline; got != 100*time.Second {
+	if got := DefaultConfig().Limits["battle"].Deadline; got != 120*time.Second {
 		t.Fatalf("default battle deadline = %v", got)
 	}
 	if _, err := base.WithDeadlines(map[string]time.Duration{"nope": time.Second}); err == nil {

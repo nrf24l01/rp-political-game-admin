@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/cloudwego/eino/schema"
@@ -99,6 +100,7 @@ func (s chatSession) Generate(ctx context.Context, r Request) (json.RawMessage, 
 	format := strict
 	left := r.MaxIterations - 1
 	ids := map[string]bool{}
+	empty := 0
 	// At most two rejected format probes and one tool-free fallback final
 	// in addition to the normal bounded conversation.
 	for range r.MaxIterations + 3 {
@@ -135,6 +137,28 @@ func (s chatSession) Generate(ctx context.Context, r Request) (json.RawMessage, 
 		if len(out.ToolCalls) == 0 {
 			if format == gather {
 				format = object
+				continue
+			}
+			// A reasoning model can spend its whole completion cap before the
+			// first content token and answer with an empty message (a length
+			// truncation of thinking). An empty candidate is never valid: one
+			// bounded retry with a short clarification stays in the same
+			// conversation and budget, then the format demotes.
+			if strings.TrimSpace(out.Content) == "" {
+				switch empty {
+				case 0:
+					if format == strict {
+						format = object
+					}
+				case 1:
+					if format == object {
+						format = plain
+					}
+				default:
+					return json.RawMessage(out.Content), nil
+				}
+				empty++
+				msgs = append(msgs, schema.UserMessage("Предыдущий ответ пуст. Верни только итоговый JSON-объект результата по схеме, без рассуждений."))
 				continue
 			}
 			return json.RawMessage(out.Content), nil

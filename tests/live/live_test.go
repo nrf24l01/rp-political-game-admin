@@ -334,9 +334,11 @@ func TestStages(t *testing.T) {
 				pools := []domain.Pool{{ID: "A1", Side: "A", Unit: "people", Max: intPtr(200)}, {ID: "B1", Side: "B", Unit: "people", Max: intPtr(100)}}
 				validate = func(raw json.RawMessage) error {
 					if domain.Validate("battle", raw) != nil {
+						t.Logf("battle schema: %v", domain.Validate("battle", raw))
 						return runtime.ErrInvalid
 					}
-					if _, err := domain.CheckBattle(raw, pools, allowed, nil, map[string]string{"R7": "B"}); err != nil {
+					if _, err := domain.CheckBattle(raw, pools, allowed, nil, map[string]string{"R7": "B"}, map[string][]string{}); err != nil {
+						t.Logf("battle rules: %v", err)
 						return runtime.ErrInvalid
 					}
 					return nil

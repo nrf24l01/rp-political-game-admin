@@ -47,8 +47,12 @@ type Change struct {
 
 var ErrBattle = errors.New("invalid_battle")
 
-// CheckBattle applies the rules that JSON Schema cannot express.
-func CheckBattle(data []byte, pools []Pool, allowed Allowed, assets map[string]string, control map[string]string) (Battle, error) {
+// CheckBattle applies the rules that JSON Schema cannot express. The
+// entities map carries host-created countries, so dynamic codes resolve the
+// same way scenario seeds do; the optional countries catalog is the explicit
+// set of host-created country codes (country_title), which may be longer
+// than the two-letter seed shape.
+func CheckBattle(data []byte, pools []Pool, allowed Allowed, assets map[string]string, control map[string]string, entities map[string][]string, countries ...map[string]bool) (Battle, error) {
 	var b Battle
 	if Validate("battle", data) != nil || json.Unmarshal(data, &b) != nil {
 		return b, ErrBattle
@@ -100,9 +104,13 @@ func CheckBattle(data []byte, pools []Pool, allowed Allowed, assets map[string]s
 			return b, ErrBattle
 		}
 	}
+	var codes map[string]bool
+	if len(countries) > 0 {
+		codes = countries[0]
+	}
 	seen := map[string]bool{}
 	for _, c := range b.Changes {
-		if !allowed.Check(c.Refs) || seen[c.Region] || c.Before != control[c.Region] || c.Before == c.After || !isCountry(c.After) {
+		if !allowed.Check(c.Refs) || seen[c.Region] || c.Before != control[c.Region] || c.Before == c.After || !isCountryValue(codes, c.After) {
 			return b, ErrBattle
 		}
 		seen[c.Region] = true

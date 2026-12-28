@@ -13,7 +13,7 @@ telegram:
 
 game:
   timezone: Europe/Moscow
-  scenario_path: /data/scenario.json
+  scenario_path: /data/game1936.json
 
 schedule:
   cycles: ["11:00", "19:00"]
@@ -33,7 +33,9 @@ llm:
   cost_input_per_1m: 0
   cost_output_per_1m: 0
   stage_deadlines:
-    extract: 60s
+    # extract reads a long historical post with a reasoning model: the
+    # deadline must cover thinking plus one bounded repair, not just the answer.
+    extract: 150s
     npc_plan: 90s
     npc_select: 30s
     npc_write: 45s
@@ -44,6 +46,20 @@ llm:
 logging:
   level: info
 
+# Дополнительные доверенные ведущие Telegram. Основной владелец из
+# telegram.admin_user_id входит в список неявно; статус администратора группы
+# сам по себе прав не даёт.
+# telegram:
+#   admin_user_ids: [123456789, 987654321]
+
+# Дополнительные учётные записи веб-панели. telegram_id обязателен и должен
+# быть одним из доверенных ведущих — он используется для аудита действий.
+# web:
+#   users:
+#     - login: deputy
+#       password: "другой-пароль"
+#       telegram_id: 123456789
+
 # Веб-панель ведущего. Включается только если заполнены ОБА поля; без них
 # панель полностью отключена и слушатель не поднимается.
 web:
@@ -52,24 +68,9 @@ web:
   addr: 127.0.0.1:8080
   login: ""
   password: ""
+  # Дополнительные учётки (см. пример выше):
+  # users:
+  #   - login: deputy
+  #     password: "другой-пароль"
+  #     telegram_id: 123456789
   session_ttl: 12h
-
-# Initial list of countries the neural network writes for, in schedule order.
-# Used for a fresh installation; afterwards the admin can enable/disable each
-# NPC country from the Telegram menu «Игроки». Countries assigned to a player
-# are skipped. An empty list disables all NPC posts initially.
-npc:
-  countries:
-    - ES
-    - PT
-    - PL
-    - CN
-    - AU
-    - CA
-    - BR
-    - AR
-    - NL
-    - BE
-    - TR
-    - IR
-    - MX

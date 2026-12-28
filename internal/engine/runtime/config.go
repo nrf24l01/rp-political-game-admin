@@ -33,13 +33,13 @@ type Config struct {
 // another Config.
 func builtinLimits() map[string]Limits {
 	return map[string]Limits{
-		"extract":    {0, 6000, 1800, 30 * time.Second},
-		"npc_plan":   {6, 14000, 1800, 45 * time.Second},
-		"npc_select": {0, 4000, 100, 15 * time.Second},
-		"npc_write":  {0, 5000, 700, 25 * time.Second},
-		"battle":     {10, 28000, 4500, 100 * time.Second},
-		"answer":     {5, 10000, 1200, 35 * time.Second},
-		"review":     {0, 14000, 1200, 35 * time.Second},
+		"extract":    {0, 10000, 8000, 45 * time.Second},
+		"npc_plan":   {6, 14000, 6000, 60 * time.Second},
+		"npc_select": {0, 4000, 800, 20 * time.Second},
+		"npc_write":  {0, 5000, 3000, 35 * time.Second},
+		"battle":     {10, 60000, 16000, 120 * time.Second},
+		"answer":     {5, 10000, 3000, 45 * time.Second},
+		"review":     {0, 14000, 4000, 50 * time.Second},
 	}
 }
 

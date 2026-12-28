@@ -23,7 +23,7 @@ const visiblePosts = `with posts as (
 ) `
 
 const newest = ` order by game_day desc,posted_at desc,msg_id desc `
-const publicFields = `select id,body,game_day::text,country,sender_tag,author_id from posts `
+const publicFields = `select id,body,game_day::text,coalesce(country,''),coalesce(sender_tag,''),coalesce(author_id,0) from posts `
 const textMatch = `(to_tsvector('russian',body) @@ plainto_tsquery('russian',$3)
 	or strpos(lower(body),lower($3))>0)`
 

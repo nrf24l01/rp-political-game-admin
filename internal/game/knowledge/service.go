@@ -32,6 +32,10 @@ type Service struct {
 	Scenario domain.Scenario
 	Key      [32]byte
 	Battles  *battles.Service
+	// DynamicEntities supplies the host-created countries (code → names) so
+	// they resolve in the context and the extraction validation exactly like
+	// scenario seeds.
+	DynamicEntities func(ctx context.Context, tx pgx.Tx) (map[string][]string, error)
 }
 
 var (
@@ -157,9 +161,17 @@ func (s *Service) snapshotWorld(ctx context.Context, tx pgx.Tx, r *jobs.Run) (do
 
 // Keep aliases and geography on the same historical date. Never copy country
 // records (which also contain player addresses) into the public catalog.
-func (s *Service) catalog(day string) domain.Scenario {
+func (s *Service) catalog(ctx context.Context, tx pgx.Tx, day string) (domain.Scenario, []string) {
 	cat := domain.Scenario{Entities: make(map[string][]string)}
 	maps.Copy(cat.Entities, s.Scenario.Entities)
+	var codes []string
+	if s.DynamicEntities != nil {
+		if dyn, err := s.DynamicEntities(ctx, tx); err == nil {
+			// Merge, never overwrite: the catalog title rides behind the
+			// scenario aliases, so scenario spellings keep resolving.
+			cat.Entities, codes = domain.MergeEntities(s.Scenario.Entities, dyn)
+		}
+	}
 	add := func(id string, names ...string) {
 		for _, name := range names {
 			if name != "" && !slices.Contains(cat.Entities[id], name) {
@@ -178,7 +190,7 @@ func (s *Service) catalog(day string) domain.Scenario {
 		cat.Places = append(cat.Places, p)
 		add(p.ID, p.Names...)
 	}
-	return cat
+	return cat, codes
 }
 
 func canonical(s domain.Scenario, name string) string {
@@ -265,7 +277,7 @@ func (s *Service) Preview(ctx context.Context, tx pgx.Tx, day, country, query st
 	if err != nil {
 		return nil, err
 	}
-	cat := s.catalog(day)
+	cat, _ := s.catalog(ctx, tx, day)
 	ids := mentions(cat, query)
 	if country != "" {
 		ids[country] = true
@@ -336,8 +348,8 @@ func (s *Service) Public(ctx context.Context, tx pgx.Tx, r *jobs.Run, query stri
 	if err != nil {
 		return domain.Context{}, err
 	}
-	cat := s.catalog(r.Meta.Day)
-	c := domain.Context{Version: s.Scenario.Version, Date: r.Meta.Day, State: w.At(r.Meta.Day), Entities: cat.Entities, Places: cat.Places}
+	cat, codes := s.catalog(ctx, tx, r.Meta.Day)
+	c := domain.Context{Version: s.Scenario.Version, Date: r.Meta.Day, State: w.At(r.Meta.Day), Entities: cat.Entities, Countries: codes, Places: cat.Places}
 	ids := mentions(cat, query)
 	if r.Meta.Country != "" {
 		ids[r.Meta.Country] = true
@@ -491,7 +503,7 @@ func (s *Service) readState(ctx context.Context, tx pgx.Tx, r *jobs.Run, q *pb.S
 	if err != nil {
 		return domain.Page{}, err
 	}
-	cat := s.catalog(r.Meta.Day)
+	cat, _ := s.catalog(ctx, tx, r.Meta.Day)
 	want := map[string]bool{}
 	for _, name := range q.Subjects {
 		want[canonical(cat, name)] = true
@@ -544,7 +556,7 @@ func (s *Service) readSearch(ctx context.Context, tx pgx.Tx, r *jobs.Run, q *pb.
 			return domain.Page{}, ErrInvalid
 		}
 	}
-	cat := s.catalog(r.Meta.Day)
+	cat, _ := s.catalog(ctx, tx, r.Meta.Day)
 	var names []string
 	if id, ok := cat.Resolve(q.Query); ok {
 		names = namePatterns(cat, []string{id})
@@ -587,7 +599,8 @@ func (s *Service) readSources(ctx context.Context, tx pgx.Tx, r *jobs.Run, q *pb
 			page.Sources = append(page.Sources, domain.Source{ID: f.Ref, Text: f.Quote, Date: f.Since})
 		}
 	}
-	for _, p := range s.catalog(r.Meta.Day).Places {
+	cata, _ := s.catalog(ctx, tx, r.Meta.Day)
+	for _, p := range cata.Places {
 		if slices.Contains(ids, p.ID) {
 			page.Places = append(page.Places, p)
 		}
@@ -634,13 +647,14 @@ func (s *Service) readBattles(ctx context.Context, tx pgx.Tx, r *jobs.Run, q *pb
 	if region := strings.TrimSpace(q.GetRegion()); region != "" {
 		names = append(names, region)
 	}
+	cat0, _ := s.catalog(ctx, tx, r.Meta.Day)
 	items, err := s.Repo.BattleOutcomeSources(ctx, tx, int64(r.Job.Expected.Snapshot), r.Meta.Day,
-		namePatterns(s.catalog(r.Meta.Day), names), 6)
+		namePatterns(cat0, names), 6)
 	return domain.Page{Sources: rowsToSources(items)}, err
 }
 
 func (s *Service) ReadMap(ctx context.Context, tx pgx.Tx, r *jobs.Run, q *pb.MapQuery) (domain.Page, error) {
-	cat := s.catalog(r.Meta.Day)
+	cat, _ := s.catalog(ctx, tx, r.Meta.Day)
 	want := map[string]bool{}
 	for _, name := range q.Places {
 		want[canonical(cat, name)] = true

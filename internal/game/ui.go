@@ -100,7 +100,7 @@ func (g *Game) buttonsOut(ctx context.Context, tx pgx.Tx, user, chat, edit int64
 func btn(key, command string) uiButton { return uiButton{text: menus.Text(key), command: command} }
 
 func (g *Game) mainMenu(ctx context.Context, tx pgx.Tx, user, chat, edit int64) telegram.Out {
-	if user != g.Config.Admin {
+	if !g.IsAdmin(user) {
 		return g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("menu_player"), [][]uiButton{
 			{btn("btn_ask", "flow:ask")},
 			{btn("btn_help", "player:help"), btn("btn_events", "player:events")},
@@ -167,6 +167,7 @@ func (g *Game) menuSection(ctx context.Context, tx pgx.Tx, user, chat, edit int6
 		if len(row) > 0 {
 			btnRows = append(btnRows, row)
 		}
+		btnRows = append(btnRows, []uiButton{btn("btn_npc_list", "flow:npclist")})
 		btnRows = append(btnRows, back...)
 		text := menus.Text("menu_players", menus.Data{"Countries": list})
 		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, text, btnRows)}, nil
@@ -175,7 +176,7 @@ func (g *Game) menuSection(ctx context.Context, tx pgx.Tx, user, chat, edit int6
 		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("menu_import"), btnRows)}, nil
 	case "help":
 		key := "menu_help_admin"
-		if user != g.Config.Admin {
+		if !g.IsAdmin(user) {
 			key = "menu_help_player"
 		}
 		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text(key), back)}, nil
@@ -324,7 +325,7 @@ func splitNonEmpty(v string) []string {
 func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, command string) ([]telegram.Out, error) {
 	user, chat, edit := u.User, u.Chat, u.ID
 	parts := strings.Split(command, ":")
-	isAdmin := user == g.Config.Admin
+	isAdmin := g.IsAdmin(user)
 	if !isAdmin {
 		if command == "flow:ask" || command == "flow:cancel" || command == "player:help" || command == "player:events" {
 			// allowed participant UX
@@ -356,8 +357,6 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 			return []telegram.Out{g.mainMenu(ctx, tx, user, chat, edit)}, nil
 		case "ask":
 			return g.startFlow(ctx, tx, user, chat, edit, "ask", "text", "ask_prompt", nil)
-		case "date":
-			return g.startFlow(ctx, tx, user, chat, edit, "date", "text", "date_prompt", nil)
 		case "secret":
 			st := uiState{Flow: "secret", Step: "parties", Data: map[string]string{}}
 			if err := g.saveUI(ctx, tx, user, st); err != nil {
@@ -374,6 +373,11 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 				return nil, ErrInvalid
 			}
 			return g.startFlow(ctx, tx, user, chat, edit, "assign", "text", "assign_prompt", map[string]string{"code": parts[2]})
+		case "npclist":
+			if !g.IsAdmin(user) {
+				return []telegram.Out{{Chat: chat, Edit: edit, Text: menus.Text("forbidden")}}, nil
+			}
+			return g.startFlow(ctx, tx, user, chat, edit, "npclist", "text", "npc_list_prompt", nil)
 		}
 	case "secret":
 		st, ok, err := g.loadUI(ctx, tx, user)
@@ -437,6 +441,60 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 			return nil, err
 		}
 		return g.secretWizard(ctx, tx, user, chat, edit, st)
+	case "bindwar":
+		// A wizard button: pick side A, side B or cancel. Only a trusted
+		// host lands here (the menu button is admin-only).
+		if len(parts) < 2 {
+			return nil, ErrInvalid
+		}
+		st, ok, err := g.loadUI(ctx, tx, user)
+		if err != nil || !ok || st.Flow != "bindwar" {
+			return []telegram.Out{g.mainMenu(ctx, tx, user, chat, edit)}, err
+		}
+		switch parts[1] {
+		case "cancel":
+			g.clearUI(ctx, tx, user)
+			return []telegram.Out{g.mainMenu(ctx, tx, user, chat, edit)}, nil
+		case "a":
+			st.Data["a"] = parts[2]
+			st.Step = "b"
+			if err := g.saveUI(ctx, tx, user, st); err != nil {
+				return nil, err
+			}
+			return []telegram.Out{g.bindWizard(ctx, tx, user, chat, edit, st)}, nil
+		case "b":
+			if parts[2] == st.Data["a"] {
+				// The same country twice is never a pair: the choice is
+				// refused and side A is offered again.
+				return []telegram.Out{g.bindWizard(ctx, tx, user, chat, edit, st)}, nil
+			}
+			st.Data["b"] = parts[2]
+			thread, err := strconv.ParseInt(st.Data["thread"], 10, 64)
+			if err != nil || thread == 0 {
+				g.clearUI(ctx, tx, user)
+				return nil, ErrInvalid
+			}
+			if err := g.repo.UpdateParties(ctx, tx, thread, st.Data["a"], st.Data["b"]); err != nil {
+				return nil, err
+			}
+			g.clearUI(ctx, tx, user)
+			row, err := g.battle(ctx, tx, thread)
+			if err != nil {
+				return nil, err
+			}
+			if err := g.moveBuffer(ctx, tx, thread); err != nil {
+				return nil, err
+			}
+			// Already-moved unknown inputs of the open round follow the
+			// decision: their authors' assignments and historical tags.
+			if _, err := g.redistributeUnknown(ctx, tx, thread); err != nil {
+				return nil, err
+			}
+			text := menus.Text("bind_war_done", menus.Data{"No": row.No, "PartyA": row.PartyA, "PartyB": row.PartyB})
+			return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, text,
+				[][]uiButton{{btn("btn_resolve", fmt.Sprintf("battle:%d:resolve", row.No))}})}, nil
+		}
+		return nil, ErrInvalid
 	case "date":
 		if parts[1] == "shift" {
 			delta, _ := strconv.Atoi(parts[2])
@@ -468,15 +526,17 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 				var err error
 				switch status {
 				case "open":
-					_, err = g.freezeRound(ctx, tx, thread)
+					_, err = g.freezeRound(ctx, tx, thread, user)
 				case "frozen":
-					_, err = g.rerunRound(ctx, tx, thread)
+					_, err = g.rerunRound(ctx, tx, thread, user)
 				}
 				if err != nil {
 					msg := "invalid"
 					switch err.Error() {
 					case "no_inputs":
 						msg = "check_no_inputs"
+					case "no_parties":
+						msg = "check_no_parties"
 					case "already_running":
 						msg = "check_running"
 					}
@@ -566,7 +626,7 @@ func (g *Game) handlePrivateText(ctx context.Context, tx pgx.Tx, m telegram.Mess
 		return err
 	}
 	if !ok {
-		if m.User != g.Config.Admin {
+		if !g.IsAdmin(m.User) {
 			if err := g.enqueueAnswer(ctx, tx, m.Chat, 0, m.User, m.Text); err != nil {
 				return err
 			}
@@ -577,6 +637,19 @@ func (g *Game) handlePrivateText(ctx context.Context, tx pgx.Tx, m telegram.Mess
 		return nil
 	}
 	switch st.Flow {
+	case "npclist":
+		lines := npcListLines(m.Text)
+		if len(lines) == 0 {
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("npc_list_prompt")})
+			return nil
+		}
+		replaced, created, err := g.replaceNPCList(ctx, tx, m.User, lines)
+		if err != nil {
+			return err
+		}
+		g.clearUI(ctx, tx, m.User)
+		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("npc_list_done",
+			menus.Data{"Count": replaced, "Created": created})}, g.mainMenu(ctx, tx, m.User, m.Chat, 0))
 	case "ask":
 		g.clearUI(ctx, tx, m.User)
 		if err := g.enqueueAnswer(ctx, tx, m.Chat, 0, m.User, m.Text); err != nil {

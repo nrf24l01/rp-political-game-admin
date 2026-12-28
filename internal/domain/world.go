@@ -23,6 +23,11 @@ type Scenario struct {
 	Geography string              `json:"geography,omitempty"`
 	Fictional bool                `json:"fictional,omitempty"`
 	Notice    string              `json:"notice,omitempty"`
+
+	// CountryCodes is the explicit catalog of valid country codes beyond
+	// knownCountries: the host-created entries of country_title. It is not
+	// part of the serialized scenario; callers pass it explicitly.
+	CountryCodes map[string]bool `json:"-"`
 }
 type Country struct {
 	Code    string `json:"code"`
@@ -163,11 +168,9 @@ func (s Scenario) resolveAll(text string) []string {
 	return ids
 }
 
-// kind classifies a subject from the scenario rather than from model-provided text.
-func (s Scenario) kind(id string) string {
-	if slices.ContainsFunc(s.Places, func(p Place) bool { return p.ID == id }) {
-		return "place"
-	}
+// idKind classifies a stable ID by its shape alone. Whether the ID is a place
+// of this scenario is the catalogue's call, so kind resolves that separately.
+func idKind(id string) string {
 	switch {
 	case strings.Contains(id, "."):
 		if strings.HasSuffix(id, ".cabinet") {
@@ -186,6 +189,14 @@ func (s Scenario) kind(id string) string {
 	return "place"
 }
 
+// kind classifies a subject from the scenario rather than from model-provided text.
+func (s Scenario) kind(id string) string {
+	if slices.ContainsFunc(s.Places, func(p Place) bool { return p.ID == id }) {
+		return "place"
+	}
+	return idKind(id)
+}
+
 var placeKeys = map[string]bool{"control": true, "defense": true}
 var unitKeys = map[string]bool{"personnel": true, "operational_aircraft": true, "location": true, "readiness": true}
 var projectKeys = map[string]bool{"stage": true, "promised_by": true}
@@ -201,15 +212,67 @@ func validDate(v string) bool {
 	return err == nil && t.Year() > 0
 }
 
-func isCountry(v string) bool {
+// knownCountries is the fixed historical code set. Host-created countries
+// are not global state: they reach validation through the entities map that
+// every caller passes (validateEffect, CheckBattle use the Scenario view of
+// the current transaction), so a country added mid-game works in the engine
+// without shared mutable state and without data races.
+var knownCountries = map[string]bool{
+	"ES": true, "PT": true, "PL": true, "CN": true, "AU": true, "CA": true,
+	"BR": true, "AR": true, "NL": true, "BE": true, "TR": true, "IR": true,
+	"MX": true, "GB": true, "DE": true, "JP": true, "US": true, "FR": true,
+	"IT": true, "SU": true, "RU": true, "LV": true, "LT": true, "EE": true,
+	"CZ": true, "HU": true, "RO": true, "BG": true, "YU": true, "GR": true,
+	"SE": true, "NO": true, "DK": true, "FI": true, "CH": true, "AT": true,
+	"EG": true, "AL": true, "MN": true,
+}
+
+// isCountryValue reports whether v is a valid control value: a fixed token, a
+// known historical code, or a code from the caller's explicit country catalog
+// (host-created countries registered in country_title). Places such as
+// bridges and districts are never valid: being an entity is not enough.
+func isCountryValue(countries map[string]bool, v string) bool {
 	if v == "A" || v == "B" || v == "contested" || v == "unknown" {
 		return true
 	}
-	switch v {
-	case "ES", "PT", "PL", "CN", "AU", "CA", "BR", "AR", "NL", "BE", "TR", "IR", "MX", "GB", "DE", "JP", "US", "FR", "IT", "SU":
-		return true
+	return knownCountries[v] || countries[v]
+}
+
+func isCountry(v string) bool {
+	return isCountryValue(nil, v)
+}
+
+// CountrySet turns a catalog code list into the set isCountryValue accepts.
+func CountrySet(codes []string) map[string]bool {
+	set := make(map[string]bool, len(codes))
+	for _, c := range codes {
+		set[c] = true
 	}
-	return false
+	return set
+}
+
+// MergeEntities merges the dynamic country catalog into a copy of the scenario
+// entity map. Neither input map is mutated: catalog names (title and aliases)
+// are appended after the scenario aliases, so scenario spellings survive the
+// catalog upsert, and the merged country codes are returned sorted.
+func MergeEntities(base, dyn map[string][]string) (map[string][]string, []string) {
+	out := make(map[string][]string, len(base)+len(dyn))
+	for k, v := range base {
+		out[k] = slices.Clone(v)
+	}
+	var codes []string
+	for code, names := range dyn {
+		merged := out[code]
+		for _, n := range names {
+			if n != "" && !slices.Contains(merged, n) {
+				merged = append(merged, n)
+			}
+		}
+		out[code] = merged
+		codes = append(codes, code)
+	}
+	slices.Sort(codes)
+	return out, codes
 }
 
 func number(v string) (int64, bool) {
@@ -235,15 +298,16 @@ func (s Scenario) canonicalValue(v string) string {
 }
 
 // ValidateExtraction checks an untrusted extraction without mutating any state.
-func ValidateExtraction(src Source, x Extraction, facts []Fact, entities map[string][]string) error {
+// The optional catalog carries the host-created country codes registered so far.
+func ValidateExtraction(src Source, x Extraction, facts []Fact, entities map[string][]string, countries ...map[string]bool) error {
 	w := World{Facts: facts}
-	return w.Apply(src, x, entities)
+	return w.Apply(src, x, entities, countries...)
 }
 
 var eventRef = regexp.MustCompile(`^E[1-9][0-9]*\.[1-9][0-9]*$`)
 
 // Apply validates first, then swaps the fact slice. A rejected extraction leaves no trace.
-func (w *World) Apply(src Source, x Extraction, entities map[string][]string) error {
+func (w *World) Apply(src Source, x Extraction, entities map[string][]string, countries ...map[string]bool) error {
 	if !validDate(src.Date) {
 		return ErrDate
 	}
@@ -251,6 +315,9 @@ func (w *World) Apply(src Source, x Extraction, entities map[string][]string) er
 		return ErrFact
 	}
 	s := Scenario{Entities: entities, Facts: w.Facts}
+	if len(countries) > 0 {
+		s.CountryCodes = countries[0]
+	}
 	next := World{Facts: slices.Clone(w.Facts), Reports: slices.Clone(w.Reports), Losses: slices.Clone(w.Losses)}
 	for _, e := range x.Effects {
 		if err := s.validateEffect(src, &next, e); err != nil {
@@ -347,6 +414,9 @@ func (s Scenario) validateEffect(src Source, w *World, e Effect) error {
 	}
 	switch e.Key {
 	case "control":
+		if !isCountryValue(s.CountryCodes, e.Value) {
+			return ErrFact
+		}
 		if err := s.validateControl(id, e); err != nil {
 			return err
 		}
@@ -515,7 +585,7 @@ func statusFor(value string) string {
 }
 
 func (s Scenario) validateControl(id string, e Effect) error {
-	if e.Op != "set" || !isCountry(e.Value) {
+	if e.Op != "set" || !isCountryValue(s.CountryCodes, e.Value) {
 		return ErrFact
 	}
 	if hasAny(e.Quote, "планир", "намерен", "приказ", "попыт", "готовит") {

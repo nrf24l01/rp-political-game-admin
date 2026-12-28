@@ -17,6 +17,14 @@ func TestAdminSecretWizardAndBattleButtons(t *testing.T) {
 	ctx := t.Context()
 	admin := telegram.Update{ID: 1, Message: telegram.Message{ID: 10, Chat: 900, User: 900, Private: true}}
 
+	// Fixture: demo assignments were removed from scenario.json — the
+	// test needs players on DE/GB and creates them through the real
+	// assignment path. SetTag opens its own transaction, so it must run
+	// before this g.transaction block (a nested InTx on the same conn
+	// would deadlock).
+	testkit.Must(t, g.SetTag(ctx, "@de_fix", "DE", 101, "manual"))
+	testkit.Must(t, g.SetTag(ctx, "@gb_fix", "GB", 102, "manual"))
+
 	// Main menu and wizard navigation.
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
 		main := g.mainMenu(ctx, tx, 900, 900, 0)
@@ -128,8 +136,26 @@ func TestAdminTogglesNPCCountry(t *testing.T) {
 			return err
 		}
 		detail = outs[0]
+		// A fresh game starts with an empty NPC list; ES must be off until
+		// the host enables it.
+		if !strings.Contains(detail.Text, "выключена") {
+			t.Fatalf("ES enabled by default: %q", detail.Text)
+		}
+		return nil
+	}))
+	// Turn the neural network on for ES from the button.
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		_, err := g.runAction(ctx, tx, admin, "country:ES:npcon")
+		return err
+	}))
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		outs, err := g.countryDetail(ctx, tx, 900, 900, 0, "ES")
+		if err != nil {
+			return err
+		}
+		detail = outs[0]
 		if !strings.Contains(detail.Text, "включены") {
-			t.Fatalf("ES not enabled by default: %q", detail.Text)
+			t.Fatalf("ES not enabled after npcon: %q", detail.Text)
 		}
 		return nil
 	}))

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -12,6 +13,41 @@ func (r *Repo) EnqueueJob(ctx context.Context, tx pgx.Tx, id, kind, dedup, input
 	_, err := tx.Exec(ctx, `insert into job(id,game_id,kind,dedup,input_id,expected,status,bundle_version,expires_at,generation,meta,wire)
 		values($1,1,$2,$3,$4,$5,'pending',$6,$7,$8,$9,$10)`,
 		id, kind, dedup, inputID, expected, bundle, expires, generation, meta, wire)
+	return err
+}
+
+// FailedExtractJob returns the id of the terminal-failed extract job of one
+// event revision at the current generation. pgx.ErrNoRows means there is
+// nothing to retry: the job does not exist, was already retried or belongs to
+// a superseded generation.
+func (r *Repo) FailedExtractJob(ctx context.Context, tx pgx.Tx, msg, rev int64) (string, error) {
+	var id string
+	err := tx.QueryRow(ctx, `select j.id from job j
+		where j.game_id=1 and j.kind='extract' and j.dedup=$1 and j.status='failed'
+			and j.generation=(select generation from game where id=1)`,
+		fmt.Sprintf("E%d.%d", msg, rev)).Scan(&id)
+	return id, err
+}
+
+// RequeueFailedExtract returns one failed extract job to the pending queue in
+// its stored position: the same wire payload is kept, stale attempts are
+// invalidated (current_attempt cleared, so an in-flight begin of an old
+// attempt goes stale), and the existing outbox event is re-armed so
+// PublishOutbox republishes the job. The status guard makes a repeated call
+// a no-op error, not a second queue entry.
+func (r *Repo) RequeueFailedExtract(ctx context.Context, tx pgx.Tx, jobID string) error {
+	tag, err := tx.Exec(ctx, `update job set status='pending',current_attempt=null,failures=0,error_code=null,updated_at=now()
+		where id=$1 and kind='extract' and status='failed'`, jobID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	// A fresh event id: PublishOutbox publishes with the event id as the
+	// JetStream Nats-Msg-Id, so reusing the consumed id would be deduplicated
+	// inside the duplicates window and the requeue would never be delivered.
+	_, err = tx.Exec(ctx, `update bus_outbox set event_id=gen_random_uuid(),published_at=null,retry_at=now(),attempts=0,created_at=now() where job_id=$1`, jobID)
 	return err
 }
 

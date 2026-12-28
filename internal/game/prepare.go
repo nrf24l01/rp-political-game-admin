@@ -37,21 +37,19 @@ func (g *Game) mark(msg int64, partial bool) {
 	if g.Messenger == nil {
 		return
 	}
-	chat, thread, err := g.repo.Binding(context.Background(), g.DB)
+	// Parsing and chronicle rebuild stay silent in the group: a reaction
+	// acknowledges the post, and no text confirmation is sent. The parse
+	// status remains available on request (the menu and the web panel).
+	if !g.allowReaction() {
+		return
+	}
+	chat, _, err := g.repo.Binding(context.Background(), g.DB)
 	if err != nil {
 		return
 	}
-	name := "status_done"
-	if partial {
-		name = "status_partial"
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if g.allowReaction() {
-		_ = g.Messenger.React(ctx, chat, msg, "👍")
-		return
-	}
-	_, _ = g.Messenger.Send(ctx, telegram.Out{Chat: chat, Thread: thread, Reply: msg, Text: menus.Text(name)})
+	_ = g.Messenger.React(ctx, chat, msg, "👍")
 }
 
 func (g *Game) allowReaction() bool { return g.Reactions }
@@ -62,7 +60,12 @@ func (g *Game) prepare(ctx context.Context, tx pgx.Tx, r *Run) ([]byte, error) {
 		return nil, err
 	}
 	head, day := st.Head, st.Day
-	in := domain.Input{Context: domain.Context{Version: g.Scenario.Version, Date: day, Entities: g.Scenario.Entities, Places: g.Scenario.Places, Keys: domain.Keys}}
+	entities := g.Scenario.Entities
+	var codes []string
+	if dyn, derr := g.dynamicEntitiesTx(ctx, tx); derr == nil && dyn != nil {
+		entities, codes = domain.MergeEntities(g.Scenario.Entities, dyn)
+	}
+	in := domain.Input{Context: domain.Context{Version: g.Scenario.Version, Date: day, Entities: entities, Countries: codes, Places: g.Scenario.Places, Keys: domain.Keys}}
 	switch r.Job.Kind {
 	case bus.Extract:
 		src, err := g.source(ctx, tx, r.Meta)
@@ -132,7 +135,13 @@ func (g *Game) prepare(ctx context.Context, tx pgx.Tx, r *Run) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		// The public context now carries the merged entities and the country
+		// catalog; replacing the seed context must not drop them.
+		countries := in.Context.Countries
 		in.Context = ctxn
+		if in.Context.Countries == nil {
+			in.Context.Countries = countries
+		}
 		in.Evidence = ctxn.Evidence
 		var refs []string
 		for _, group := range [][]domain.Source{round.A, round.B, round.Overrides, round.Unknown} {
@@ -166,13 +175,45 @@ func (g *Game) prepare(ctx context.Context, tx pgx.Tx, r *Run) ([]byte, error) {
 	return json.Marshal(in)
 }
 
+// profile returns the behavior profile of a country: the scenario text for
+// seeded codes, a conservative fallback naming the country for dynamic ones.
+// The fallback invents no facts — the model works from the public event
+// context under the country's title.
 func (g *Game) profile(code string) string {
 	for _, c := range g.Scenario.Countries {
 		if c.Code == code {
 			return c.Profile
 		}
 	}
-	return ""
+	title := g.dynamicTitle(code)
+	if title == "" {
+		return ""
+	}
+	return "Ты ведёшь страну " + title + ". Опирайся только на известные события " +
+		"и сведения из контекста; ничего не выдумывай. Действуй в её интересах " +
+		"сдержанно и по существу."
+}
+
+// dynamicTitle returns the display title of a host-created country, empty
+// for scenario seeds.
+func (g *Game) dynamicTitle(code string) string {
+	var title string
+	err := g.transaction(context.Background(), func(tx pgx.Tx) error {
+		rows, err := g.repo.ListTitles(context.Background(), tx)
+		if err != nil {
+			return err
+		}
+		for _, r := range rows {
+			if r.Code == code {
+				title = r.Title
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return ""
+	}
+	return title
 }
 
 func (g *Game) check(ctx context.Context, tx pgx.Tx, r *Run) error {
@@ -204,7 +245,7 @@ func (g *Game) check(ctx context.Context, tx pgx.Tx, r *Run) error {
 			return ErrStale
 		}
 		state, err := g.repo.NPCCountryState(ctx, tx, r.Meta.Country, false)
-		if err != nil || state.Player != nil || !state.Active || state.Order == nil || !state.NPCEnabled {
+		if err != nil || state.Player != nil || !state.Active || !state.NPCEnabled {
 			return ErrStale
 		}
 	case bus.Battle:
@@ -258,6 +299,14 @@ func (g *Game) reserve(ctx context.Context, tx pgx.Tx, r *Run, d *pb.Deliver) (f
 	}
 	assets := map[string]string{}
 	control := map[string]string{}
+	// Host-created countries participate in battle validation the same way
+	// as scenario seeds. The explicit catalog is the country_title codes,
+	// and the merge keeps the scenario aliases beside the catalog ones.
+	battleEntities := g.Scenario.Entities
+	var battleCountries []string
+	if dyn, derr := g.dynamicEntitiesTx(ctx, tx); derr == nil && dyn != nil {
+		battleEntities, battleCountries = domain.MergeEntities(g.Scenario.Entities, dyn)
+	}
 	for _, f := range world.At(r.Meta.Day) {
 		if f.Key == "state" || f.Key == "status" {
 			assets[f.Subject] = f.Value
@@ -266,12 +315,26 @@ func (g *Game) reserve(ctx context.Context, tx pgx.Tx, r *Run, d *pb.Deliver) (f
 			control[f.Subject] = f.Value
 		}
 	}
-	if _, err := domain.CheckBattle(d.GetBattleJson(), round.Pools, allowed, assets, control); err != nil {
+	if _, err := domain.CheckBattle(d.GetBattleJson(), round.Pools, allowed, assets, control, battleEntities, domain.CountrySet(battleCountries)); err != nil {
 		return nil, ErrInvalid
 	}
-	dm, err := g.repo.AdminDM(ctx, tx)
-	if err != nil || dm == 0 {
+	// Confidential result: the initiating host gets the draft; legacy rows
+	// (no initiator recorded) keep the shared admin_dm fallback. A revoked
+	// host (not trusted at startup) must never receive another host's draft:
+	// the attempt goes stale instead of being delivered.
+	dm, err := g.repo.BattleInitiator(ctx, tx, r.Meta.Thread, r.Meta.Round)
+	if err != nil {
 		return nil, ErrStale
+	}
+	if dm != 0 {
+		if !g.IsAdmin(dm) {
+			return nil, ErrStale
+		}
+	} else {
+		dm, err = g.repo.AdminDM(ctx, tx)
+		if err != nil || dm == 0 {
+			return nil, ErrStale
+		}
 	}
 	if err := g.repo.InsertPreparedDelivery(ctx, tx, r.Job.JobId, "dm"); err != nil {
 		return nil, err

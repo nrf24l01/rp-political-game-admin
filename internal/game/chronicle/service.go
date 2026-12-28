@@ -30,7 +30,6 @@ type Service struct {
 	Admin        int64
 	TZ           string
 	Mark         func(int64, bool)
-	NPCCountries []string
 	Scenario     domain.Scenario
 }
 
@@ -76,7 +75,9 @@ func (s *Service) Init(ctx context.Context) error {
 			if !match {
 				return errors.New("installation_mismatch")
 			}
-			return nil
+			// Existing installations keep their countries; the title catalog
+			// is filled so the web editor sees and renames them uniformly.
+			return s.Repo.BackfillTitles(ctx, tx)
 		}
 		scenarioJSON, err := json.Marshal(sc)
 		if err != nil {
@@ -85,27 +86,14 @@ func (s *Service) Init(ctx context.Context) error {
 		if err := s.Repo.InsertScenario(ctx, tx, sc.Version, scenarioJSON); err != nil {
 			return err
 		}
-		npcList, err := s.npcCountryList()
-		if err != nil {
-			return err
-		}
-		orderMap := map[string]int{}
-		for i, code := range npcList {
-			orderMap[code] = i + 1
-		}
+		// A new game starts with an empty NPC list: every scenario country is
+		// seeded without an NPC order and disabled, and the host enables NPCs
+		// through the web panel or Telegram. npc.countries from the config is
+		// ignored (legacy setting), and existing assignments are untouched.
 		for _, c := range sc.Countries {
-			var order *int
-			on := false
-			if c.Player == 0 {
-				if n, ok := orderMap[c.Code]; ok {
-					v := n
-					order = &v
-					on = true
-				}
-			}
 			if err := s.Repo.InsertCountrySeed(ctx, tx, postgres.CountrySeed{
-				Code: c.Code, Title: c.Title, Player: c.Player, NPCOrder: order,
-				NPCEnabled: on, Profile: c.Profile,
+				Code: c.Code, Title: c.Title, Player: c.Player, NPCOrder: nil,
+				NPCEnabled: false, Profile: c.Profile,
 			}); err != nil {
 				return err
 			}
@@ -121,6 +109,10 @@ func (s *Service) Init(ctx context.Context) error {
 				return err
 			}
 		}
+		// Fresh install: the catalog mirrors the seeded countries.
+		if err := s.Repo.BackfillTitles(ctx, tx); err != nil {
+			return err
+		}
 		state := Projection{World: sc.Initial(), Sources: map[string]int64{}}
 		stateJSON, err := json.Marshal(state)
 		if err != nil {
@@ -131,37 +123,6 @@ func (s *Service) Init(ctx context.Context) error {
 		}
 		return s.publishSnapshot(ctx, tx, 0, state)
 	})
-}
-
-func (s *Service) npcCountryList() ([]string, error) {
-	byCode := map[string]domain.Country{}
-	var all []string
-	for _, c := range s.Scenario.Countries {
-		byCode[c.Code] = c
-		if c.Player == 0 {
-			all = append(all, c.Code)
-		}
-	}
-	if s.NPCCountries == nil {
-		return all, nil
-	}
-	seen := map[string]bool{}
-	out := make([]string, 0, len(s.NPCCountries))
-	for _, code := range s.NPCCountries {
-		c, ok := byCode[code]
-		if !ok {
-			return nil, errors.New("unknown_npc_country:" + code)
-		}
-		if c.Player != 0 {
-			return nil, errors.New("npc_country_is_player:" + code)
-		}
-		if seen[code] {
-			continue
-		}
-		seen[code] = true
-		out = append(out, code)
-	}
-	return out, nil
 }
 
 func (s *Service) publishSnapshot(ctx context.Context, tx pgx.Tx, head int64, state Projection) error {
@@ -239,7 +200,7 @@ func (s *Service) AppendPost(ctx context.Context, tx pgx.Tx, p Post) error {
 		event = "void"
 	}
 	metrics.Messages.WithLabelValues(p.Origin, event).Inc()
-	audit.PublicPost(p.ID, rev+1, head, p.Origin, strconv.FormatInt(p.User, 10), p.Day, event, p.Body, p.Update)
+	audit.PublicPost(p.ID, rev+1, head, p.Origin, strconv.FormatInt(p.User, 10), p.Day, event, len(p.Body), p.Update)
 	if outOfOrder || rev > 0 {
 		return s.Rebuild(ctx, tx, head)
 	}
@@ -367,19 +328,49 @@ func (s *Service) Apply(ctx context.Context, tx pgx.Tx, r *jobs.Run, v *pb.Publi
 	if strings.HasPrefix(src.Text, "[media]") {
 		x = domain.Extraction{Unresolved: []string{src.Text}}
 	}
-	if err = state.World.Apply(src, x, s.Scenario.Entities); err != nil {
+	// Host-created countries resolve exactly like scenario seeds in the
+	// extraction validation. The merge keeps the scenario aliases beside the
+	// catalog ones, and the explicit catalog is the country_title codes.
+	var entities map[string][]string
+	var codes []string
+	if s.Knowledge != nil && s.Knowledge.DynamicEntities != nil {
+		if dyn, derr := s.Knowledge.DynamicEntities(ctx, tx); derr == nil {
+			entities, codes = domain.MergeEntities(s.Scenario.Entities, dyn)
+		}
+	}
+	if entities == nil {
+		entities = s.Scenario.Entities
+	}
+	if err = state.World.Apply(src, x, entities, domain.CountrySet(codes)); err != nil {
 		return nil, ErrInvalid
 	}
 	state.Sources[src.ID] = r.Generation
+	// Affected countries: the author's binding, plus every country named by
+	// an effect (control/prime_minister values and country-scoped subjects).
+	// One event may touch several countries; each gets its own row.
+	affected := map[string]string{}
+	if src.Country != "" {
+		for _, c := range strings.Split(src.Country, ",") {
+			if c = strings.TrimSpace(c); c != "" {
+				affected[c] = "author"
+			}
+		}
+	}
+	for _, e := range x.Effects {
+		for _, c := range affectedOf(entities, e) {
+			affected[c] = "effect"
+		}
+	}
+	if len(affected) > 0 {
+		if err := s.Repo.SetPostCountries(ctx, tx, m.Msg, m.Rev, affected); err != nil {
+			return nil, err
+		}
+	}
 	partial := len(x.Unresolved) > 0
 	if partial {
 		metrics.ExtractPartial.Inc()
 	}
-	summary := make([]string, 0, len(x.Effects))
-	for _, e := range x.Effects {
-		summary = append(summary, e.Subject+"."+e.Key+"="+e.Op+":"+e.Value)
-	}
-	audit.Extraction(m.Msg, m.Rev, r.Generation, len(x.Effects), len(x.Unresolved), strings.Join(summary, "; "))
+	audit.Extraction(m.Msg, m.Rev, r.Generation, len(x.Effects), len(x.Unresolved))
 	state.Blocked = state.Blocked || partial
 	effects, err := json.Marshal(append([]domain.Effect{}, x.Effects...))
 	if err != nil {
@@ -412,4 +403,35 @@ func (s *Service) Apply(ctx context.Context, tx pgx.Tx, r *jobs.Run, v *pb.Publi
 			s.Mark(m.Msg, partial)
 		}
 	}, nil
+}
+
+// affectedOf lists the countries an effect touches: a control or
+// prime_minister value (a country code), or a subject scoped to one
+// (ES.ports). Unknown shapes contribute nothing.
+func affectedOf(entities map[string][]string, e domain.Effect) []string {
+	var out []string
+	switch e.Key {
+	case "control", "prime_minister":
+		v := strings.ToUpper(strings.TrimSpace(e.Value))
+		if _, ok := entities[v]; ok || isKnownCountryCode(v) {
+			out = append(out, v)
+		}
+	}
+	subject := strings.ToUpper(strings.SplitN(e.Subject, ".", 2)[0])
+	if subject != "" && subject != e.Value && (entities[subject] != nil || isKnownCountryCode(subject)) {
+		out = append(out, subject)
+	}
+	return out
+}
+
+// isKnownCountryCode mirrors the historical code list used by world checks;
+// dynamic codes resolve through the entities map instead.
+func isKnownCountryCode(v string) bool {
+	switch v {
+	case "ES", "PT", "PL", "CN", "AU", "CA", "BR", "AR", "NL", "BE", "TR", "IR", "MX",
+		"GB", "DE", "JP", "US", "FR", "IT", "SU", "RU", "LV", "LT", "EE", "CZ", "HU",
+		"RO", "BG", "YU", "GR", "SE", "NO", "DK", "FI", "CH", "AT", "EG", "AL", "MN":
+		return true
+	}
+	return false
 }

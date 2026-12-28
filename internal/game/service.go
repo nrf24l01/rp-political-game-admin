@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -44,15 +45,26 @@ type Game struct {
 	secrets   *secrets.Service
 	admin     *administration.Service
 	hmacKey   [32]byte
+	// admins is the resolved trusted-host list: the primary owner first,
+	// then telegram.admin_user_ids. It is captured at startup; a host removed
+	// from config loses all rights on the next restart.
+	admins []int64
 	// WebHub fans out import and sandbox progress to the admin panel; nil
 	// when the web UI is disabled.
 	WebHub *web.Hub
 }
 
+// IsAdmin reports whether the Telegram user is a trusted host. Group
+// administrators without a config entry are not hosts.
+func (g *Game) IsAdmin(user int64) bool { return slices.Contains(g.admins, user) }
+
+// AdminIDs returns the trusted-host list.
+func (g *Game) AdminIDs() []int64 { return g.admins }
+
 // New wires the game service. A failure to seed the HMAC key stops startup
 // instead of silently producing a predictable grant.
 func New(p *pgxpool.Pool, b *bus.Bus, c Config) (*Game, error) {
-	g := &Game{DB: p, repo: postgres.NewRepo(p), Bus: b, Config: c, Now: time.Now}
+	g := &Game{DB: p, repo: postgres.NewRepo(p), Bus: b, Config: c, Now: time.Now, admins: c.AdminIDs()}
 	var key [32]byte
 	if _, err := rand.Read(key[:]); err != nil {
 		return nil, fmt.Errorf("hmac_seed: %w", err)
@@ -67,14 +79,15 @@ func New(p *pgxpool.Pool, b *bus.Bus, c Config) (*Game, error) {
 		return nil, err
 	}
 	g.Jobs = js
-	g.countries = &countries.Service{Repo: g.repo, Admin: c.Admin}
+	g.countries = &countries.Service{Repo: g.repo, Admins: c.AdminIDs()}
 	g.battles = &battles.Service{Repo: g.repo, Scenario: g.Scenario, Jobs: g.Jobs}
-	g.knowledge = &knowledge.Service{Repo: g.repo, Scenario: g.Scenario, Key: key, Battles: g.battles}
+	g.knowledge = &knowledge.Service{Repo: g.repo, Scenario: g.Scenario, Key: key, Battles: g.battles,
+		DynamicEntities: g.dynamicEntities}
 	g.delivery = &delivery.Service{Repo: g.repo, BotID: c.BotID}
-	g.secrets = &secrets.Service{Repo: g.repo, Admin: c.Admin}
-	g.admin = &administration.Service{Repo: g.repo, Admin: c.Admin}
+	g.secrets = &secrets.Service{Repo: g.repo, Admins: c.AdminIDs()}
+	g.admin = &administration.Service{Repo: g.repo, Admins: c.AdminIDs()}
 	g.chronicle = &chronicle.Service{Repo: g.repo, Jobs: g.Jobs, Knowledge: g.knowledge,
-		ScenarioPath: c.Scenario, Admin: c.Admin, TZ: c.TZ, NPCCountries: c.NPCCountries, Mark: g.mark}
+		ScenarioPath: c.Scenario, Admin: c.Admin, TZ: c.TZ, Mark: g.mark}
 	g.schedule = &schedule.Service{Repo: g.repo, Jobs: g.Jobs, TZ: c.TZ, Cycles: c.Cycles, Step: c.Step, Window: c.Window, Now: func() time.Time { return g.Now() },
 		AppendPost: func(ctx context.Context, tx pgx.Tx, id int64, body string, sent time.Time) error {
 			return g.appendPost(ctx, tx, Post{ID: id, Body: body, Origin: "npc", Sent: sent})

@@ -171,6 +171,10 @@ func run(ctx context.Context, l *app.Lifecycle, cfg config.Game) error {
 
 	// The admin web panel: optional, loopback-only, session-authenticated.
 	// Without credentials in config.yml the panel stays off entirely.
+	// The provider HTTP journal consumer runs regardless of the panel: the
+	// journal is an operational record, not a web feature. Closed subject,
+	// game role only.
+	go g.ServeLLMLog(ctx)
 	if cfg.WebEnabled {
 		g.WebHub = web.NewHub()
 		srv := web.New(web.Options{Cfg: cfg, Provider: g})

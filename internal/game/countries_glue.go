@@ -49,7 +49,7 @@ func countryErrorKey(err error) string {
 }
 
 func (g *Game) setScheduleEnabled(ctx context.Context, tx pgx.Tx, actor int64, enabled bool) error {
-	if actor != g.Config.Admin {
+	if !g.IsAdmin(actor) {
 		return ErrForbidden
 	}
 	return g.repo.SetScheduleEnabled(ctx, tx, enabled)

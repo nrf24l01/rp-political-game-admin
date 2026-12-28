@@ -17,11 +17,12 @@ type TagRow struct {
 	Country  string
 	AuthorID int64
 	Source   string
+	Manual   bool
 	SetAt    time.Time
 }
 
 func (r *Repo) ActiveTags(ctx context.Context, tx pgx.Tx) ([]TagRow, error) {
-	rows, err := tx.Query(ctx, `select tag, player_id, coalesce(country,''), coalesce(author_id,0), source, set_at
+	rows, err := tx.Query(ctx, `select tag, player_id, coalesce(country,''), coalesce(author_id,0), source, manual, set_at
 		from player_tag where game_id=1 and active order by tag`)
 	if err != nil {
 		return nil, err
@@ -30,7 +31,7 @@ func (r *Repo) ActiveTags(ctx context.Context, tx pgx.Tx) ([]TagRow, error) {
 	out := []TagRow{}
 	for rows.Next() {
 		var t TagRow
-		if err := rows.Scan(&t.Tag, &t.PlayerID, &t.Country, &t.AuthorID, &t.Source, &t.SetAt); err != nil {
+		if err := rows.Scan(&t.Tag, &t.PlayerID, &t.Country, &t.AuthorID, &t.Source, &t.Manual, &t.SetAt); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -66,8 +67,9 @@ func (r *Repo) TagByAuthor(ctx context.Context, tx pgx.Tx, author int64) (string
 // DistinctAuthors lists authors seen in public posts with their latest known
 // Telegram tag, so the host can bind them even before a player wrote in DM.
 func (r *Repo) DistinctAuthors(ctx context.Context, tx pgx.Tx) ([]AuthorRow, error) {
-	rows, err := tx.Query(ctx, `select author_id, max(sender_tag) filter (where sender_tag <> ''), count(*), max(posted_at)
-		from pub_revision where game_id=1 and not voided group by author_id order by max(posted_at) desc`)
+	rows, err := tx.Query(ctx, `select coalesce(author_id,0), coalesce(max(sender_tag) filter (where coalesce(sender_tag,'') <> ''), ''), count(*), max(posted_at)
+		from pub_revision where game_id=1 and not voided and author_id is not null
+		group by author_id order by max(posted_at) desc`)
 	if err != nil {
 		return nil, err
 	}
@@ -180,16 +182,29 @@ func (r *Repo) PendingImportBatch(ctx context.Context, tx pgx.Tx) (string, []byt
 
 // WebEvents is the read model for the overview screen: real stored revisions,
 // no model calls. Filters compose; visibility restricts to one country view.
-func (r *Repo) WebEvents(ctx context.Context, tx pgx.Tx, country, query string, from, to time.Time, limit int) ([]WebEventRow, error) {
-	rows, err := tx.Query(ctx, `select msg_id, rev, game_day::text, posted_at, country, origin, body, author_id, sender_tag
-		from pub_revision
-		where game_id=1 and not voided
-			and ($1='' or country=$1)
-			and ($2='' or body ilike '%'||$2||'%' or to_tsvector('russian',body) @@ plainto_tsquery('russian',$2))
-			and ($3::date is null or game_day>=$3::date)
-			and ($4::date is null or game_day<=$4::date)
-		order by posted_at desc limit $5`,
-		country, query, nullableDay(from), nullableDay(to), limit)
+func (r *Repo) WebEvents(ctx context.Context, tx pgx.Tx, countries []string, query string, from, to time.Time, limit int) ([]WebEventRow, error) {
+	// A post matches when its author country or any affected-country binding
+	// is in the filter set; an empty set shows everything.
+	rows, err := tx.Query(ctx, `select p.msg_id, p.rev, p.game_day::text, p.posted_at, coalesce(p.country,''), p.origin, p.body,
+			coalesce(p.author_id,0), coalesce(p.sender_tag,''),
+			coalesce((select string_agg(pc.code, ',' order by pc.code) from post_country pc
+				where pc.game_id=p.game_id and pc.msg_id=p.msg_id and pc.rev=p.rev), ''),
+			-- A failed extraction is retryable only on the latest revision at the
+			-- current generation; older revisions are rebuilt, not retried.
+			p.rev=(select max(rev) from pub_revision r2 where r2.game_id=p.game_id and r2.msg_id=p.msg_id and not r2.voided)
+				and exists (select 1 from job j where j.kind='extract'
+					and j.dedup='E'||p.msg_id::text||'.'||p.rev::text
+					and j.generation=(select generation from game where id=1) and j.status='failed')
+		from pub_revision p
+		where p.game_id=1 and not p.voided
+			and ($1::text[] is null or coalesce(p.country,'')=any($1::text[])
+				or exists (select 1 from post_country pc where pc.game_id=p.game_id
+					and pc.msg_id=p.msg_id and pc.rev=p.rev and pc.code=any($1::text[])))
+			and ($2='' or p.body ilike '%'||$2||'%' or to_tsvector('russian',p.body) @@ plainto_tsquery('russian',$2))
+			and ($3::date is null or p.game_day>=$3::date)
+			and ($4::date is null or p.game_day<=$4::date)
+		order by p.posted_at desc limit $5`,
+		nullableTextArray(countries), query, nullableDay(from), nullableDay(to), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -197,12 +212,19 @@ func (r *Repo) WebEvents(ctx context.Context, tx pgx.Tx, country, query string, 
 	out := []WebEventRow{}
 	for rows.Next() {
 		var e WebEventRow
-		if err := rows.Scan(&e.MsgID, &e.Rev, &e.Day, &e.PostedAt, &e.Country, &e.Origin, &e.Body, &e.AuthorID, &e.SenderTag); err != nil {
+		if err := rows.Scan(&e.MsgID, &e.Rev, &e.Day, &e.PostedAt, &e.Country, &e.Origin, &e.Body, &e.AuthorID, &e.SenderTag, &e.Affected, &e.ExtractFailed); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+func nullableTextArray(v []string) any {
+	if len(v) == 0 {
+		return nil
+	}
+	return v
 }
 
 type WebEventRow struct {
@@ -215,6 +237,10 @@ type WebEventRow struct {
 	Body      string
 	AuthorID  int64
 	SenderTag string
+	Affected  string
+	// ExtractFailed marks the latest revision whose extraction failed at the
+	// current generation and can be requeued by the host.
+	ExtractFailed bool
 }
 
 func nullableDay(t time.Time) any {

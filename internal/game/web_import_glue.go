@@ -55,8 +55,18 @@ func (g *Game) ImportPreviewOptions(ctx context.Context, up web.ImportUpload) (a
 	if len(msgs) == 0 {
 		return nil, errUser("в экспорте нет подходящих сообщений")
 	}
-	items := make([]administration.Item, 0, len(msgs))
+	chosen := importChosen(msgs, up.Selected)
+	if len(chosen) == 0 {
+		return nil, errUser("нет выбранных сообщений: надёжной ветки «События» в границах не найдено, " +
+			"укажите границы или отметьте сообщения вручную")
+	}
+	items := make([]administration.Item, 0, len(chosen))
+	byID := make(map[int64]TgMessage, len(msgs))
 	for _, m := range msgs {
+		byID[m.ID] = m
+	}
+	for _, id := range chosen {
+		m := byID[id]
 		items = append(items, administration.Item{MsgID: m.ID, Author: m.Author, Date: m.Date, Text: m.Text})
 	}
 	var fresh, duplicate int
@@ -71,16 +81,19 @@ func (g *Game) ImportPreviewOptions(ctx context.Context, up web.ImportUpload) (a
 	batch := struct {
 		Items  []TgMessage `json:"items"`
 		Chosen []int64     `json:"chosen"`
-	}{Items: msgs, Chosen: importChosen(msgs, up.Selected)}
+	}{Items: msgs, Chosen: chosen}
 	id := uuid.NewString()
+	// The progress total counts only the chosen messages, never the whole
+	// parsed export: the run reports what is actually committed.
 	err = g.transaction(ctx, func(tx pgx.Tx) error {
-		return g.repo.StoreImportRaw(ctx, tx, id, g.Config.Admin, batch, len(msgs))
+		return g.repo.StoreImportRaw(ctx, tx, id, g.webHost(ctx), batch, len(chosen))
 	})
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{
-		"batch_id": id, "parsed": len(msgs), "fresh": fresh, "duplicate": duplicate,
+		"batch_id": id, "parsed": len(msgs), "selected": len(chosen),
+		"fresh": fresh, "duplicate": duplicate,
 		"in_topic": countTopic(msgs), "authors": topAuthors(msgs, 10),
 	}, nil
 }

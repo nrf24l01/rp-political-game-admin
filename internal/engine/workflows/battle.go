@@ -49,17 +49,33 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 			allowed[src.ID] = true
 		}
 	}
+	// A side without submitted inputs has nothing to arbitrate beyond the
+	// passed materials. Tools only invite endless searches for the missing
+	// orders in the shared chronicle: in this mode the model decides strictly
+	// from the input, and the absent side gets insufficient, not a guess.
+	var missing []string
+	if len(in.Round.A) == 0 {
+		missing = append(missing, "A")
+	}
+	if len(in.Round.B) == 0 {
+		missing = append(missing, "B")
+	}
+	reads := s.reads(reply.Scope, &allowed)
+	if len(missing) > 0 {
+		payload["sides_without_orders"] = missing
+		reads = nil
+	}
 	validate := func(raw json.RawMessage) error {
 		if domain.Validate("battle", raw) != nil {
 			return fmt.Errorf("%w: battle JSON schema mismatch: sides must be array of exactly 2 objects A/B with losses arrays; use integer min/max or both null", runtime.ErrInvalid)
 		}
-		_, err := domain.CheckBattle(raw, in.Round.Pools, allowed, assets, control)
+		_, err := domain.CheckBattle(raw, in.Round.Pools, allowed, assets, control, in.Entities, domain.CountrySet(in.Countries))
 		if err != nil {
 			return fmt.Errorf("%w: battle rules failed: each losses.pool must be an exact id from input.pools and belong to that side with matching unit; sum of max per pool must not exceed its max; refs must be allowed source IDs from evidence/state/inputs or tools, never pool IDs; changes.region exact region id, changes.before must equal current state control and differ from after; damage asset must exist", runtime.ErrInvalid)
 		}
 		return nil
 	}
-	out, err := s.run(ctx, "battle", payload, s.reads(reply.Scope, &allowed), validate)
+	out, err := s.run(ctx, "battle", payload, reads, validate)
 	if err != nil {
 		return nil, nil, err
 	}

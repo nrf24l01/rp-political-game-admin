@@ -101,11 +101,20 @@ func (s *Service) suggestTags(ctx context.Context, req bus.SandboxTagsRequest) [
 	}
 	system := "Ты предлагаешь привязку Telegram-тегов игроков к странам политической игры. " +
 		"Учитывай только публичный материал: тексты сообщений, их количество, упоминания стран. " +
-		"Никогда не придумывай страны вне списка. Ответ — только JSON без пояснений."
-	user := "Список стран (двухбуквенные коды): " + fmt.Sprint(req.Countries) + "\n" +
-		"Кандидаты:\n" + string(data) + "\n" +
-		"Верни JSON {\"suggestions\":[{\"tag\":\"@x\",\"country\":\"XX\",\"confidence\":0.8,\"reason\":\"кратко\"}]}. " +
-		"Для тегов без уверенного соответствия верни country=\"\"."
+		"Должность или никнейм — не страна. Ответ — только JSON без пояснений."
+	var user string
+	if len(req.Countries) == 1 && req.Countries[0] == "__propose__" {
+		user = "Определи, какую страну представляет автор по текстам. Страны можно называть " +
+			"по названию (например \"Германский рейх\", \"Османская империя\"), не ограничен готовым списком.\n" +
+			"Кандидаты:\n" + string(data) + "\n" +
+			"Верни JSON {\"suggestions\":[{\"tag\":\"@x\",\"country\":\"Название страны\",\"confidence\":0.8,\"reason\":\"кратко\"}]}. " +
+			"Если тексты не указывают на страну или это должность/никнейм — верни country=\"\"."
+	} else {
+		user = "Список стран (двухбуквенные коды): " + fmt.Sprint(req.Countries) + "\n" +
+			"Кандидаты:\n" + string(data) + "\n" +
+			"Верни JSON {\"suggestions\":[{\"tag\":\"@x\",\"country\":\"XX\",\"confidence\":0.8,\"reason\":\"кратко\"}]}. " +
+			"Для тегов без уверенного соответствия верни country=\"\"."
+	}
 	msgs := []*schema.Message{schema.SystemMessage(system), schema.UserMessage(user)}
 	out, err := s.Model.Generate(ctx, msgs, nil)
 	if err != nil {
@@ -120,9 +129,19 @@ func (s *Service) suggestTags(ctx context.Context, req bus.SandboxTagsRequest) [
 			return nil
 		}
 	}
-	// Keep only proposals naming one of the offered countries.
+	// Propose mode (sentinel "__propose__"): the model may name a country
+	// outside the catalog, returning its NAME in country. The host confirms
+	// manually, so no rights are granted. Catalog mode keeps the strict
+	// restriction to the offered codes.
+	propose := len(req.Countries) == 1 && req.Countries[0] == "__propose__"
 	clean := make([]bus.SandboxTagSuggestion, 0, len(parsed.Suggestions))
 	for _, s := range parsed.Suggestions {
+		if propose {
+			if strings.TrimSpace(s.Country) != "" {
+				clean = append(clean, s)
+			}
+			continue
+		}
 		if slices.Contains(req.Countries, s.Country) {
 			clean = append(clean, s)
 		}

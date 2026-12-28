@@ -379,3 +379,19 @@ func (projectCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(descGauges[key], prometheus.GaugeValue, value)
 	}
 }
+
+// WithTask carries the pipeline task (extract, npc, battle, answer, review,
+// sandbox) next to the stage for the LLM call journal.
+func WithTask(ctx context.Context, task string) context.Context {
+	return context.WithValue(ctx, taskKey{}, task)
+}
+
+// Task returns the current task or "other".
+func Task(ctx context.Context) string {
+	if v, ok := ctx.Value(taskKey{}).(string); ok && v != "" {
+		return v
+	}
+	return "other"
+}
+
+type taskKey struct{}

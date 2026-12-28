@@ -15,6 +15,7 @@ import (
 const (
 	Jobs       = "AI_JOBS_V1"
 	Results    = "AI_RESULTS_V1"
+	LLMLog     = "AI_LLMLOG_V1"
 	Bundle     = "1936.v1"
 	Extract    = pb.Kind_KIND_EXTRACT
 	NPC        = pb.Kind_KIND_NPC
@@ -104,7 +105,33 @@ func (b *Bus) Setup(ctx context.Context, wait time.Duration) error {
 			}
 		}
 	}
-	return nil
+	// The provider HTTP journal: a bounded closed workqueue so journal
+	// entries survive a game restart and are removed once acknowledged.
+	// The engine publishes with a per-message id, so its limited publish
+	// retries deduplicate inside the Duplicates window.
+	logStream, err := b.JS.CreateOrUpdateStream(ctx, js.StreamConfig{
+		Name:       LLMLog,
+		Subjects:   []string{LLMLogSubject},
+		Retention:  js.WorkQueuePolicy,
+		Storage:    js.FileStorage,
+		Discard:    js.DiscardNew,
+		MaxBytes:   256 << 20,
+		MaxMsgSize: MaxPayload,
+		Duplicates: 2 * time.Minute,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = logStream.CreateOrUpdateConsumer(ctx, js.ConsumerConfig{
+		Durable:       "llmlog",
+		FilterSubject: LLMLogSubject,
+		AckPolicy:     js.AckExplicitPolicy,
+		AckWait:       wait,
+		MaxDeliver:    8,
+		MaxAckPending: 4,
+		MaxWaiting:    1,
+	})
+	return err
 }
 
 func (b *Bus) Publish(ctx context.Context, stream, subject, id string, wire []byte) error {

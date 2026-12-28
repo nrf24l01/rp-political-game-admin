@@ -88,7 +88,7 @@ func TestEinoToolsAndFreshStages(t *testing.T) {
 		}
 		switch n {
 		case 1:
-			if len(req.Tools) != 5 || req.MaxTokens != 1200 || req.Format.Schema.Name != "answer" {
+			if len(req.Tools) != 5 || req.MaxTokens != 3000 || req.Format.Schema.Name != "answer" {
 				t.Error("missing ANSWER restrictions")
 			}
 			for _, fn := range req.Tools {
@@ -109,13 +109,13 @@ func TestEinoToolsAndFreshStages(t *testing.T) {
 		case 2:
 			if len(req.Messages) != 6 || req.Messages[2].Content != "" || req.Messages[3].ToolCallID != "one" ||
 				req.Messages[4].ToolCallID != "two" || !strings.Contains(req.Messages[3].Content, "E1") ||
-				!strings.Contains(req.Messages[5].Content, "invalid_arguments") || req.MaxTokens != 1150 {
+				!strings.Contains(req.Messages[5].Content, "invalid_arguments") || req.MaxTokens != 2950 {
 				t.Error("tool history or cumulative budget is incorrect")
 			}
 			reply(t, w, answer, nil, usage)
 		case 3:
 			if len(req.Messages) != 2 || len(req.Tools) != 0 || req.Format.Schema.Name != "extract" ||
-				strings.Contains(req.Messages[1].Content, "E1") || req.MaxTokens != 1800 {
+				strings.Contains(req.Messages[1].Content, "E1") || req.MaxTokens != 8000 {
 				t.Error("previous stage leaked into EXTRACT")
 			}
 			reply(t, w, `{"effects":[],"unresolved":[]}`, nil, usage)
@@ -251,7 +251,7 @@ func TestRepairSharesCostLimit(t *testing.T) {
 		content := `{`
 		if n == 2 {
 			content = answer
-			if len(req.Messages) != 2 || req.MaxTokens != 1150 {
+			if len(req.Messages) != 2 || req.MaxTokens != 2950 {
 				t.Error("unexpected repair history or limits")
 			}
 		}

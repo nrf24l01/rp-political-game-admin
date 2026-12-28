@@ -24,6 +24,10 @@ type ImportUpload struct {
 // EventFilter is the overview query: country, free text search and date
 // bounds. All filtering happens in SQL over stored revisions; no model call.
 type EventFilter struct {
+	// Countries is a multi-select: posts whose author country or affected
+	// countries match any of the codes. Empty means no filter.
+	Countries []string `json:"countries"`
+	// Country is the deprecated single-code form.
 	Country string `json:"country"`
 	Query   string `json:"query"`
 	From    string `json:"from"`
@@ -31,8 +35,11 @@ type EventFilter struct {
 	Limit   int    `json:"limit"`
 }
 
-// AddEventRequest is a manual host correction: an event with a source.
+// AddEventRequest is a manual host correction: an event with a source. It may
+// affect several countries at once.
 type AddEventRequest struct {
+	Countries []string `json:"countries"`
+	// Country is the deprecated single-country form; it merges into Countries.
 	Country string `json:"country"`
 	Day     string `json:"day"`
 	Text    string `json:"text"`
@@ -66,6 +73,21 @@ type SandboxBattleResult struct {
 	Error  string          `json:"error,omitempty"`
 }
 
+// account matches the credentials against every configured account: the
+// primary login/password plus web.users. The TelegramID binding is returned
+// for audit attribution.
+func (s *Server) account(login, password string) (int64, bool) {
+	if subtleCompare(login, s.opt.Cfg.WebLogin) && subtleCompare(password, string(s.opt.Cfg.WebPassword)) {
+		return s.opt.Cfg.Admin, true
+	}
+	for _, a := range s.opt.Cfg.WebUsers {
+		if subtleCompare(login, a.Login) && subtleCompare(password, string(a.Password)) {
+			return a.TelegramID, true
+		}
+	}
+	return 0, false
+}
+
 // login authenticates the host against config credentials. Failures are
 // rate-limited per address; responses are identical for wrong login and
 // wrong password.
@@ -84,13 +106,14 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, http.StatusBadRequest, "неверный запрос")
 		return
 	}
-	if !subtleCompare(req.Login, s.opt.Cfg.WebLogin) || !subtleCompare(req.Password, string(s.opt.Cfg.WebPassword)) {
+	tgID, ok := s.account(req.Login, req.Password)
+	if !ok {
 		s.lim.fail(key)
 		s.fail(w, http.StatusUnauthorized, "неверный логин или пароль")
 		return
 	}
 	s.lim.reset(key)
-	id, sess, err := s.sess.new(req.Login)
+	id, sess, err := s.sess.new(req.Login, tgID)
 	if err != nil {
 		s.fail(w, http.StatusInternalServerError, "внутренняя ошибка")
 		return
@@ -161,6 +184,16 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, out)
 }
 
+// parseStatus serves post parse statuses for the overview.
+func (s *Server) parseStatus(w http.ResponseWriter, r *http.Request) {
+	out, err := s.opt.Provider.ParseStatus(r.Context())
+	if err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
 // knowledge serves the snapshot knowledge view: facts and their sources with
 // real per-country visibility, no model calls.
 func (s *Server) knowledge(w http.ResponseWriter, r *http.Request) {
@@ -214,8 +247,14 @@ func (s *Server) country(fn func(w http.ResponseWriter, r *http.Request, code st
 			s.fail(w, http.StatusForbidden, "csrf")
 			return
 		}
-		fn(w, r, r.PathValue("code"))
+		// The provider sees the real acting host, same as generic mutations.
+		fn(w, withHostReq(r, sess), r.PathValue("code"))
 	}
+}
+
+// withHost injects the session's Telegram host into the request context.
+func withHost(r *http.Request, sess *session) *http.Request {
+	return r.WithContext(withHostCtx(r.Context(), sess.TelegramID))
 }
 
 func (s *Server) assignCountry(w http.ResponseWriter, r *http.Request, code string) {
@@ -316,10 +355,11 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	fl.Flush()
 	keep := time.NewTicker(20 * time.Second)
 	defer keep.Stop()
+streamLoop:
 	for {
 		select {
 		case <-r.Context().Done():
-			return
+			break streamLoop
 		case ev := <-ch:
 			raw, err := json.Marshal(ev)
 			if err != nil {
@@ -419,4 +459,134 @@ func parseIDList(s string) []int64 {
 		}
 	}
 	return out
+}
+
+// LLMCallFilter is the journal list query.
+type LLMCallFilter struct {
+	From   string `json:"from"`
+	To     string `json:"to"`
+	Stage  string `json:"stage"`
+	Task   string `json:"task"`
+	Status string `json:"status"`
+	Limit  int    `json:"limit"`
+	Offset int    `json:"offset"`
+}
+
+// UnknownTagRequest asks the model to recognize a country behind a tag that
+// the dictionary and the catalog do not know. The proposal is advisory: it
+// never grants rights and never binds anything by itself.
+type UnknownTagRequest struct {
+	Tag    string   `json:"tag"`
+	Author int64    `json:"author"`
+	Texts  []string `json:"texts"`
+}
+
+func (s *Server) resolveUnknownTag(ctx context.Context, req UnknownTagRequest) (any, error) {
+	return s.opt.Provider.ResolveUnknownTag(ctx, req)
+}
+
+// NPCListRequest carries a multi-line NPC country list.
+type NPCListRequest struct {
+	List string `json:"list"`
+}
+
+func (s *Server) setNPCList(ctx context.Context, req NPCListRequest) (any, error) {
+	return s.opt.Provider.SetNPCList(ctx, req.List)
+}
+
+// CountryTitleRequest is a new or renamed country entry.
+type CountryTitleRequest struct {
+	Title string `json:"title"`
+}
+
+func (s *Server) addCountryTitle(ctx context.Context, req CountryTitleRequest) (any, error) {
+	return s.opt.Provider.AddCountryTitle(ctx, req.Title)
+}
+
+func (s *Server) renameCountryTitle(w http.ResponseWriter, r *http.Request, code string) {
+	var req CountryTitleRequest
+	if json.NewDecoder(r.Body).Decode(&req) != nil {
+		s.fail(w, http.StatusBadRequest, "неверный JSON")
+		return
+	}
+	if err := s.opt.Provider.RenameCountryTitle(r.Context(), code, req.Title); err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) releaseCountry(w http.ResponseWriter, r *http.Request, code string) {
+	sess, ok := s.current(w, r)
+	if !ok {
+		s.fail(w, http.StatusUnauthorized, "требуется вход")
+		return
+	}
+	if !csrfOK(r, sess) {
+		s.fail(w, http.StatusForbidden, "csrf")
+		return
+	}
+	r = withHostReq(r, sess)
+	out, err := s.opt.Provider.ReleaseCountry(r.Context(), code)
+	if err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) deleteCountryTitle(w http.ResponseWriter, r *http.Request, code string) {
+	sess, ok := s.current(w, r)
+	if !ok {
+		s.fail(w, http.StatusUnauthorized, "требуется вход")
+		return
+	}
+	if !csrfOK(r, sess) {
+		s.fail(w, http.StatusForbidden, "csrf")
+		return
+	}
+	if err := s.opt.Provider.DeleteCountryTitle(r.Context(), code); err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// llmCalls serves the journal list. Only authorized hosts: bodies may contain
+// private game material.
+func (s *Server) llmCalls(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.current(w, r)
+	if !ok {
+		s.fail(w, http.StatusUnauthorized, "требуется вход")
+		return
+	}
+	r = withHostReq(r, sess)
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	out, err := s.opt.Provider.LLMCalls(r.Context(), LLMCallFilter{
+		From: q.Get("from"), To: q.Get("to"), Stage: q.Get("stage"),
+		Task: q.Get("task"), Status: q.Get("status"), Limit: limit, Offset: offset,
+	})
+	if err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
+// llmCall serves one full record; the view is audited by the provider.
+func (s *Server) llmCall(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.current(w, r)
+	if !ok {
+		s.fail(w, http.StatusUnauthorized, "требуется вход")
+		return
+	}
+	r = withHostReq(r, sess)
+	out, err := s.opt.Provider.LLMCall(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, out)
 }

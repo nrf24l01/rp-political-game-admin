@@ -9,8 +9,8 @@ func TestNormalize(t *testing.T) {
 }
 
 func TestConstructorKeepsAdmin(t *testing.T) {
-	s := &Service{Admin: 42}
-	if s.Admin != 42 {
+	s := &Service{Admins: []int64{42}}
+	if s.Admins[0] != 42 {
 		t.Fatal("admin not wired")
 	}
 }

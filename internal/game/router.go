@@ -55,10 +55,10 @@ func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 		}
 		items := make([]postgres.Intent, 0, len(outs)+len(edits))
 		for _, out := range outs {
-			items = append(items, postgres.Intent{Chat: out.Chat, Thread: out.Thread, ReplyTo: out.Reply, Edit: out.Edit, Body: out.Text})
+			items = append(items, postgres.Intent{Chat: out.Chat, Thread: out.Thread, ReplyTo: out.Reply, Edit: out.Edit, Body: out.Text, Buttons: intentButtons(out.Buttons)})
 		}
 		for _, out := range edits {
-			items = append(items, postgres.Intent{Chat: out.Chat, Thread: out.Thread, ReplyTo: out.Reply, Edit: out.Edit, Body: out.Text})
+			items = append(items, postgres.Intent{Chat: out.Chat, Thread: out.Thread, ReplyTo: out.Reply, Edit: out.Edit, Body: out.Text, Buttons: intentButtons(out.Buttons)})
 		}
 		return g.repo.AddIntents(ctx, tx, g.Config.BotID, u.ID, items)
 	})
@@ -99,6 +99,22 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, imp *imp
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "bot", "", "ignored")
 		return nil
 	}
+	// An edited_message arrives as a new update with a fresh update_id for the
+	// same chat+message. The guard runs before any routing — private and
+	// group alike, including /reg and /bind_events — so a command is applied
+	// and confirmed once. Callbacks have no editable message body. A new
+	// command (different text) on the same message still runs.
+	if strings.HasPrefix(strings.TrimSpace(m.Text), "/") {
+		command := commandName(m.Text)
+		fresh, err := g.repo.MarkCommandSeen(ctx, tx, m.Chat, m.ID, command)
+		if err != nil {
+			return err
+		}
+		if !fresh {
+			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "command", command, "edit_repeat_ignored")
+			return nil
+		}
+	}
 	if m.Private {
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "private", commandName(m.Text), "routed")
 		return g.private(ctx, tx, m, imp, impErr, outs)
@@ -113,7 +129,7 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, imp *imp
 	}
 	chatID, events := st.Chat, st.Events
 	cmd := stripBotCommand(firstToken(m.Text))
-	if m.User == g.Config.Admin {
+	if g.IsAdmin(m.User) {
 		if cmd == "/reg" {
 			return g.registerGroup(ctx, tx, u, m, outs, true)
 		}
@@ -148,9 +164,14 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, imp *imp
 			edited = &m.Edited
 		}
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "battle", "", "input")
-		err := g.appendBattleInput(ctx, tx, m.Thread, m.ID, m.User, "", m.Text, sent, edited, u.ID)
+		err := g.appendBattleInput(ctx, tx, m.Thread, m.ID, m.User, "", m.Text, sent, edited, u64(m), g.IsAdmin(m.User), m.Tag)
 		switch {
 		case err == nil:
+			// A later message still resolves undecided sides: the full
+			// history of real authors decides, a conflict never guesses.
+			if perr := g.tryAutoParties(ctx, tx, m.Thread, m, outs); perr != nil {
+				return perr
+			}
 			return nil
 		case errors.Is(err, ErrRoundFrozen):
 			// A frozen round is a user-visible state, not a successful save.
@@ -162,11 +183,23 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, imp *imp
 	}
 	if m.Thread == events && events != 0 {
 		origin := "player"
-		if m.User == g.Config.Admin {
+		if g.IsAdmin(m.User) {
 			origin = "admin"
 		}
+		// The post is linked to the author's country when one is bound.
+		postCountry := ""
+		if m.Tag != "" {
+			// Recognition of the author's tag: an exact country name (stored
+			// catalog or the historical dictionary) creates the country if
+			// missing and binds the author. Manual bindings, an existing
+			// owner and position-like tags are never overridden. Failures
+			// never block the post.
+			if authorCountry, err := g.resolveAuthorTag(ctx, tx, m.User, m.Tag, m.AuthorName); err == nil && authorCountry != "" {
+				postCountry = authorCountry
+			}
+		}
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "events", "", "public_post")
-		return g.appendPost(ctx, tx, Post{ID: m.ID, User: m.User, Update: u.ID, Body: m.Text, Origin: origin, Sent: m.Sent, Edited: m.Edited, SenderTag: m.Tag})
+		return g.appendPost(ctx, tx, Post{ID: m.ID, User: m.User, Update: u.ID, Body: m.Text, Origin: origin, Country: postCountry, Sent: m.Sent, Edited: m.Edited, SenderTag: m.Tag})
 	}
 	if m.Thread <= 0 {
 		return nil
@@ -184,7 +217,7 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, imp *imp
 		edited = &m.Edited
 	}
 	audit.Buffer(m.Thread, m.ID, m.User, "buffered", u.ID, len([]rune(m.Text)))
-	return g.repo.PutBuffer(ctx, tx, m.Thread, m.ID, m.User, m.Text, m.Sent, edited, expires, u.ID)
+	return g.repo.PutBuffer(ctx, tx, m.Thread, m.ID, m.User, m.Tag, m.Text, m.Sent, edited, expires, u.ID)
 }
 
 func (g *Game) reply(out *[]telegram.Out, m telegram.Message, text string) {
@@ -200,7 +233,7 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 	if i := strings.Index(cmd, "@"); i >= 0 {
 		cmd = cmd[:i]
 	}
-	isAdmin := m.User == g.Config.Admin
+	isAdmin := g.IsAdmin(m.User)
 	switch cmd {
 	case "/reg":
 		g.reply(outs, m, menus.Text("forbidden"))
@@ -303,22 +336,42 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			if err := g.moveBuffer(ctx, tx, m.Thread); err != nil {
 				return err
 			}
-			if _, err := g.freezeRound(ctx, tx, m.Thread); err != nil {
+			if _, err := g.freezeRound(ctx, tx, m.Thread, m.User); err != nil {
 				if err.Error() == "no_inputs" {
 					if st, e := g.repo.State(ctx, tx); e == nil && st.AdminDM != 0 {
 						*outs = append(*outs, telegram.Out{Chat: st.AdminDM, Text: menus.Text("check_no_inputs")})
 					}
 					return nil
 				}
+				// A party-less freeze is refused where the command was
+				// given: the host must see why nothing started.
+				if err.Error() == "no_parties" {
+					g.reply(outs, m, menus.Text("check_no_parties"))
+					if st, e := g.repo.State(ctx, tx); e == nil && st.AdminDM != 0 && st.AdminDM != m.Chat {
+						*outs = append(*outs, telegram.Out{Chat: st.AdminDM, Text: menus.Text("check_no_parties")})
+					}
+					return nil
+				}
 				return err
 			}
 		case "frozen":
-			if _, err := g.rerunRound(ctx, tx, m.Thread); err != nil && err.Error() != "already_running" {
+			if _, err := g.rerunRound(ctx, tx, m.Thread, m.User); err != nil && err.Error() != "already_running" {
 				return err
 			}
 		}
 		g.reply(outs, m, menus.Text("check_started", menus.Data{"No": row.No}))
 		return nil
+	case "/bind_war":
+		if !isAdmin {
+			g.reply(outs, m, menus.Text("resolve_only"))
+			return nil
+		}
+		// A battle topic binds in its own group, never in the events
+		// branch, never in another group, never without a topic.
+		if m.Thread == events || m.Thread == 0 {
+			return nil
+		}
+		return g.bindWar(ctx, tx, m, outs)
 	case "/a", "/b":
 		if !isAdmin {
 			g.reply(outs, m, menus.Text("resolve_only"))
@@ -333,7 +386,11 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 		if cmd == "/b" {
 			side = "B"
 		}
-		if err := g.appendBattleInput(ctx, tx, m.Thread, m.ID, m.User, side, text, m.Sent, nil, u64(m)); err != nil {
+		if err := g.appendBattleInput(ctx, tx, m.Thread, m.ID, m.User, side, text, m.Sent, nil, u64(m), true, ""); err != nil {
+			if errors.Is(err, ErrSideConflict) {
+				g.reply(outs, m, menus.Text("side_conflict"))
+				return nil
+			}
 			g.reply(outs, m, menus.Text("invalid"))
 			return nil
 		}
@@ -403,9 +460,9 @@ func (g *Game) groupChat(ctx context.Context, tx pgx.Tx) (int64, error) {
 }
 
 // registerGroup registers the forum/group (and, when sent inside a topic, that
-// topic as the Events branch). Only the configured admin may call it.
+// topic as the Events branch). Only a trusted host may call it.
 func (g *Game) registerGroup(ctx context.Context, tx pgx.Tx, u telegram.Update, m telegram.Message, outs *[]telegram.Out, viaReg bool) error {
-	if m.User != g.Config.Admin || m.Chat >= 0 {
+	if !g.IsAdmin(m.User) || m.Chat >= 0 {
 		g.reply(outs, m, menus.Text("forbidden"))
 		return nil
 	}
@@ -473,7 +530,7 @@ func (g *Game) moveBuffer(ctx context.Context, tx pgx.Tx, thread int64) error {
 	}
 	for _, r := range items {
 		for i, p := range splitSides(r.Body) {
-			if err := g.appendPart(ctx, tx, thread, r.Msg, r.Author, p.side, p.text, r.Sent, r.Edited, r.Update, i); err != nil {
+			if err := g.appendPart(ctx, tx, thread, r.Msg, r.Author, p.side, p.text, r.Sent, r.Edited, r.Update, i, r.SenderTag, false); err != nil {
 				return err
 			}
 		}
@@ -527,13 +584,40 @@ func splitSides(body string) []sidePart {
 	return parts
 }
 
-func (g *Game) appendPart(ctx context.Context, tx pgx.Tx, thread, msg, author int64, side, body string, sent, edited time.Time, update int64, part int) error {
+func (g *Game) appendPart(ctx context.Context, tx pgx.Tx, thread, msg, author int64, side, body string, sent, edited time.Time, update int64, part int, historicalTag string, authorIsAdmin bool) error {
 	b, err := g.battle(ctx, tx, thread)
 	if err != nil {
 		return err
 	}
 	if b.Status != "open" {
 		return ErrRoundFrozen
+	}
+	// Priority: the host's explicit marking wins. A player's own marking
+	// of the opposite side is ignored — nobody commands the enemy — and
+	// their input falls through to their own side. The historical tag of
+	// the message itself comes next: a current getChatMember hint is
+	// never substituted into history. The real assignment of the author
+	// decides the rest.
+	if side != "" && !authorIsAdmin {
+		if code, err := g.repo.InputAuthorCountry(ctx, tx, author); err == nil && code != "" {
+			other := b.PartyB
+			if side == "B" {
+				other = b.PartyA
+			}
+			if code == other {
+				side = ""
+			}
+		}
+	}
+	if side == "" && historicalTag != "" {
+		if code, err := g.repo.TitleByTag(ctx, tx, strings.TrimPrefix(strings.TrimSpace(historicalTag), "@")); err == nil && code != "" {
+			switch code {
+			case b.PartyA:
+				side = "A"
+			case b.PartyB:
+				side = "B"
+			}
+		}
 	}
 	if side == "" {
 		if code, err := g.repo.InputAuthorCountry(ctx, tx, author); err == nil {
@@ -556,7 +640,7 @@ func (g *Game) appendPart(ctx context.Context, tx pgx.Tx, thread, msg, author in
 	if err != nil {
 		return err
 	}
-	return g.repo.InsertBattlePart(ctx, tx, thread, b.Round, msg, rev, st.Chat, part, side, body, sent, edited, update, author)
+	return g.repo.InsertBattlePart(ctx, tx, thread, b.Round, msg, rev, st.Chat, part, side, body, sent, edited, update, author, historicalTag)
 }
 
 func (g *Game) enqueueAnswer(ctx context.Context, tx pgx.Tx, chat, thread, user int64, body string) error {
@@ -582,7 +666,7 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, imp *
 		return nil
 	}
 	cmd := fields[0]
-	isAdmin := m.User == g.Config.Admin
+	isAdmin := g.IsAdmin(m.User)
 	if !isAdmin {
 		assistant, _ := g.repo.IsAssistant(ctx, tx, m.User)
 		if assistant && cmd == "/secret" {
@@ -592,6 +676,7 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, imp *
 	switch cmd {
 	case "/assistant":
 		if m.User != g.Config.Admin || len(fields) < 2 {
+			// Only the primary owner manages assistants.
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("forbidden")})
 			return nil
 		}
@@ -610,10 +695,18 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, imp *
 		return nil
 	case "/start", "/menu":
 		if isAdmin {
-			if current, err := g.repo.AdminDMLookup(ctx, tx); err == nil && current == 0 {
-				*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("admin_started")})
+			// Every host keeps its own DM chat: a second host starting the
+			// bot never overwrites the first one's chat. The legacy shared
+			// admin_dm stays the primary owner's, set only by them.
+			if m.User == g.Config.Admin {
+				if current, err := g.repo.AdminDMLookup(ctx, tx); err == nil && current == 0 {
+					*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("admin_started")})
+				}
+				_ = g.repo.SetAdminDM(ctx, tx, m.Chat)
 			}
-			_ = g.repo.SetAdminDM(ctx, tx, m.Chat)
+			if err := g.repo.UpsertAdminHost(ctx, tx, m.User, m.Chat); err != nil {
+				return err
+			}
 		}
 		*outs = append(*outs, g.mainMenu(ctx, tx, m.User, m.Chat, 0))
 		return nil

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,7 +25,68 @@ import (
 
 type Row = postgres.BattleRow
 
-var ErrRoundFrozen = errors.New("round_frozen")
+var (
+	ErrRoundFrozen   = errors.New("round_frozen")
+	ErrSideConflict  = errors.New("side_conflict")
+	ErrPartiesNeeded = errors.New("parties_needed")
+)
+
+// AutoParties decides the two sides of a battle topic from the full
+// history of real authors of the round plus the topic title. One author
+// whose own tag contradicts their real assignment contributes nothing: a
+// single person is never two participants. Two distinct trusted countries
+// bind; anything else — one country, three, a conflict — refuses to
+// guess. The order is stable: sorted codes.
+func (s *Service) AutoParties(ctx context.Context, tx pgx.Tx, thread int64, title string) (a, b string, ok bool, err error) {
+	// The topic title is the strongest trusted evidence: an unambiguous
+	// title («Японо-китайский конфликт») decides, foreign observers among
+	// the authors never invalidate it.
+	titleCodes := titleCountries(title)
+	if len(titleCodes) == 2 {
+		return titleCodes[0], titleCodes[1], true, nil
+	}
+	codes := append([]string{}, titleCodes...)
+	authors, err := s.Repo.RoundAuthors(ctx, tx, thread)
+	if err != nil {
+		return "", "", false, err
+	}
+	for _, author := range authors {
+		set := map[string]bool{}
+		code, err := s.Repo.PlayerCountryCode(ctx, tx, author)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", "", false, err
+		}
+		if code != "" {
+			set[code] = true
+		}
+		tags, err := s.Repo.AuthorHistoricalTags(ctx, tx, thread, author)
+		if err != nil {
+			return "", "", false, err
+		}
+		for _, tag := range tags {
+			code, err := s.Repo.TitleByTag(ctx, tx, strings.TrimPrefix(strings.TrimSpace(tag), "@"))
+			if err != nil {
+				return "", "", false, err
+			}
+			if code != "" {
+				set[code] = true
+			}
+		}
+		// A contradictory author (tag names one country, the real
+		// assignment another) stays out: no guess, no double vote.
+		if len(set) == 1 {
+			for code := range set {
+				codes = append(codes, code)
+			}
+		}
+	}
+	sort.Strings(codes)
+	codes = slices.Compact(codes)
+	if len(codes) != 2 {
+		return "", "", false, nil
+	}
+	return codes[0], codes[1], true, nil
+}
 
 // Service owns battle branches, inputs and round lifecycle.
 type Service struct {
@@ -57,7 +119,7 @@ func (s *Service) RegisterThread(ctx context.Context, tx pgx.Tx, thread int64, p
 	return s.Battle(ctx, tx, thread)
 }
 
-func (s *Service) AppendInput(ctx context.Context, tx pgx.Tx, thread, msg, user int64, side, body string, sent time.Time, edited *time.Time, update int64) error {
+func (s *Service) AppendInput(ctx context.Context, tx pgx.Tx, thread, msg, user int64, side, body string, sent time.Time, edited *time.Time, update int64, trusted bool, historicalTag string) error {
 	b, err := s.Battle(ctx, tx, thread)
 	if err != nil {
 		return err
@@ -65,15 +127,39 @@ func (s *Service) AppendInput(ctx context.Context, tx pgx.Tx, thread, msg, user 
 	if b.Status != "open" {
 		return ErrRoundFrozen
 	}
-	if b.PartyA != "" || b.PartyB != "" {
-		if side == "" {
-			if country, err := s.Repo.PlayerCountryCode(ctx, tx, user); err == nil {
-				switch country {
-				case b.PartyA:
-					side = "A"
-				case b.PartyB:
-					side = "B"
-				}
+	if side == "" && historicalTag != "" {
+		// The historical tag of the message itself decides the side: a
+		// current getChatMember hint is never substituted into history.
+		if code, err := s.Repo.TitleByTag(ctx, tx, strings.TrimPrefix(strings.TrimSpace(historicalTag), "@")); err == nil && code != "" {
+			switch code {
+			case b.PartyA:
+				side = "A"
+			case b.PartyB:
+				side = "B"
+			}
+		}
+	}
+	if side == "" {
+		if country, err := s.Repo.PlayerCountryCode(ctx, tx, user); err == nil {
+			switch country {
+			case b.PartyA:
+				side = "A"
+			case b.PartyB:
+				side = "B"
+			}
+		}
+	}
+	// An explicit side label is the host's marking. A player never commands
+	// the opposite side: when the author is really assigned to one side, an
+	// A/B label for the other one is refused outright.
+	if side != "" && !trusted {
+		if country, err := s.Repo.PlayerCountryCode(ctx, tx, user); err == nil && country != "" {
+			other := b.PartyB
+			if side == "B" {
+				other = b.PartyA
+			}
+			if country == other {
+				return ErrSideConflict
 			}
 		}
 	}
@@ -88,22 +174,80 @@ func (s *Service) AppendInput(ctx context.Context, tx pgx.Tx, thread, msg, user 
 	if err != nil {
 		return err
 	}
-	err = s.Repo.InsertBattlePartFull(ctx, tx, thread, b.Round, msg, rev, st.Chat, 0, side, body, sent, edited, update, user)
+	err = s.Repo.InsertBattlePartFull(ctx, tx, thread, b.Round, msg, rev, st.Chat, 0, side, body, sent, edited, update, user, historicalTag)
 	if err == nil {
 		audit.BattleInput(thread, int64(b.Round), msg, rev, user, side, edited != nil)
 	}
 	return err
 }
 
-// freezeRound snapshots exact revisions and opens one calculation attempt.
-func (s *Service) Freeze(ctx context.Context, tx pgx.Tx, thread int64) (*pb.Job, error) {
-	return s.freezeMode(ctx, tx, thread, false)
+// RedistributeUnknown reassigns the stored unknown inputs of a battle to
+// the decided sides: first through the real player assignment of their
+// authors, then through the historical sender tags they arrived with (the
+// stored tag is never overwritten by a current hint). Undecided sides
+// redistribute nothing.
+func (s *Service) RedistributeUnknown(ctx context.Context, tx pgx.Tx, thread int64) (int, error) {
+	b, err := s.Battle(ctx, tx, thread)
+	if err != nil {
+		return 0, err
+	}
+	if b.PartyA == "" || b.PartyB == "" {
+		return 0, nil
+	}
+	assigned, err := s.Repo.RedistributeUnknown(ctx, tx, thread, b.PartyA, b.PartyB)
+	if err != nil {
+		return 0, err
+	}
+	n := int(assigned)
+	inputs, err := s.Repo.UnknownTaggedInputs(ctx, tx, thread)
+	if err != nil {
+		return n, err
+	}
+	for _, in := range inputs {
+		tag := strings.TrimPrefix(strings.TrimSpace(in.SenderTag), "@")
+		code, err := s.Repo.TitleByTag(ctx, tx, tag)
+		if err != nil {
+			return n, err
+		}
+		if code == "" {
+			if c, ok := DictionaryCountry(tag); ok {
+				code = c
+			}
+		}
+		// A conflicting author (the real assignment names another country
+		// than the tag) is never assigned by guesswork.
+		if code == "" || (in.Assigned != "" && in.Assigned != code) {
+			continue
+		}
+		side := ""
+		switch code {
+		case b.PartyA:
+			side = "A"
+		case b.PartyB:
+			side = "B"
+		}
+		if side == "" {
+			continue
+		}
+		if err := s.Repo.SetInputSide(ctx, tx, in.Thread, in.Round, in.Msg, in.Rev, in.Part, side); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
 }
 
-// rerunRound starts a new calculation for already frozen inputs (for example
-// after an unknown or failed private delivery). It refuses when a calculation
-// is already in flight.
-func (s *Service) Rerun(ctx context.Context, tx pgx.Tx, thread int64) (*pb.Job, error) {
+// freezeRound snapshots exact revisions and opens one calculation attempt.
+func (s *Service) Freeze(ctx context.Context, tx pgx.Tx, thread int64, initiator int64) (*pb.Job, error) {
+	return s.freezeMode(ctx, tx, thread, false, initiator)
+}
+
+// RerunWith starts a new calculation for already frozen inputs on behalf of
+// one initiator.
+func (s *Service) RerunWith(ctx context.Context, tx pgx.Tx, thread, initiator int64) (*pb.Job, error) {
+	// rerunRound starts a new calculation for already frozen inputs (for example
+	// after an unknown or failed private delivery). It refuses when a calculation
+	// is already in flight.
 	b, err := s.Battle(ctx, tx, thread)
 	if err != nil {
 		return nil, err
@@ -118,16 +262,21 @@ func (s *Service) Rerun(ctx context.Context, tx pgx.Tx, thread int64) (*pb.Job, 
 	if running {
 		return nil, errors.New("already_running")
 	}
-	return s.freezeMode(ctx, tx, thread, true)
+	return s.freezeMode(ctx, tx, thread, true, initiator)
 }
 
-func (s *Service) freezeMode(ctx context.Context, tx pgx.Tx, thread int64, rerun bool) (*pb.Job, error) {
+func (s *Service) freezeMode(ctx context.Context, tx pgx.Tx, thread int64, rerun bool, initiator int64) (*pb.Job, error) {
 	b, err := s.Battle(ctx, tx, thread)
 	if err != nil {
 		return nil, err
 	}
 	if b.Status != "open" && (!rerun || b.Status != "frozen") {
 		return nil, errors.New("round_not_open")
+	}
+	// A round without two decided sides is never frozen: the draft would
+	// be a guess. The host picks the sides first (/bind_war wizard).
+	if b.PartyA == "" || b.PartyB == "" {
+		return nil, errors.New("no_parties")
 	}
 	count, err := s.Repo.BattleInputCount(ctx, tx, thread, b.Round)
 	if err != nil {
@@ -153,6 +302,10 @@ func (s *Service) freezeMode(ctx context.Context, tx pgx.Tx, thread int64, rerun
 		return nil, err
 	}
 	if err := s.Repo.FreezeBattle(ctx, tx, thread, b.Round); err != nil {
+		return nil, err
+	}
+	// The draft is confidential to the initiating host.
+	if err := s.Repo.SetBattleInitiator(ctx, tx, thread, b.Round, initiator); err != nil {
 		return nil, err
 	}
 	metrics.BattleRounds.WithLabelValues("frozen").Inc()

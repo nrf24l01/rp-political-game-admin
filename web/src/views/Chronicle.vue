@@ -8,6 +8,7 @@ const from = ref('')
 const to = ref('')
 const events = ref<EventRow[]>([])
 const error = ref('')
+const busy = ref<number | null>(null)
 
 onMounted(load)
 async function load() {
@@ -17,6 +18,19 @@ async function load() {
     error.value = ''
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'ошибка'
+  }
+}
+// One failed extraction of the current revision goes back into the queue in
+// its position; a second click finds nothing to retry and reports that.
+async function retry(e: EventRow) {
+  busy.value = e.msg_id
+  try {
+    await api.retryExtract({ msg_id: e.msg_id, rev: e.rev })
+    await load()
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : 'ошибка'
+  } finally {
+    busy.value = null
   }
 }
 </script>
@@ -34,7 +48,7 @@ async function load() {
     </div>
     <p v-if="error" style="color: var(--danger)">{{ error }}</p>
     <table class="tbl" v-if="events.length">
-      <thead><tr><th>Игровой день</th><th>Опубликовано</th><th>Страна</th><th>Автор</th><th>Текст</th></tr></thead>
+      <thead><tr><th>Игровой день</th><th>Опубликовано</th><th>Страна</th><th>Автор</th><th>Текст</th><th></th></tr></thead>
       <tbody>
         <tr v-for="e in events" :key="e.msg_id + '.' + e.rev">
           <td class="mono">{{ e.day }}</td>
@@ -42,6 +56,9 @@ async function load() {
           <td>{{ e.country || '—' }}</td>
           <td>{{ e.sender_tag || e.author_id }}</td>
           <td style="max-width: 480px">{{ e.body }}</td>
+          <td>
+            <button v-if="e.extract_failed" :disabled="busy === e.msg_id" @click="retry(e)">Повторить разбор</button>
+          </td>
         </tr>
       </tbody>
     </table>

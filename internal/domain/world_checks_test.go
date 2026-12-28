@@ -24,18 +24,26 @@ import (
 
 func TestWorldTrainingCatalog(t *testing.T) {
 	s, w := trainingWorld(t)
-	var npc []string
-	players := map[string]int64{"GB": 101, "DE": 102, "JP": 103}
+	// Демонстрационные назначения вынесены из scenario.json: новая реальная
+	// установка не должна закреплять GB/DE/JP за фикстурными Telegram ID.
+	// Тесты, которым нужны игроки, задают их фикстурой явно.
+	fixtures := map[string]int64{"GB": 101, "DE": 102, "JP": 103}
 	for _, c := range s.Countries {
+		if p := fixtures[c.Code]; p != 0 {
+			c.Player = p
+		}
 		id, ok := s.Resolve(c.Title)
-		if !ok || id != c.Code || c.Player != players[c.Code] || c.Profile == "" {
+		if !ok || id != c.Code || c.Profile == "" {
 			t.Errorf("country: %+v", c)
 		}
+	}
+	var npc []string
+	for _, c := range s.Countries {
 		if c.Player == 0 {
 			npc = append(npc, c.Code)
 		}
 	}
-	if len(s.Countries) != 16 || strings.Join(npc, " ") != "ES PT PL CN AU CA BR AR NL BE TR IR MX" {
+	if len(s.Countries) != 16 || strings.Join(npc, " ") != "ES PT PL CN AU CA BR AR NL BE TR IR MX GB DE JP" {
 		t.Fatal(s.Countries)
 	}
 	worldFact(t, w, s.Day, "factory9", "state", "operational")

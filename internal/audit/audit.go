@@ -1,10 +1,11 @@
 // Package audit writes structured, privacy-bounded operational events.
 //
 // Every state-changing operation logs stable identifiers (message_id, job_id,
-// event_id, attempt_id, country, cycle, revisions) and public content, so an
-// incident can be reconstructed by joining these IDs with PostgreSQL. Secret
-// bodies, private notes, battle tactics and drafts are never written: only
-// their IDs and metadata are logged. No credentials, tokens or raw SQL errors.
+// event_id, attempt_id, country, cycle, revisions) and metadata such as text
+// lengths and counts, so an incident can be reconstructed by joining these IDs
+// with PostgreSQL. Post bodies, fact texts, effect summaries, secret bodies,
+// private notes, battle tactics and drafts are never written: only their IDs
+// and metadata are logged. No credentials, tokens or raw SQL errors.
 package audit
 
 import (
@@ -39,13 +40,13 @@ func Update(updateID, chat, thread, user, msgID int64, kind, command, outcome st
 		"command", command, "outcome", outcome)
 }
 
-// PublicPost records a stored public revision, including its text: public
-// history is not private, and the body is already persisted in pub_revision.
-func PublicPost(msgID int64, rev int64, seq int64, origin, author, day, event, body string, updateID int64) {
+// PublicPost records a stored public revision: identifiers and body length
+// only. The full body is persisted in pub_revision and stays out of logs.
+func PublicPost(msgID int64, rev int64, seq int64, origin, author, day, event string, bodyLen int, updateID int64) {
 	slog.Info("pub_revision",
 		"msg_id", msgID, "rev", rev, "seq", seq, "origin", origin,
 		"author_id", author, "game_day", day, "event", event,
-		"update_id", updateID, "body", body)
+		"update_id", updateID, "body_chars", bodyLen)
 }
 
 // Buffer records a message held before its battle thread is registered.
@@ -69,11 +70,11 @@ func Outbox(eventID, jobID, subject, kind, result string, attempts int) {
 		"subject", subject, "kind", kind, "result", result, "attempts", attempts)
 }
 
-// Extraction records the accepted effects for one public revision.
-func Extraction(msgID int64, rev int64, generation int64, effects int, unresolved int, summary string) {
+// Extraction records the accepted effects for one public revision: counts
+// only, without effect details or summary text.
+func Extraction(msgID int64, rev int64, generation int64, effects int, unresolved int) {
 	slog.Info("extraction_applied", "msg_id", msgID, "rev", rev,
-		"generation", generation, "effects", effects, "unresolved", unresolved,
-		"summary", summary)
+		"generation", generation, "effects", effects, "unresolved", unresolved)
 }
 
 // Rebuild records the start of a projection rebuild.
@@ -142,4 +143,9 @@ func Command(updateID, chat, thread, user, msgID int64, command, result string, 
 		kv = append(kv, k, v)
 	}
 	slog.Info("command", kv...)
+}
+
+// CountryRelease records a host freeing a country from its player.
+func CountryRelease(code string, former int64) {
+	slog.Info("country_release", "country", code, "former_player", former)
 }

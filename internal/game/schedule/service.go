@@ -72,18 +72,12 @@ func (s *Service) Tick(ctx context.Context) {
 		metrics.Error("db", "internal")
 		return
 	}
+	// Countries are listed by code, not by a scenario ordinal: dynamic
+	// countries have no order and enabled ones participate directly.
 	var codes []string
 	for _, seed := range seeds {
-		if seed.Order <= 0 {
-			continue
-		}
-		for len(codes) < seed.Order-1 {
-			codes = append(codes, "")
-		}
 		if seed.Active && seed.Enabled {
 			codes = append(codes, seed.Code)
-		} else {
-			codes = append(codes, "")
 		}
 	}
 	for _, p := range ScheduleSlots(loc, now, s.Cycles, s.Step, codes) {
@@ -136,7 +130,7 @@ func (s *Service) StartSlots(ctx context.Context) {
 		}
 		for _, slot := range slots {
 			country, err := s.Repo.NPCCountryState(ctx, tx, slot.Country, true)
-			if err != nil || country.Player != nil || country.Order == nil || !country.NPCEnabled {
+			if err != nil || country.Player != nil || !country.NPCEnabled {
 				if err := s.Repo.CancelSlot(ctx, tx, slot.Day, slot.Cycle, slot.Country); err != nil {
 					metrics.Error("db", "internal")
 					slog.Warn("npc_slot_cancel_failed")
@@ -194,7 +188,7 @@ func (s *Service) PublishPrepared(ctx context.Context) {
 			return nil
 		}
 		free, err := s.Repo.NPCCountryState(ctx, tx, country, false)
-		if err != nil || free.Player != nil || !free.Active || free.Order == nil || !free.NPCEnabled {
+		if err != nil || free.Player != nil || !free.Active || !free.NPCEnabled {
 			_ = s.Repo.SupersedeNPCDelivery(ctx, tx, jobID)
 			return nil
 		}
@@ -213,7 +207,7 @@ func (s *Service) PublishPrepared(ctx context.Context) {
 		return
 	}
 	metrics.NPCPosts.WithLabelValues("sending").Inc()
-	msgID, rejected, err := s.Sender.Send(ctx, chat, thread, 0, 0, text)
+	msgID, rejected, err := s.Sender.Send(ctx, chat, thread, 0, 0, text, nil)
 	if err != nil {
 		metrics.NPCPosts.WithLabelValues("failed").Inc()
 		status := "unknown"

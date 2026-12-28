@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -26,14 +27,43 @@ type Game struct {
 	Reactions     bool
 	NPCCountries  []string
 	BotHTTPActive bool
+	// Admins lists additional trusted hosts (telegram.admin_user_ids); the
+	// primary owner Admin is implicit.
+	Admins []int64
 
-	// Web UI settings. WebEnabled is true only with both credentials.
+	// Web UI settings. WebEnabled is true only with credentials.
 	WebEnabled    bool
 	WebLogin      string
 	WebPassword   Secret
 	WebAddr       string
 	WebSessionTTL time.Duration
+	// WebUsers lists extra panel accounts. Login/Password are the primary
+	// account, bound to Admin.
+	WebUsers []WebAccount
 }
+
+// WebAccount is one resolved panel account. TelegramID links it to a trusted
+// Telegram host for audit; 0 means the primary owner.
+type WebAccount struct {
+	Login      string
+	Password   Secret
+	TelegramID int64
+}
+
+// AdminIDs returns the trusted hosts: the primary owner plus every listed
+// additional ID. Deduplicated, ordered primary-first.
+func (g Game) AdminIDs() []int64 {
+	out := []int64{g.Admin}
+	for _, id := range g.Admins {
+		if id != g.Admin && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// IsAdmin reports whether the user is a trusted host.
+func (g Game) IsAdmin(user int64) bool { return slices.Contains(g.AdminIDs(), user) }
 
 // ForGame validates only the settings the game process needs. A missing LLM key
 // never prevents game startup: original events must be stored regardless.
@@ -41,6 +71,19 @@ func ForGame(f *File) (Game, error) {
 	var c Game
 	if f.Telegram.AdminUserID <= 0 {
 		return c, &Error{Code: "config.required", Field: "telegram.admin_user_id", Hint: "put your numeric Telegram ID"}
+	}
+	// Additional trusted hosts must be real ids and must not duplicate the
+	// primary owner; the primary one is implicit and stays in game.admin_user.
+	seen := map[int64]bool{f.Telegram.AdminUserID: true}
+	for _, id := range f.Telegram.AdminUserIDs {
+		if id <= 0 {
+			return c, &Error{Code: "config.invalid", Field: "telegram.admin_user_ids", Hint: "ids must be positive Telegram user ids"}
+		}
+		if seen[id] {
+			return c, &Error{Code: "config.invalid", Field: "telegram.admin_user_ids", Hint: "duplicate or equal to admin_user_id"}
+		}
+		seen[id] = true
+		c.Admins = append(c.Admins, id)
 	}
 	botID, _, ok := BotParts(f.Telegram.BotToken)
 	if !ok {
@@ -58,6 +101,8 @@ func ForGame(f *File) (Game, error) {
 	if err := validateSchedule(f.Schedule); err != nil {
 		return c, err
 	}
+	// Legacy npc.countries is accepted but ignored: NPC countries live in
+	// the database now. The field is validated for a clean config error.
 	if err := validateNPC(f.NPC); err != nil {
 		return c, err
 	}
@@ -69,6 +114,7 @@ func ForGame(f *File) (Game, error) {
 	if u.Scheme != "https" && !local && !f.Telegram.AllowInsecureBaseURL {
 		return c, &Error{Code: "config.invalid", Field: "telegram.base_url", Hint: "HTTPS is required except for a local test endpoint"}
 	}
+	admins := c.Admins
 	c = Game{
 		Admin: f.Telegram.AdminUserID, BotID: botID, Token: f.Telegram.BotToken,
 		TZ: f.Game.Timezone, Cycles: append([]string{}, f.Schedule.Cycles...),
@@ -76,12 +122,14 @@ func ForGame(f *File) (Game, error) {
 		Scenario: f.Game.ScenarioPath, BaseURL: f.Telegram.BaseURL, LogLevel: f.Logging.Level,
 		Reactions: f.Telegram.Reactions,
 	}
-	w, err := webSettings(f)
+	c.Admins = admins
+	w, err := webSettings(f, append([]int64{c.Admin}, c.Admins...))
 	if err != nil {
 		return c, err
 	}
 	c.WebEnabled, c.WebLogin, c.WebPassword, c.WebAddr, c.WebSessionTTL =
 		w.enabled, w.login, w.password, w.addr, w.ttl
+	c.WebUsers = w.users
 	if f.NPC.Countries != nil {
 		c.NPCCountries = append([]string{}, f.NPC.Countries...)
 	}
@@ -89,23 +137,26 @@ func ForGame(f *File) (Game, error) {
 }
 
 // webSettings validates the optional web UI section and applies defaults.
-// The UI is enabled only when both login and password are present, so an
-// operator can never expose the panel with an empty password by accident.
-func webSettings(f *File) (struct {
+// The UI is enabled only when credentials are present, so an operator can
+// never expose the panel with an empty password by accident. Extra accounts
+// from web.users must bind to a trusted Telegram host for audit.
+func webSettings(f *File, adminIDs []int64) (struct {
 	enabled  bool
 	login    string
 	password Secret
 	addr     string
 	ttl      time.Duration
+	users    []WebAccount
 }, error) {
 	w := f.Web
-	if w.Login == "" && w.Password == "" {
+	if w.Login == "" && w.Password == "" && len(w.Users) == 0 {
 		return struct {
 			enabled  bool
 			login    string
 			password Secret
 			addr     string
 			ttl      time.Duration
+			users    []WebAccount
 		}{}, nil
 	}
 	if w.Login == "" || w.Password == "" {
@@ -115,8 +166,47 @@ func webSettings(f *File) (struct {
 			password Secret
 			addr     string
 			ttl      time.Duration
+			users    []WebAccount
 		}{}, &Error{Code: "config.invalid", Field: "web.login/web.password",
 			Hint: "web UI requires both login and password; remove the section to disable it"}
+	}
+	accounts := []WebAccount{{Login: w.Login, Password: w.Password, TelegramID: f.Telegram.AdminUserID}}
+	logins := map[string]bool{w.Login: true}
+	for _, u := range w.Users {
+		if u.Login == "" || u.Password == "" {
+			return struct {
+				enabled  bool
+				login    string
+				password Secret
+				addr     string
+				ttl      time.Duration
+				users    []WebAccount
+			}{}, &Error{Code: "config.invalid", Field: "web.users", Hint: "every extra account needs login and password"}
+		}
+		if logins[u.Login] {
+			return struct {
+				enabled  bool
+				login    string
+				password Secret
+				addr     string
+				ttl      time.Duration
+				users    []WebAccount
+			}{}, &Error{Code: "config.invalid", Field: "web.users", Hint: "duplicate login"}
+		}
+		logins[u.Login] = true
+		// Audit requires a real host: the binding must name a trusted
+		// Telegram user from admin_user_id/admin_user_ids.
+		if !slices.Contains(adminIDs, u.TelegramID) {
+			return struct {
+				enabled  bool
+				login    string
+				password Secret
+				addr     string
+				ttl      time.Duration
+				users    []WebAccount
+			}{}, &Error{Code: "config.invalid", Field: "web.users", Hint: "telegram_id must be one of telegram.admin_user_id / admin_user_ids"}
+		}
+		accounts = append(accounts, WebAccount{Login: u.Login, Password: u.Password, TelegramID: u.TelegramID})
 	}
 	addr := strings.TrimSpace(w.Addr)
 	if addr == "" {
@@ -130,6 +220,7 @@ func webSettings(f *File) (struct {
 			password Secret
 			addr     string
 			ttl      time.Duration
+			users    []WebAccount
 		}{}, &Error{Code: "config.invalid", Field: "web.addr", Hint: "use host:port, e.g. 127.0.0.1:8080"}
 	}
 	ttl := w.SessionTTL.Std()
@@ -143,6 +234,7 @@ func webSettings(f *File) (struct {
 			password Secret
 			addr     string
 			ttl      time.Duration
+			users    []WebAccount
 		}{}, &Error{Code: "config.invalid", Field: "web.session_ttl", Hint: "between 1m and 7d"}
 	}
 	return struct {
@@ -151,7 +243,8 @@ func webSettings(f *File) (struct {
 		password Secret
 		addr     string
 		ttl      time.Duration
-	}{true, w.Login, w.Password, addr, ttl}, nil
+		users    []WebAccount
+	}{true, w.Login, w.Password, addr, ttl, accounts}, nil
 }
 
 // LLMSettings is the model configuration the engine needs.
