@@ -59,6 +59,9 @@ func New(d Deps) (*Service, error) {
 type Meta struct {
 	Msg, Rev, Position, Target, Thread, Round, Battle int64
 	Day, Country                                      string
+	// Notify marks the extract of an inbound Telegram event: its successful
+	// apply is acknowledged with a 👍 reaction on the original message.
+	Notify bool
 }
 type Run struct {
 	Job                *pb.Job

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -34,7 +35,9 @@ func (g *Game) notify(code, reason string) {
 }
 
 func (g *Game) mark(msg int64, partial bool) {
-	if g.Messenger == nil {
+	// A web event has a synthetic negative id: there is no message to react
+	// to, and Telegram would reject the call.
+	if g.Messenger == nil || msg <= 0 {
 		return
 	}
 	// Parsing and chronicle rebuild stay silent in the group: a reaction
@@ -49,10 +52,17 @@ func (g *Game) mark(msg int64, partial bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = g.Messenger.React(ctx, chat, msg, "👍")
+	if err := g.Messenger.React(ctx, chat, msg, "👍"); err != nil {
+		// A rejected reaction never interrupts the game and is logged
+		// without the message text or any credentials.
+		metrics.Error("telegram", "reaction_rejected")
+		slog.Warn("reaction_rejected", "chat", chat, "msg", msg)
+	}
 }
 
-func (g *Game) allowReaction() bool { return g.Reactions }
+// allowReaction reads the single source of truth: the telegram.reactions
+// config setting.
+func (g *Game) allowReaction() bool { return g.Config.Reactions }
 
 func (g *Game) prepare(ctx context.Context, tx pgx.Tx, r *Run) ([]byte, error) {
 	st, err := g.repo.State(ctx, tx)

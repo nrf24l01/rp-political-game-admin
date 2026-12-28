@@ -34,7 +34,6 @@ type Game struct {
 	Now       func() time.Time
 	Scenario  domain.Scenario
 	Messenger Messenger
-	Reactions bool
 	Jobs      *jobs.Service
 	countries *countries.Service
 	battles   *battles.Service

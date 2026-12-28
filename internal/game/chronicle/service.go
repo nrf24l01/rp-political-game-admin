@@ -201,14 +201,27 @@ func (s *Service) AppendPost(ctx context.Context, tx pgx.Tx, p Post) error {
 	}
 	metrics.Messages.WithLabelValues(p.Origin, event).Inc()
 	audit.PublicPost(p.ID, rev+1, head, p.Origin, strconv.FormatInt(p.User, 10), p.Day, event, len(p.Body), p.Update)
+	// A web event is synthetic: its id is negative and no reaction is
+	// possible on a message that does not exist in the chat.
+	notify := p.ID > 0 && p.Origin != "import" && !p.Void
 	if outOfOrder || rev > 0 {
-		return s.Rebuild(ctx, tx, head)
+		return s.rebuildFrom(ctx, tx, head, notifyID(p, notify))
 	}
 	position, err := s.Repo.ActivePostCount(ctx, tx)
 	if err != nil {
 		return err
 	}
-	return s.scheduleExtract(ctx, tx, gen, jobs.Meta{Msg: p.ID, Rev: 1, Day: p.Day, Position: position, Target: head})
+	return s.scheduleExtract(ctx, tx, gen, jobs.Meta{Msg: p.ID, Rev: 1, Day: p.Day, Position: position, Target: head, Notify: notify})
+}
+
+// notifyID maps the eligibility flag to the message id a rebuild must
+// acknowledge: only the inbound event that triggered the rebuild, never the
+// old messages the rebuild replays.
+func notifyID(p Post, notify bool) int64 {
+	if notify {
+		return p.ID
+	}
+	return 0
 }
 func (s *Service) scheduleExtract(ctx context.Context, tx pgx.Tx, gen int64, m jobs.Meta) error {
 	_, err := s.Jobs.Enqueue(ctx, tx, bus.Extract, ref(m.Msg, m.Rev), gen, &pb.Versions{Snapshot: uint64(m.Position - 1), InputRevision: uint64(m.Rev)}, m, time.Now().Add(7*24*time.Hour))
@@ -216,6 +229,14 @@ func (s *Service) scheduleExtract(ctx context.Context, tx pgx.Tx, gen int64, m j
 }
 
 func (s *Service) Rebuild(ctx context.Context, tx pgx.Tx, head int64) error {
+	return s.rebuildFrom(ctx, tx, head, 0)
+}
+
+// rebuildFrom replays every active post into a fresh generation. notify is
+// the message id of the inbound event that triggered the rebuild, 0 when the
+// rebuild has no Telegram origin (web edit, admin void): its extract is the
+// only one of the batch marked for a reaction.
+func (s *Service) rebuildFrom(ctx context.Context, tx pgx.Tx, head, notify int64) error {
 	gen, err := s.Repo.BumpGeneration(ctx, tx)
 	if err != nil {
 		return err
@@ -247,6 +268,9 @@ func (s *Service) Rebuild(ctx context.Context, tx pgx.Tx, head int64) error {
 		m.Position = int64(i + 1)
 		if i == len(metas)-1 {
 			m.Target = head
+		}
+		if notify != 0 && m.Msg == notify {
+			m.Notify = true
 		}
 		if err = s.scheduleExtract(ctx, tx, gen, m); err != nil {
 			return err
@@ -399,7 +423,9 @@ func (s *Service) Apply(ctx context.Context, tx pgx.Tx, r *jobs.Run, v *pb.Publi
 		}
 	}
 	return func() {
-		if m.Target > 0 {
+		// The reaction fires only after the transaction committed: a Telegram
+		// outage must never roll back the applied event.
+		if m.Notify {
 			s.Mark(m.Msg, partial)
 		}
 	}, nil

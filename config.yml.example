@@ -7,7 +7,8 @@ telegram:
   # Впишите токен BotFather. Можно не коммитить: файл только ваш.
   bot_token: ""
   base_url: https://api.telegram.org
-  reactions: false
+  # 👍 на успешно разобранное событие в группе. По умолчанию включено.
+  reactions: true
   # Only for an isolated HTTP mock in tests. Never enable in production.
   allow_insecure_base_url: false
 
