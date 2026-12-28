@@ -153,6 +153,18 @@ func (r *Repo) UpdateParties(ctx context.Context, tx pgx.Tx, thread int64, a, b 
 	return err
 }
 
+// SetParties overwrites both sides of one exact round: the host's
+// «Изменить стороны» confirmation. Unlike UpdateParties (the idempotent
+// auto-fill of a repeated /bind_war) it replaces an existing choice, and
+// it never touches a different round than the one the wizard was opened
+// for.
+func (r *Repo) SetParties(ctx context.Context, tx pgx.Tx, thread, round int64, a, b string) error {
+	_, err := tx.Exec(ctx, `update battle set party_a=nullif($2,''), party_b=nullif($3,'')
+		where game_id=1 and thread_id=$1 and round_no=$4`,
+		thread, a, b, round)
+	return err
+}
+
 func (r *Repo) InsertBattle(ctx context.Context, tx pgx.Tx, thread, round, no int64, a, b, status string) error {
 	_, err := tx.Exec(ctx, `insert into battle(game_id,thread_id,round_no,battle_no,party_a,party_b,status,version)
 		values(1,$1,$2,$3,nullif($4,''),nullif($5,''),$6,0)`, thread, round, no, a, b, status)
@@ -262,10 +274,56 @@ func (r *Repo) BattleVersionStatus(ctx context.Context, tx pgx.Tx, thread, round
 	return
 }
 
-// InsertBattlePart stores one parsed part of a battle input with its exact revision.
-func (r *Repo) InsertBattlePartFull(ctx context.Context, tx pgx.Tx, thread, round, msg, rev, sourceChat int64, part int, side, body string, sent time.Time, edited *time.Time, updateID, author int64, senderTag string) error {
-	_, err := tx.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,sender_tag,sent_at,edited_at,update_id,author_id)
-		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		thread, round, msg, rev, sourceChat, part, side, body, senderTag, sent, edited, updateID, author)
+// InsertBattlePart stores one parsed part of a battle input with its exact
+// revision. The explicit flag marks a host's own side decision (a trusted
+// [A]/[B] label, /a or /b, the admin вводная): it survives a side change.
+func (r *Repo) InsertBattlePartFull(ctx context.Context, tx pgx.Tx, thread, round, msg, rev, sourceChat int64, part int, side, body string, sent time.Time, edited *time.Time, updateID, author int64, senderTag string, explicit bool) error {
+	_, err := tx.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,sender_tag,explicit_side,sent_at,edited_at,update_id,author_id)
+		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+		thread, round, msg, rev, sourceChat, part, side, body, senderTag, explicit, sent, edited, updateID, author)
 	return err
+}
+
+// ResetAutoSides returns the previously auto-distributed sides of the
+// current open round to «unknown», so the new parties reassign them from
+// scratch. The host's explicit markings (explicit_side, side=admin) are
+// never touched; past rounds are excluded.
+func (r *Repo) ResetAutoSides(ctx context.Context, tx pgx.Tx, thread int64) (int64, error) {
+	tag, err := tx.Exec(ctx, `update battle_input bi set side='unknown'
+		from battle bt
+		where bi.game_id=1 and bi.thread_id=$1 and bi.side in ('A','B') and not bi.explicit_side
+		  and bt.game_id=1 and bt.thread_id=bi.thread_id and bt.round_no=bi.round_no
+		  and bt.round_no=(select max(round_no) from battle where game_id=1 and thread_id=$1)
+		  and bt.status='open'`, thread)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// CatalogName is one catalog title or alias with its entry code.
+type CatalogName struct{ Code, Name string }
+
+// CatalogNames returns every title and alias of the catalog, stable order.
+// Aliases may be multi-word phrases; the battle side resolver matches them
+// against the topic title.
+func (r *Repo) CatalogNames(ctx context.Context, tx pgx.Tx) ([]CatalogName, error) {
+	rows, err := tx.Query(ctx, `select code, name from (
+		select code, title as name from country_title
+		union all
+		select code, a as name from country_title, unnest(aliases) as a
+	) t where name<>'' order by name, code`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CatalogName
+	for rows.Next() {
+		var n CatalogName
+		if err := rows.Scan(&n.Code, &n.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
 }

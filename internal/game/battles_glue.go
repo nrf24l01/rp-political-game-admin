@@ -23,6 +23,9 @@ func (g *Game) registerThread(ctx context.Context, tx pgx.Tx, thread int64, a, b
 	return g.battles.RegisterThread(ctx, tx, thread, a, b)
 }
 
+// appendBattleInput stores one marked input (/a, /b or the admin's own
+// вводная path). The group routing goes through appendPart: it parses the
+// [A]/[B] markers the same way the buffered replay does.
 func (g *Game) appendBattleInput(ctx context.Context, tx pgx.Tx, thread, msg, user int64, side, body string, sent time.Time, edited *time.Time, update int64, trusted bool, historicalTag string) error {
 	return g.battles.AppendInput(ctx, tx, thread, msg, user, side, body, sent, edited, update, trusted, historicalTag)
 }
@@ -57,8 +60,8 @@ func (g *Game) closeRound(ctx context.Context, thread int64) error {
 	return g.battles.Close(ctx, thread)
 }
 
-func (g *Game) nextRound(ctx context.Context, thread int64) (*battleRow, error) {
-	return g.battles.NextRound(ctx, thread)
+func (g *Game) nextRound(ctx context.Context, tx pgx.Tx, thread int64) (*battleRow, error) {
+	return g.battles.NextRound(ctx, tx, thread)
 }
 
 func (g *Game) parsePools(side, text string) []domain.Pool {

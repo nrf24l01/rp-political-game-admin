@@ -52,16 +52,16 @@ func TestBindWarHandleToFrozen(t *testing.T) {
 	// /bind_war without arguments in the battle topic.
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 7, Message: client.Message{ID: 7, Chat: -100, Thread: 20, Topic: "Японо-китайский конфликт", User: 900, Text: "/bind_war", Sent: time.Now()}}))
 
-	// The sides came from the title and the real assignments, stable
-	// sorted order: CN, JP.
+	// The sides came from the title in the order of mention: JP (A), CN
+	// (B) for «Японо-китайский конфликт».
 	var a, b, status string
 	var no int64
 	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,''),status,battle_no from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&a, &b, &status, &no))
-	if a != "CN" || b != "JP" || status != "open" || no != 1 {
+	if a != "JP" || b != "CN" || status != "open" || no != 1 {
 		t.Fatalf("parties=%q/%q status=%s no=%d", a, b, status, no)
 	}
-	// The buffered messages moved in with their sides: 701 (Япония) → B,
-	// 702 (Китай) → A.
+	// The buffered messages moved in with their sides: 701 (Япония) → A,
+	// 702 (Китай) → B.
 	var sides int
 	testkit.Must(t, db.QueryRow(ctx, `select count(*) from battle_input where side in ('A','B')`).Scan(&sides))
 	if sides != 2 {
@@ -70,7 +70,7 @@ func TestBindWarHandleToFrozen(t *testing.T) {
 	var side701, side702 string
 	testkit.Must(t, db.QueryRow(ctx, `select side from battle_input where author_id=701`).Scan(&side701))
 	testkit.Must(t, db.QueryRow(ctx, `select side from battle_input where author_id=702`).Scan(&side702))
-	if side701 != "B" || side702 != "A" {
+	if side701 != "A" || side702 != "B" {
 		t.Fatalf("sides wrong: 701=%s 702=%s", side701, side702)
 	}
 	// The buffer is drained.
@@ -134,7 +134,7 @@ func TestBindWarHandleToFrozen(t *testing.T) {
 	g2.SetMessenger(&fakeMessenger{})
 	testkit.Must(t, g2.Handle(ctx, client.Update{ID: 10, Message: client.Message{ID: 10, Chat: -100, Thread: 20, User: 900, Text: "/bind_war", Sent: time.Now()}}))
 	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,''),status from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&a, &b, &status))
-	if a != "CN" || b != "JP" || status != "frozen" {
+	if a != "JP" || b != "CN" || status != "frozen" {
 		t.Fatalf("after restart parties=%q/%q status=%s", a, b, status)
 	}
 }
@@ -289,7 +289,7 @@ func TestBindWarRights(t *testing.T) {
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 10, Message: client.Message{ID: 10, Chat: -100, Thread: 20, Topic: "Японо-китайский конфликт", User: 900, Text: "/bind_war@wartestbot", Sent: time.Now()}}))
 	var a, b string
 	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,'') from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&a, &b))
-	if a != "CN" || b != "JP" {
+	if a != "JP" || b != "CN" {
 		t.Fatalf("@bot bind parties=%q/%q", a, b)
 	}
 }
@@ -317,12 +317,12 @@ func TestBindWarSideResolution(t *testing.T) {
 	// A player's own marking of the opposite side is refused.
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 6, Message: client.Message{ID: 6, Chat: -100, Thread: 20, User: 702, Tag: "@китай", Text: "[B] Атакуем за Японию: 10 человек", Sent: time.Now()}}))
 
-	// Bind by title only (no assigned authors of two sides yet): the tags
-	// of the buffered messages resolve CN and JP.
+	// Bind by title only (no assigned authors of two sides yet): the title
+	// gives JP (A) and CN (B), the tags of the buffered messages assign.
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 7, Message: client.Message{ID: 7, Chat: -100, Thread: 20, Topic: "Японо-китайский конфликт", User: 900, Text: "/bind_war", Sent: time.Now()}}))
 	var a, b string
 	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,'') from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&a, &b))
-	if a != "CN" || b != "JP" {
+	if a != "JP" || b != "CN" {
 		t.Fatalf("parties=%q/%q", a, b)
 	}
 	checkSide := func(msg int64, want string) {
@@ -334,10 +334,10 @@ func TestBindWarSideResolution(t *testing.T) {
 		}
 	}
 	checkSide(4, "A") // explicit host marking wins
-	checkSide(5, "B") // historical tag of the buffered message
+	checkSide(5, "A") // historical tag of the buffered message
 	// The player's [B] marking of the opposite side fell through to their
-	// own assignment: 702 is Китай → A.
-	checkSide(6, "A")
+	// own assignment: 702 is Китай → B.
+	checkSide(6, "B")
 
 	// /a from a player assigned to the opposite side is refused outright.
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 8, Message: client.Message{ID: 8, Chat: -100, Thread: 20, User: 702, Tag: "@китай", Text: "/a командуем за Японию", Sent: time.Now()}}))
@@ -357,27 +357,51 @@ func TestBindWarSideResolution(t *testing.T) {
 		t.Fatalf("opposite-side command not refused")
 	}
 
-	// Undecided sides are redistributed from the real assignments once the
-	// sides appear: bind a second topic without parties, then let a later
-	// message of the assigned author decide.
+	// Authors never decide the sides: bind a second topic without a
+	// country title — even with two assigned authors posting, the sides
+	// stay undecided and its unknown input stays unknown until the host
+	// picks the sides in the wizard.
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 9, Message: client.Message{ID: 9, Chat: -100, Thread: 30, Topic: "Пограничный инцидент", User: 702, Tag: "@китай", Text: "Китай патрулирует", Sent: time.Now()}}))
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 10, Message: client.Message{ID: 10, Chat: -100, Thread: 30, User: 900, Text: "/bind_war", Sent: time.Now()}}))
 	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,'') from battle where game_id=1 and thread_id=30 and round_no=1`).Scan(&a, &b))
 	if a != "" || b != "" {
 		t.Fatalf("second topic guessed parties=%q/%q", a, b)
 	}
-	// A later message from another assigned author completes the pair and
-	// the unknown inputs are redistributed.
-	testkit.Must(t, g.Handle(ctx, client.Update{ID: 11, Message: client.Message{ID: 11, Chat: -100, Thread: 10, User: 701, Tag: "@япония", AuthorName: "Япония", Text: "Япония отвечает", Sent: time.Now()}}))
-	testkit.Must(t, g.Handle(ctx, client.Update{ID: 12, Message: client.Message{ID: 12, Chat: -100, Thread: 30, User: 701, Tag: "@япония", Text: "Япония в топике", Sent: time.Now()}}))
+	// The host picks the sides in the wizard; the unknown input follows
+	// the historical tag of its author.
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 11, Message: client.Message{ID: 11, Chat: 900, User: 900, Private: true}, CallbackID: "cb1", Callback: sideButton(fm, 900, "CN")}))
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 12, Message: client.Message{ID: 12, Chat: 900, User: 900, Private: true}, CallbackID: "cb2", Callback: sideButton(fm, 900, "JP")}))
+	// Two authors with trusted tags but no country title: a later post
+	// never decides the sides of an already bound topic.
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 13, Message: client.Message{ID: 13, Chat: -100, Thread: 10, User: 701, Tag: "@япония", AuthorName: "Япония", Text: "Япония отвечает", Sent: time.Now()}}))
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 14, Message: client.Message{ID: 14, Chat: -100, Thread: 30, User: 701, Tag: "@япония", Text: "Япония в топике", Sent: time.Now()}}))
 	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,'') from battle where game_id=1 and thread_id=30 and round_no=1`).Scan(&a, &b))
 	if a != "CN" || b != "JP" {
-		t.Fatalf("auto parties=%q/%q", a, b)
+		t.Fatalf("wizard parties=%q/%q", a, b)
 	}
 	testkit.Must(t, db.QueryRow(ctx, `select side from battle_input where thread_id=30 and msg_id=9`).Scan(&side))
 	if side != "A" {
 		t.Fatalf("redistributed side=%s", side)
 	}
+}
+
+// sideButton returns the callback data of the latest wizard button with
+// the given label in the chat's DM.
+func sideButton(fm *fakeMessenger, chat int64, label string) string {
+	for i := len(fm.sent) - 1; i >= 0; i-- {
+		out := fm.sent[i]
+		if out.Chat != chat {
+			continue
+		}
+		for _, row := range out.Buttons {
+			for _, btn := range row {
+				if btn.Text == label {
+					return btn.Data
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // Reproduction of the offline slice: the topic title arrives through the
@@ -436,11 +460,11 @@ func TestBindWarSliceReplay(t *testing.T) {
 		t.Fatalf("no refusal of a party-less freeze")
 	}
 
-	// /bind_war: the title decides CN/JP despite the foreign observers;
+	// /bind_war: the title decides JP/CN despite the foreign observers;
 	// the buffered messages keep their historical tags and get sides.
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 30, Message: client.Message{ID: 30, Chat: -100, Thread: 20, Topic: "Японо-китайский конфликт", User: 900, Text: "/bind_war", Sent: time.Now()}}))
 	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,''),status from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&a, &b, &status))
-	if a != "CN" || b != "JP" || status != "open" {
+	if a != "JP" || b != "CN" || status != "open" {
 		t.Fatalf("parties=%q/%q status=%s", a, b, status)
 	}
 	side := func(msg int64) string {
@@ -449,7 +473,7 @@ func TestBindWarSliceReplay(t *testing.T) {
 		testkit.Must(t, db.QueryRow(ctx, `select side from battle_input where thread_id=20 and msg_id=$1`, msg).Scan(&s))
 		return s
 	}
-	if side(10) != "B" || side(12) != "A" {
+	if side(10) != "A" || side(12) != "B" {
 		t.Fatalf("party sides wrong: %s/%s", side(10), side(12))
 	}
 	if side(11) != "unknown" || side(13) != "unknown" {
@@ -464,13 +488,13 @@ func TestBindWarSliceReplay(t *testing.T) {
 	// The unknown observer inputs are redistributed through their stored
 	// historical tags once the host rebinds after assigning the observers
 	// manually: 703 → Германия is not a party, stays unknown; assign 704
-	// to Китай — its unknown input flips to A.
+	// to Китай — its unknown input flips to B (CN is side B now).
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
 		_, err := g.assignPlayer(ctx, tx, 900, "CN", 704)
 		return err
 	}))
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 31, Message: client.Message{ID: 31, Chat: -100, Thread: 20, Topic: "Японо-китайский конфликт", User: 900, Text: "/bind_war", Sent: time.Now()}}))
-	if side(13) != "A" {
+	if side(13) != "B" {
 		t.Fatalf("observer input not redistributed: %s", side(13))
 	}
 	if side(11) != "unknown" {
@@ -601,39 +625,39 @@ func TestBindWarDefectRegressions(t *testing.T) {
 		t.Fatalf("evidence-less input guessed: %s", side(5))
 	}
 
-	// (5) Later auto-determination on another topic: the host who bound it
-	// receives the «Рассчитать» button without a repeated bind, and the
-	// stale wizard is dropped.
+	// (5) Authors never decide the sides: another topic without a country
+	// title keeps its sides undecided despite two tagged authors — the
+	// wizard stays with the host who bound it, and nothing leaks to the
+	// group or to another host.
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 11, Message: client.Message{ID: 11, Chat: -100, Thread: 30, Topic: "Второй инцидент", User: 900, Text: "/bind_war", Sent: time.Now()}}))
 	before = len(fm.sent)
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 12, Message: client.Message{ID: 12, Chat: -100, Thread: 30, User: 701, Tag: "@япония", Text: "Япония во втором топике", Sent: time.Now()}}))
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 13, Message: client.Message{ID: 13, Chat: -100, Thread: 30, User: 702, Tag: "@китай", Text: "Китай во втором топике", Sent: time.Now()}}))
 	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,'') from battle where game_id=1 and thread_id=30 and round_no=1`).Scan(&a, &b))
-	if a != "CN" || b != "JP" {
-		t.Fatalf("auto parties=%q/%q", a, b)
+	if a != "" || b != "" {
+		t.Fatalf("authors decided the sides=%q/%q", a, b)
 	}
-	button := false
 	for _, out := range fm.sent[before:] {
-		if out.Chat == 900 {
-			for _, row := range out.Buttons {
-				for _, btn := range row {
-					if btn.Text == "Рассчитать" {
-						button = true
-					}
-				}
-			}
+		if len(out.Buttons) > 0 {
+			t.Fatalf("author messages opened buttons: chat=%d", out.Chat)
 		}
-		if out.Chat == 901 {
-			t.Fatalf("status leaked to a non-initiator")
-		}
-	}
-	if !button {
-		t.Fatalf("no Рассчитать button after auto-determination")
 	}
 	var wizards int
 	testkit.Must(t, db.QueryRow(ctx, `select count(*) from ui_state where user_id=900 and flow='bindwar'`).Scan(&wizards))
-	if wizards != 0 {
-		t.Fatalf("stale wizard kept: %d", wizards)
+	if wizards != 1 {
+		t.Fatalf("wizard state after the bind: %d", wizards)
+	}
+	// The host picks the sides; only then the round has them.
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 21, Message: client.Message{ID: 21, Chat: 900, User: 900, Private: true}, CallbackID: "cb0a", Callback: sideButton(fm, 900, "CN")}))
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 22, Message: client.Message{ID: 22, Chat: 900, User: 900, Private: true}, CallbackID: "cb0b", Callback: sideButton(fm, 900, "JP")}))
+	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,'') from battle where game_id=1 and thread_id=30 and round_no=1`).Scan(&a, &b))
+	if a != "CN" || b != "JP" {
+		t.Fatalf("wizard parties=%q/%q", a, b)
+	}
+	var open int
+	testkit.Must(t, db.QueryRow(ctx, `select count(*) from ui_state where user_id=900`).Scan(&open))
+	if open != 0 {
+		t.Fatalf("wizard kept: %d", open)
 	}
 
 	// (4) A frozen round is never changed by a repeat: freeze through the

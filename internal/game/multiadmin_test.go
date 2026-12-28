@@ -91,7 +91,7 @@ func TestBattleInitiatorRouting(t *testing.T) {
 		if _, err := g.battles.RegisterThread(ctx, tx, 30, "DE", "PL"); err != nil {
 			return err
 		}
-		if err := g.repo.InsertBattlePartFull(ctx, tx, 30, 1, 501, 1, 100, 0, "A", "атака", time.Now(), nil, 1, 9, ""); err != nil {
+		if err := g.repo.InsertBattlePartFull(ctx, tx, 30, 1, 501, 1, 100, 0, "A", "атака", time.Now(), nil, 1, 9, "", true); err != nil {
 			return err
 		}
 		return g.repo.SetBattleInitiator(ctx, tx, 30, 1, 2)

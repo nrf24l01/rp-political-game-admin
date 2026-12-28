@@ -119,15 +119,29 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, imp *imp
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "private", commandName(m.Text), "routed")
 		return g.private(ctx, tx, m, imp, impErr, outs)
 	}
-	if m.Service {
-		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "service", "", "ignored")
-		return nil
-	}
 	st, err := g.repo.State(ctx, tx)
 	if err != nil {
 		return err
 	}
 	chatID, events := st.Chat, st.Events
+	if m.Service {
+		// A topic is created or renamed through a service message; the
+		// actual name is kept so /bind_war always binds by the current
+		// title. Only the game group's own service messages count: a
+		// foreign chat never writes anything. A rename overwrites the
+		// stored name; a created name (also travelling in the reply chain
+		// of old messages) fills a missing name only, so a stale
+		// reply-chain name never clobbers a rename.
+		if m.Topic != "" && m.Chat == chatID && m.Chat != 0 {
+			_ = g.repo.PutThreadName(ctx, tx, m.Thread, m.Topic, m.TopicRenamed)
+			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "service", "", "topic_name")
+		} else if m.Chat != chatID {
+			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "service", "", "foreign")
+		} else {
+			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "service", "", "ignored")
+		}
+		return nil
+	}
 	cmd := stripBotCommand(firstToken(m.Text))
 	if g.IsAdmin(m.User) {
 		if cmd == "/reg" {
@@ -164,7 +178,21 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, imp *imp
 			edited = &m.Edited
 		}
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "battle", "", "input")
-		err := g.appendBattleInput(ctx, tx, m.Thread, m.ID, m.User, "", m.Text, sent, edited, u64(m), g.IsAdmin(m.User), m.Tag)
+		// The [A]/[B] markers and the /a, /b prefixes split the body the
+		// same way as the buffered replay does: a host's marking typed
+		// after the bind is parsed, not ignored.
+		admin := g.IsAdmin(m.User)
+		var editTime time.Time
+		if edited != nil {
+			editTime = *edited
+		}
+		var err error
+		for i, p := range splitSides(m.Text) {
+			if perr := g.appendPart(ctx, tx, m.Thread, m.ID, m.User, p.side, p.text, sent, editTime, u64(m), i, m.Tag, admin); perr != nil {
+				err = perr
+				break
+			}
+		}
 		switch {
 		case err == nil:
 			// A later message still resolves undecided sides: the full
@@ -401,7 +429,7 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			g.reply(outs, m, menus.Text("resolve_only"))
 			return nil
 		}
-		row, err := g.nextRound(ctx, m.Thread)
+		row, err := g.nextRound(ctx, tx, m.Thread)
 		if err != nil {
 			g.reply(outs, m, menus.Text("invalid"))
 			return nil
@@ -529,8 +557,9 @@ func (g *Game) moveBuffer(ctx context.Context, tx pgx.Tx, thread int64) error {
 		return err
 	}
 	for _, r := range items {
+		admin := g.IsAdmin(r.Author)
 		for i, p := range splitSides(r.Body) {
-			if err := g.appendPart(ctx, tx, thread, r.Msg, r.Author, p.side, p.text, r.Sent, r.Edited, r.Update, i, r.SenderTag, false); err != nil {
+			if err := g.appendPart(ctx, tx, thread, r.Msg, r.Author, p.side, p.text, r.Sent, r.Edited, r.Update, i, r.SenderTag, admin); err != nil {
 				return err
 			}
 		}
@@ -592,12 +621,14 @@ func (g *Game) appendPart(ctx context.Context, tx pgx.Tx, thread, msg, author in
 	if b.Status != "open" {
 		return ErrRoundFrozen
 	}
-	// Priority: the host's explicit marking wins. A player's own marking
-	// of the opposite side is ignored — nobody commands the enemy — and
-	// their input falls through to their own side. The historical tag of
-	// the message itself comes next: a current getChatMember hint is
-	// never substituted into history. The real assignment of the author
-	// decides the rest.
+	// A non-empty incoming side is the marking the author typed ([A]/[B]
+	// or /a, /b). Priority: the typed marking wins, but a player never
+	// commands the enemy: a player's marking of the opposite side is
+	// dropped and the input falls through to their own side. The
+	// historical tag of the message itself comes next: a current
+	// getChatMember hint is never substituted into history. The real
+	// assignment of the author decides the rest.
+	marked := side != ""
 	if side != "" && !authorIsAdmin {
 		if code, err := g.repo.InputAuthorCountry(ctx, tx, author); err == nil && code != "" {
 			other := b.PartyB
@@ -620,7 +651,7 @@ func (g *Game) appendPart(ctx context.Context, tx pgx.Tx, thread, msg, author in
 		}
 	}
 	if side == "" {
-		if code, err := g.repo.InputAuthorCountry(ctx, tx, author); err == nil {
+		if code, err := g.repo.InputAuthorCountry(ctx, tx, author); err == nil && code != "" {
 			switch code {
 			case b.PartyA:
 				side = "A"
@@ -632,6 +663,12 @@ func (g *Game) appendPart(ctx context.Context, tx pgx.Tx, thread, msg, author in
 	if side == "" {
 		side = "unknown"
 	}
+	// Only the host's own side decision is explicit: a command or trusted
+	// label (/a, /b, [A]/[B]) the host actually typed. A player's typed
+	// label is never explicit, and neither is a side resolved
+	// automatically (the assignment or the historical tag). Side=admin
+	// (the admin's own вводная) is explicit by nature.
+	explicit := side == "admin" || (marked && authorIsAdmin && side != "unknown")
 	rev, err := g.repo.NextBattleInputRev(ctx, tx, thread, b.Round, msg)
 	if err != nil {
 		return err
@@ -640,7 +677,7 @@ func (g *Game) appendPart(ctx context.Context, tx pgx.Tx, thread, msg, author in
 	if err != nil {
 		return err
 	}
-	return g.repo.InsertBattlePart(ctx, tx, thread, b.Round, msg, rev, st.Chat, part, side, body, sent, edited, update, author, historicalTag)
+	return g.repo.InsertBattlePart(ctx, tx, thread, b.Round, msg, rev, st.Chat, part, side, body, sent, edited, update, author, historicalTag, explicit)
 }
 
 func (g *Game) enqueueAnswer(ctx context.Context, tx pgx.Tx, chat, thread, user int64, body string) error {

@@ -41,8 +41,12 @@ type Message struct {
 	Text, Title, Topic            string
 	Private, Bot, Service         bool
 	Unsupported                   bool
-	Sent, Edited                  time.Time
-	Target                        *Message
+	// TopicRenamed is true when the topic name came from
+	// forum_topic_edited (a rename): only a rename overwrites the stored
+	// name, a reply-chain forum_topic_created name never does.
+	TopicRenamed bool
+	Sent, Edited time.Time
+	Target       *Message
 	// AuthorName is the display name of the sender (first+last name from the
 	// User object). It is stored with the observed tag for the players table
 	// and never used as a tag.
@@ -277,6 +281,11 @@ func (a metadata) message() Message {
 	// value stays empty: the current username or custom title must never be
 	// stored as if it were known at the event moment.
 	m.Tag = a.SenderTag
+	// A rename arrives as forum_topic_edited; the created name rides on
+	// the reply chain of later messages. They are stored differently: a
+	// rename overwrites, a created name fills a missing name only — a
+	// stale reply-chain name must never clobber a rename.
+	m.TopicRenamed = a.TopicEdited != nil
 	if a.Chat.Type == "group" || a.Chat.Type == "supergroup" {
 		m.Title, m.Topic = a.Chat.Title, a.topicName()
 	}

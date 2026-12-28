@@ -454,10 +454,10 @@ func (r *Repo) NextBattleInputRev(ctx context.Context, tx pgx.Tx, thread int64, 
 	return rev, err
 }
 
-func (r *Repo) InsertBattlePart(ctx context.Context, tx pgx.Tx, thread, round, msg, rev, sourceChat int64, part int, side, body string, sent, edited time.Time, updateID, author int64, senderTag string) error {
-	_, err := tx.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,sender_tag,sent_at,edited_at,update_id,author_id)
-		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		thread, round, msg, rev, sourceChat, part, side, body, senderTag, sent, edited, updateID, author)
+func (r *Repo) InsertBattlePart(ctx context.Context, tx pgx.Tx, thread, round, msg, rev, sourceChat int64, part int, side, body string, sent, edited time.Time, updateID, author int64, senderTag string, explicit bool) error {
+	_, err := tx.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,sender_tag,explicit_side,sent_at,edited_at,update_id,author_id)
+		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+		thread, round, msg, rev, sourceChat, part, side, body, senderTag, explicit, sent, edited, updateID, author)
 	return err
 }
 

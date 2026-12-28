@@ -447,47 +447,107 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 		if len(parts) < 2 {
 			return nil, ErrInvalid
 		}
-		st, ok, err := g.loadUI(ctx, tx, user)
-		if err != nil || !ok || st.Flow != "bindwar" {
-			return []telegram.Out{g.mainMenu(ctx, tx, user, chat, edit)}, err
+		if parts[1] == "change" {
+			// «Изменить стороны» from the private status: only the open
+			// round the button was made for may be re-sided. The rights
+			// are already checked (the action path is admin-only); the
+			// battle, the status and the round are re-checked here, at
+			// press time. No stale wizard state is required: the press
+			// opens a fresh one.
+			if len(parts) < 4 {
+				return nil, ErrInvalid
+			}
+			thread, perr := strconv.ParseInt(parts[2], 10, 64)
+			round, rerr := strconv.ParseInt(parts[3], 10, 64)
+			if perr != nil || rerr != nil || thread == 0 || round == 0 {
+				return nil, ErrInvalid
+			}
+			row, berr := g.battle(ctx, tx, thread)
+			if berr != nil || row.Status != "open" || row.Round != round {
+				// Closed, frozen or superseded rounds are protected: no
+				// re-choice.
+				return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("sides_locked"), nil)}, nil
+			}
+			st := newBindWizardState(thread, round)
+			if err := g.saveUI(ctx, tx, user, st); err != nil {
+				return nil, err
+			}
+			return []telegram.Out{g.bindWizard(ctx, tx, user, chat, edit, st)}, nil
 		}
-		switch parts[1] {
+		// A side-pick button: bindwar:<wiz>:<step>:<code>. The wizard
+		// instance id ties the button to the wizard it was rendered for —
+		// a stale button of a replaced wizard is refused without touching
+		// the current state.
+		if len(parts) < 4 {
+			return nil, ErrInvalid
+		}
+		st, ok, err := g.loadUI(ctx, tx, user)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || st.Flow != "bindwar" || st.Data["wiz"] != parts[1] {
+			return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("action_invalid"), nil)}, nil
+		}
+		switch parts[2] {
 		case "cancel":
 			g.clearUI(ctx, tx, user)
 			return []telegram.Out{g.mainMenu(ctx, tx, user, chat, edit)}, nil
 		case "a":
-			st.Data["a"] = parts[2]
+			if st.Step != "a" || parts[3] == "" {
+				return []telegram.Out{g.bindWizard(ctx, tx, user, chat, edit, st)}, nil
+			}
+			st.Data["a"] = parts[3]
 			st.Step = "b"
 			if err := g.saveUI(ctx, tx, user, st); err != nil {
 				return nil, err
 			}
 			return []telegram.Out{g.bindWizard(ctx, tx, user, chat, edit, st)}, nil
 		case "b":
-			if parts[2] == st.Data["a"] {
+			// Both countries must be present and different, the wizard
+			// must stand at step B, and the round it was opened for must
+			// still be the open one.
+			if st.Step != "b" || st.Data["a"] == "" || parts[3] == "" || parts[3] == st.Data["a"] {
 				// The same country twice is never a pair: the choice is
 				// refused and side A is offered again.
 				return []telegram.Out{g.bindWizard(ctx, tx, user, chat, edit, st)}, nil
 			}
-			st.Data["b"] = parts[2]
-			thread, err := strconv.ParseInt(st.Data["thread"], 10, 64)
-			if err != nil || thread == 0 {
+			thread, perr := strconv.ParseInt(st.Data["thread"], 10, 64)
+			round, rerr := strconv.ParseInt(st.Data["round"], 10, 64)
+			if perr != nil || rerr != nil || thread == 0 || round == 0 {
 				g.clearUI(ctx, tx, user)
 				return nil, ErrInvalid
 			}
-			if err := g.repo.UpdateParties(ctx, tx, thread, st.Data["a"], st.Data["b"]); err != nil {
+			row, berr := g.battle(ctx, tx, thread)
+			if berr != nil {
+				return nil, berr
+			}
+			if row.Status != "open" || row.Round != round {
+				// The confirmation re-checks the round at press time: a
+				// round frozen, closed or superseded since the wizard
+				// opened is never re-sided.
+				g.clearUI(ctx, tx, user)
+				return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("sides_locked"), nil)}, nil
+			}
+			// The host's change overwrites the sides of the exact round
+			// the wizard was opened for; a different round was refused
+			// above.
+			if err := g.repo.SetParties(ctx, tx, thread, round, st.Data["a"], parts[3]); err != nil {
 				return nil, err
 			}
 			g.clearUI(ctx, tx, user)
-			row, err := g.battle(ctx, tx, thread)
-			if err != nil {
-				return nil, err
-			}
 			if err := g.moveBuffer(ctx, tx, thread); err != nil {
 				return nil, err
 			}
-			// Already-moved unknown inputs of the open round follow the
-			// decision: their authors' assignments and historical tags.
-			if _, err := g.redistributeUnknown(ctx, tx, thread); err != nil {
+			// The whole open round follows the new parties: previously
+			// auto-distributed inputs are re-sided too, so nothing stays
+			// with the wrong side. The host's explicit markings and the
+			// admin вводные are preserved.
+			if _, err := g.redistributeRound(ctx, tx, thread); err != nil {
+				return nil, err
+			}
+			// The confirmation shows the new sides, not the old ones.
+			row, err = g.battle(ctx, tx, thread)
+			if err != nil {
 				return nil, err
 			}
 			text := menus.Text("bind_war_done", menus.Data{"No": row.No, "PartyA": row.PartyA, "PartyB": row.PartyB})
@@ -544,7 +604,7 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 				}
 				extra = append(extra, telegram.Out{Chat: gameChat, Thread: thread, Text: menus.Text("check_started", menus.Data{"No": no})})
 			case "round":
-				row, err := g.nextRound(ctx, thread)
+				row, err := g.nextRound(ctx, tx, thread)
 				if err != nil {
 					return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("invalid"), [][]uiButton{{btn("btn_back", fmt.Sprintf("battle:%d", no))}})}, nil
 				}

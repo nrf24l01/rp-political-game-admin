@@ -6,11 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -31,61 +31,141 @@ var (
 	ErrPartiesNeeded = errors.New("parties_needed")
 )
 
-// AutoParties decides the two sides of a battle topic from the full
-// history of real authors of the round plus the topic title. One author
-// whose own tag contradicts their real assignment contributes nothing: a
-// single person is never two participants. Two distinct trusted countries
-// bind; anything else — one country, three, a conflict — refuses to
-// guess. The order is stable: sorted codes.
+// AutoParties decides the two sides of a battle topic from the actual
+// topic title only: the dictionary, the adjectival stems and the stored
+// catalog titles and aliases (single words and multi-word phrases) feed
+// the recognition, and only two distinct unambiguously recognized
+// countries bind — in the order of mention. Authors, their tags and
+// assignments never decide the sides; they only help the input
+// distribution. Anything less or more than two countries, and an
+// ambiguous title, refuses to bind: the host picks the sides in the
+// wizard.
 func (s *Service) AutoParties(ctx context.Context, tx pgx.Tx, thread int64, title string) (a, b string, ok bool, err error) {
-	// The topic title is the strongest trusted evidence: an unambiguous
-	// title («Японо-китайский конфликт») decides, foreign observers among
-	// the authors never invalidate it.
-	titleCodes := titleCountries(title)
-	if len(titleCodes) == 2 {
-		return titleCodes[0], titleCodes[1], true, nil
+	codes := s.titleParties(ctx, tx, title)
+	if len(codes) == 2 {
+		return codes[0], codes[1], true, nil
 	}
-	codes := append([]string{}, titleCodes...)
-	authors, err := s.Repo.RoundAuthors(ctx, tx, thread)
-	if err != nil {
-		return "", "", false, err
+	return "", "", false, nil
+}
+
+// titleParties resolves the country codes mentioned in the actual topic
+// title, in the order of mention (sorted by the first position of every
+// mention). Multi-word catalog titles and aliases are matched as phrases
+// with word boundaries (longest first) and are never re-parsed as their
+// separate words; single tokens run through the dictionary, the modern-
+// Russia preference (RU when the catalog knows RU, otherwise SU, a direct
+// «СССР» always SU), the adjectival stems and the exact catalog lookup
+// (an ambiguous catalog hit contributes nothing).
+func (s *Service) titleParties(ctx context.Context, tx pgx.Tx, title string) []string {
+	type hit struct {
+		pos  int
+		code string
 	}
-	for _, author := range authors {
-		set := map[string]bool{}
-		code, err := s.Repo.PlayerCountryCode(ctx, tx, author)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return "", "", false, err
+	var hits []hit
+	seen := map[string]bool{}
+	add := func(pos int, code string) {
+		if code == "" || seen[code] {
+			return
 		}
-		if code != "" {
-			set[code] = true
-		}
-		tags, err := s.Repo.AuthorHistoricalTags(ctx, tx, thread, author)
-		if err != nil {
-			return "", "", false, err
-		}
-		for _, tag := range tags {
-			code, err := s.Repo.TitleByTag(ctx, tx, strings.TrimPrefix(strings.TrimSpace(tag), "@"))
-			if err != nil {
-				return "", "", false, err
+		seen[code] = true
+		hits = append(hits, hit{pos, code})
+	}
+	// Multi-word phrases of the catalog first, longest first. Their rune
+	// ranges are remembered: a phrase mention is never re-parsed token by
+	// token («Новая Россия» never additionally counts as «Россия»).
+	knownCodes := map[string]bool{}
+	haveCatalog := false
+	type phraseRange struct{ start, end int }
+	var ranges []phraseRange
+	phrases := map[string][]string{}
+	if names, err := s.Repo.CatalogNames(ctx, tx); err == nil {
+		haveCatalog = true
+		for _, n := range names {
+			knownCodes[n.Code] = true
+			ph := strings.ToLower(strings.TrimSpace(n.Name))
+			if strings.Contains(ph, " ") {
+				phrases[ph] = append(phrases[ph], n.Code)
 			}
-			if code != "" {
-				set[code] = true
-			}
 		}
-		// A contradictory author (tag names one country, the real
-		// assignment another) stays out: no guess, no double vote.
-		if len(set) == 1 {
-			for code := range set {
-				codes = append(codes, code)
+	}
+	known := func(code string) bool { return knownCodes[code] }
+	if !haveCatalog {
+		known = nil
+	}
+	if len(phrases) > 0 {
+		keys := make([]string, 0, len(phrases))
+		for ph := range phrases {
+			keys = append(keys, ph)
+		}
+		sort.SliceStable(keys, func(i, j int) bool { return len(keys[i]) > len(keys[j]) })
+		lower := []rune(strings.ToLower(title))
+		for _, ph := range keys {
+			if len(phrases[ph]) != 1 {
+				continue
+			}
+			if pos, ok := wordIndex(lower, []rune(ph)); ok {
+				add(pos, phrases[ph][0])
+				ranges = append(ranges, phraseRange{pos, pos + len([]rune(ph))})
 			}
 		}
 	}
-	sort.Strings(codes)
-	codes = slices.Compact(codes)
-	if len(codes) != 2 {
-		return "", "", false, nil
+	// Token pass: one mention position per token part. All positions are
+	// rune offsets: the byte spans are converted once, so a Cyrillic title
+	// mixes the multi-word and the token pass consistently. A part covered
+	// by a phrase mention is skipped: the phrase already counted.
+	for _, tok := range titleSpans(title) {
+		runeStart := utf8.RuneCountInString(title[:tok.start])
+		for _, part := range strings.Split(tok.text, "-") {
+			if part == "" {
+				continue
+			}
+			partStart := runeStart + utf8.RuneCountInString(tok.text[:strings.Index(tok.text, part)])
+			partEnd := partStart + utf8.RuneCountInString(part)
+			covered := false
+			for _, r := range ranges {
+				if partStart < r.end && r.start < partEnd {
+					covered = true
+					break
+				}
+			}
+			if covered {
+				continue
+			}
+			// The contextual RU-or-SU choice first: a title mention of
+			// «Россия»/«русско-» follows the catalog; the plain RU of the
+			// dictionary stays for the out-of-title resolvers.
+			if code, ok := russiaMention(part, known); ok {
+				add(partStart, code)
+				continue
+			}
+			if code, ok := DictionaryCountry(part); ok {
+				add(partStart, code)
+				continue
+			}
+			lower := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(part), "@"))
+			matched := false
+			for stem := lower; len(stem) >= 4; stem = stem[:len(stem)-1] {
+				if code, ok := countryStem[stem]; ok {
+					add(partStart, code)
+					matched = true
+					break
+				}
+			}
+			if matched || lower == "" {
+				continue
+			}
+			// Catalog titles and aliases: an exact, unambiguous match only.
+			if code, err := s.Repo.TitleByTag(ctx, tx, part); err == nil && code != "" {
+				add(partStart, code)
+			}
+		}
 	}
-	return codes[0], codes[1], true, nil
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].pos < hits[j].pos })
+	codes := make([]string, 0, len(hits))
+	for _, h := range hits {
+		codes = append(codes, h.code)
+	}
+	return codes
 }
 
 // Service owns battle branches, inputs and round lifecycle.
@@ -127,6 +207,10 @@ func (s *Service) AppendInput(ctx context.Context, tx pgx.Tx, thread, msg, user 
 	if b.Status != "open" {
 		return ErrRoundFrozen
 	}
+	// A non-empty incoming side is the command or label the host typed
+	// (/a, /b or a trusted [A]/[B]): only it makes the stored side
+	// explicit.
+	marked := side != ""
 	if side == "" && historicalTag != "" {
 		// The historical tag of the message itself decides the side: a
 		// current getChatMember hint is never substituted into history.
@@ -140,7 +224,7 @@ func (s *Service) AppendInput(ctx context.Context, tx pgx.Tx, thread, msg, user 
 		}
 	}
 	if side == "" {
-		if country, err := s.Repo.PlayerCountryCode(ctx, tx, user); err == nil {
+		if country, err := s.Repo.PlayerCountryCode(ctx, tx, user); err == nil && country != "" {
 			switch country {
 			case b.PartyA:
 				side = "A"
@@ -152,7 +236,7 @@ func (s *Service) AppendInput(ctx context.Context, tx pgx.Tx, thread, msg, user 
 	// An explicit side label is the host's marking. A player never commands
 	// the opposite side: when the author is really assigned to one side, an
 	// A/B label for the other one is refused outright.
-	if side != "" && !trusted {
+	if marked && !trusted {
 		if country, err := s.Repo.PlayerCountryCode(ctx, tx, user); err == nil && country != "" {
 			other := b.PartyB
 			if side == "B" {
@@ -166,6 +250,12 @@ func (s *Service) AppendInput(ctx context.Context, tx pgx.Tx, thread, msg, user 
 	if side == "" {
 		side = "unknown"
 	}
+	// The host's own side decision is explicit: a command or trusted label
+	// (/a, /b, [A]/[B]) the host actually typed. A side resolved
+	// automatically (the assignment or the historical tag) is never
+	// explicit, even for a host. Side=admin (the admin's own вводная) is
+	// explicit by nature.
+	explicit := side == "admin" || (marked && trusted && side != "unknown")
 	rev, err := s.Repo.NextBattleInputRev(ctx, tx, thread, b.Round, msg)
 	if err != nil {
 		return err
@@ -174,11 +264,31 @@ func (s *Service) AppendInput(ctx context.Context, tx pgx.Tx, thread, msg, user 
 	if err != nil {
 		return err
 	}
-	err = s.Repo.InsertBattlePartFull(ctx, tx, thread, b.Round, msg, rev, st.Chat, 0, side, body, sent, edited, update, user, historicalTag)
+	err = s.Repo.InsertBattlePartFull(ctx, tx, thread, b.Round, msg, rev, st.Chat, 0, side, body, sent, edited, update, user, historicalTag, explicit)
 	if err == nil {
 		audit.BattleInput(thread, int64(b.Round), msg, rev, user, side, edited != nil)
 	}
 	return err
+}
+
+// RedistributeRound re-sides the inputs of the current open round after a
+// side change: the previously auto-distributed sides are returned to
+// «unknown» and reassigned together with the still-unknown inputs through
+// the real assignments and the historical tags. The host's explicit
+// markings (trusted label, /a or /b, admin вводная) and side=admin are
+// preserved; frozen and past rounds are never touched.
+func (s *Service) RedistributeRound(ctx context.Context, tx pgx.Tx, thread int64) (int, error) {
+	b, err := s.Battle(ctx, tx, thread)
+	if err != nil {
+		return 0, err
+	}
+	if b.Status != "open" || b.PartyA == "" || b.PartyB == "" {
+		return 0, nil
+	}
+	if _, err := s.Repo.ResetAutoSides(ctx, tx, thread); err != nil {
+		return 0, err
+	}
+	return s.RedistributeUnknown(ctx, tx, thread)
 }
 
 // RedistributeUnknown reassigns the stored unknown inputs of a battle to
@@ -431,22 +541,21 @@ func (s *Service) Close(ctx context.Context, thread int64) error {
 	})
 }
 
-func (s *Service) NextRound(ctx context.Context, thread int64) (*Row, error) {
-	var out *Row
-	err := s.Repo.InTx(ctx, func(tx pgx.Tx) error {
-		b, err := s.Battle(ctx, tx, thread)
-		if err != nil {
-			return err
-		}
-		if err := s.Repo.InsertBattle(ctx, tx, thread, b.Round+1, b.No, b.PartyA, b.PartyB, "open"); err != nil {
-			return err
-		}
-		out, err = s.Battle(ctx, tx, thread)
-		if err == nil && out != nil {
-			metrics.BattleRounds.WithLabelValues("opened").Inc()
-			audit.Battle(out.No, out.Round, thread, "opened", "open", out.PartyA, out.PartyB, 0)
-		}
-		return err
-	})
+// NextRound opens the next round of the battle. The caller already owns
+// the transaction (Handle wraps every route): opening one here would take
+// the game row lock a second time and deadlock against the outer one.
+func (s *Service) NextRound(ctx context.Context, tx pgx.Tx, thread int64) (*Row, error) {
+	b, err := s.Battle(ctx, tx, thread)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.Repo.InsertBattle(ctx, tx, thread, b.Round+1, b.No, b.PartyA, b.PartyB, "open"); err != nil {
+		return nil, err
+	}
+	out, err := s.Battle(ctx, tx, thread)
+	if err == nil && out != nil {
+		metrics.BattleRounds.WithLabelValues("opened").Inc()
+		audit.Battle(out.No, out.Round, thread, "opened", "open", out.PartyA, out.PartyB, 0)
+	}
 	return out, err
 }

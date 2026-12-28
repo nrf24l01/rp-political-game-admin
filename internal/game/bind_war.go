@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	audit "github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	telegram "github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
@@ -17,14 +18,20 @@ func uiExpire() time.Time { return time.Now().Add(time.Hour) }
 
 // bindWar implements /bind_war in a group topic: one command binds the
 // battle topic reliably for a trusted host, replays the buffered messages
-// and keeps every later input assigned. The two countries are decided from
-// trusted evidence only — the topic title and the full history of real
-// authors of the round (their real assignments and the historical sender
-// tags they arrived with). Nothing is guessed when the evidence conflicts:
-// the initiator picks the sides in a private wizard. The group never sees
-// the wizard or the draft; when the initiator has no DM with the bot, the
+// and keeps every later input assigned. The two sides come from the
+// actual topic title only (the dictionary, the stems and the catalog
+// names); the authors and their tags only help distribute the inputs.
+// Nothing is guessed when the title is missing or ambiguous: the
+// initiator picks the sides in a private wizard. The group never sees the
+// wizard or the draft; when the initiator has no DM with the bot, the
 // only group reply is the /start hint.
 func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, outs *[]telegram.Out) error {
+	// The stored name is the current one: a rename arrives through the
+	// service update and is saved there. The name riding on the message
+	// is the forum_topic_created one from the reply chain — it may be
+	// stale after a rename, so the saved name wins when present.
+	stored, _ := g.repo.ThreadTitle(ctx, tx, m.Thread)
+	title := firstNonEmptyStr(stored, m.Topic)
 	// Idempotent: an already bound topic keeps its sides. Only missing
 	// sides are filled from trusted evidence, never overwritten.
 	existing, err := g.battle(ctx, tx, m.Thread)
@@ -34,7 +41,6 @@ func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 	if err == nil {
 		undecided := false
 		if existing.PartyA == "" || existing.PartyB == "" {
-			title := firstNonEmptyStr(m.Topic, func() string { t, _ := g.repo.ThreadTitle(ctx, tx, m.Thread); return t }())
 			if a, b, ok, derr := g.autoParties(ctx, tx, m.Thread, title); derr != nil {
 				return derr
 			} else if ok {
@@ -67,7 +73,7 @@ func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 		// Undecided sides are never presented as a success: the wizard
 		// reopens for the initiator, in their DM only.
 		if undecided {
-			return g.startBindWizard(ctx, tx, m.User, m, outs)
+			return g.startBindWizard(ctx, tx, m.User, m, outs, existing.Round)
 		}
 		if !g.bindWarDM(ctx, tx, m.User, m, outs) {
 			// No DM with the initiator: the /start hint is the only reply.
@@ -76,9 +82,6 @@ func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 		return nil
 	}
 
-	// The topic title travels on every message (forum_topic_created in
-	// the reply chain); the stored name is only a fallback.
-	title := firstNonEmptyStr(m.Topic, func() string { t, _ := g.repo.ThreadTitle(ctx, tx, m.Thread); return t }())
 	a, b, ok, derr := g.autoParties(ctx, tx, m.Thread, title)
 	if derr != nil {
 		return derr
@@ -87,7 +90,9 @@ func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 	if err != nil {
 		return err
 	}
-	_ = g.repo.PutThreadName(ctx, tx, m.Thread, firstNonEmptyStr(m.Topic, title), true)
+	// The name rides on the message only as a fallback: the stored name
+	// (possibly renamed) is never overwritten by the reply-chain one.
+	_ = g.repo.PutThreadName(ctx, tx, m.Thread, title, false)
 	if err := g.moveBuffer(ctx, tx, m.Thread); err != nil {
 		return err
 	}
@@ -106,10 +111,10 @@ func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 			map[string]any{"thread": m.Thread, "parties": a + "/" + b})
 		return nil
 	}
-	// The sides stay undecided; a later message still resolves them (see
-	// tryAutoParties). No group announcement beyond the wizard path: the
-	// DM gets the wizard, a missing DM gets only the /start hint.
-	if err := g.startBindWizard(ctx, tx, m.User, m, outs); err != nil {
+	// The sides stay undecided. No group announcement beyond the wizard
+	// path: the DM gets the wizard, a missing DM gets only the /start
+	// hint.
+	if err := g.startBindWizard(ctx, tx, m.User, m, outs, row.Round); err != nil {
 		return err
 	}
 	audit.Command(m.User, m.Chat, m.Thread, m.User, m.ID, "bind_war", "registered",
@@ -117,24 +122,25 @@ func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 	return nil
 }
 
-// autoParties glue: the sides come from the whole author history of the
-// topic, one decisive call.
+// autoParties glue: the sides come from the actual topic title, one
+// decisive call.
 func (g *Game) autoParties(ctx context.Context, tx pgx.Tx, thread int64, title string) (string, string, bool, error) {
 	return g.battles.AutoParties(ctx, tx, thread, title)
 }
 
-// tryAutoParties resolves still-undecided sides from the full history of
-// real authors of the round and, once two sides are decided, redistributes
-// the stored unknown inputs of the open round to them and offers the
-// «Рассчитать» button to the round's host in their DM — no repeated
-// /bind_war needed. A stale wizard is dropped; a conflict never guesses
-// and never overwrites.
+// tryAutoParties re-checks the title of a still-undecided topic on a
+// later message and, once two sides are decided, redistributes the stored
+// unknown inputs of the open round to them and offers the «Рассчитать»
+// button to the round's host in their DM — no repeated /bind_war needed.
+// A stale wizard is dropped; a conflict never guesses and never
+// overwrites.
 func (g *Game) tryAutoParties(ctx context.Context, tx pgx.Tx, thread int64, m telegram.Message, outs *[]telegram.Out) error {
 	b, err := g.battle(ctx, tx, thread)
 	if err != nil || (b.PartyA != "" && b.PartyB != "") {
 		return err
 	}
-	title := firstNonEmptyStr(m.Topic, func() string { t, _ := g.repo.ThreadTitle(ctx, tx, thread); return t }())
+	stored, _ := g.repo.ThreadTitle(ctx, tx, thread)
+	title := firstNonEmptyStr(stored, m.Topic)
 	a, bb, ok, err := g.autoParties(ctx, tx, thread, title)
 	if err != nil || !ok {
 		return err
@@ -162,6 +168,13 @@ func (g *Game) redistributeUnknown(ctx context.Context, tx pgx.Tx, thread int64)
 	return g.battles.RedistributeUnknown(ctx, tx, thread)
 }
 
+// redistributeRound re-sides the whole open round for the new parties:
+// previously auto-distributed sides are reassigned too, explicit markings
+// are preserved.
+func (g *Game) redistributeRound(ctx context.Context, tx pgx.Tx, thread int64) (int, error) {
+	return g.battles.RedistributeRound(ctx, tx, thread)
+}
+
 // wizardCountries is the dynamic catalog: every stored country entry (the
 // scenario seed plus host-created titles), stable order.
 func (g *Game) wizardCountries(ctx context.Context, tx pgx.Tx) []string {
@@ -177,16 +190,18 @@ func (g *Game) wizardCountries(ctx context.Context, tx pgx.Tx) []string {
 }
 
 // bindWizard renders one side-choice step of the /bind_war wizard from the
-// dynamic catalog.
+// dynamic catalog. Every button carries the wizard instance id: a button
+// of an old, replaced wizard can never confirm a new one.
 func (g *Game) bindWizard(ctx context.Context, tx pgx.Tx, user, chat, edit int64, st uiState) telegram.Out {
 	exclude := st.Data["a"]
+	wiz := st.Data["wiz"]
 	var btnRows [][]uiButton
 	var row []uiButton
 	for _, code := range g.wizardCountries(ctx, tx) {
 		if code == exclude {
 			continue
 		}
-		row = append(row, uiButton{text: code, command: "bindwar:" + st.Step + ":" + code})
+		row = append(row, uiButton{text: code, command: "bindwar:" + wiz + ":" + st.Step + ":" + code})
 		if len(row) == 4 {
 			btnRows = append(btnRows, row)
 			row = nil
@@ -200,13 +215,20 @@ func (g *Game) bindWizard(ctx context.Context, tx pgx.Tx, user, chat, edit int64
 	return g.buttonsOut(ctx, tx, user, chat, edit, text, btnRows)
 }
 
+// newBindWizardState builds a fresh wizard state bound to one thread,
+// round and a unique instance id.
+func newBindWizardState(thread int64, round int64) uiState {
+	return uiState{Flow: "bindwar", Step: "a", Expires: uiExpire(),
+		Data: map[string]string{"thread": strconv.FormatInt(thread, 10),
+			"round": strconv.FormatInt(round, 10), "wiz": uuid.NewString()}}
+}
+
 // startBindWizard saves the wizard state and sends the first side prompt to
 // the initiator's DM. Without a known DM the wizard never appears in the
 // group: the only reply is the /start hint.
-func (g *Game) startBindWizard(ctx context.Context, tx pgx.Tx, user int64, m telegram.Message, outs *[]telegram.Out) error {
-	thread := strconv.FormatInt(m.Thread, 10)
-	if err := g.saveUI(ctx, tx, user, uiState{Flow: "bindwar", Step: "a",
-		Data: map[string]string{"thread": thread}, Expires: uiExpire()}); err != nil {
+func (g *Game) startBindWizard(ctx context.Context, tx pgx.Tx, user int64, m telegram.Message, outs *[]telegram.Out, round int64) error {
+	st := newBindWizardState(m.Thread, round)
+	if err := g.saveUI(ctx, tx, user, st); err != nil {
 		return err
 	}
 	dm, err := g.repo.AdminHostDM(ctx, tx, user)
@@ -217,7 +239,6 @@ func (g *Game) startBindWizard(ctx context.Context, tx pgx.Tx, user int64, m tel
 		g.reply(outs, m, menus.Text("bind_war_start_hint"))
 		return nil
 	}
-	st := uiState{Flow: "bindwar", Step: "a", Data: map[string]string{"thread": thread}, Expires: uiExpire()}
 	*outs = append(*outs, g.bindWizard(ctx, tx, user, dm, 0, st))
 	return nil
 }
@@ -240,8 +261,15 @@ func (g *Game) bindWarDM(ctx context.Context, tx pgx.Tx, user int64, m telegram.
 	}
 	text := menus.Text("bind_war_dm", menus.Data{
 		"No": row.No, "Round": row.Round, "PartyA": row.PartyA, "PartyB": row.PartyB, "Status": row.Status})
-	*outs = append(*outs, g.buttonsOut(ctx, tx, user, dm, 0, text, [][]uiButton{
+	rows := [][]uiButton{
 		{btn("btn_resolve", fmt.Sprintf("battle:%d:resolve", row.No))},
-	}))
+	}
+	// An open round can be re-sided from the private status; a frozen or
+	// closed round never offers the button. The button is bound to this
+	// exact round: a newer or older round never accepts it.
+	if row.Status == "open" && row.PartyA != "" && row.PartyB != "" {
+		rows = append(rows, []uiButton{btn("btn_change_sides", fmt.Sprintf("bindwar:change:%d:%d", row.Thread, row.Round))})
+	}
+	*outs = append(*outs, g.buttonsOut(ctx, tx, user, dm, 0, text, rows))
 	return true
 }

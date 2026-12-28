@@ -11,6 +11,7 @@
 {{define "bind_war_start_hint"}}Топик боя привязан. Чтобы выбрать стороны кнопками, напишите боту /start в личной переписке — мастер придёт туда.{{end}}
 {{define "bind_war_dm_hint"}}Бой привязан, но личка с ботом не открыта: напишите боту /start и повторите /bind_war — статус и кнопка «Рассчитать» придут в личку.{{end}}
 {{define "bind_war_done"}}Стороны боя B{{.No}}: {{.PartyA}} против {{.PartyB}}. Накопленные сообщения распределены.{{end}}
+{{define "sides_locked"}}Стороны закрытого раунда не меняются.{{end}}
 {{define "side_conflict"}}Вы назначены другой стороне: командовать за противника нельзя.{{end}}
 {{define "check_started"}}Расчёт B{{.No}} начат.{{end}}
 {{define "check_no_inputs"}}Для этого раунда нет доступных вводных{{end}}
@@ -92,6 +93,7 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{define "btn_npc_list"}}Список NPC-стран{{end}}
 {{define "btn_import_commit"}}Импортировать{{end}}
 {{define "btn_resolve"}}Рассчитать{{end}}
+{{define "btn_change_sides"}}Изменить стороны{{end}}
 {{define "btn_rerun"}}Повторить расчёт{{end}}
 {{define "btn_round"}}Новый раунд{{end}}
 {{define "btn_close"}}Закрыть{{end}}
