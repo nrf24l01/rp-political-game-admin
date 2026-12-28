@@ -55,6 +55,9 @@ type Provider interface {
 	ParseStatus(ctx context.Context) (any, error)
 	LLMCalls(ctx context.Context, f LLMCallFilter) (any, error)
 	LLMCall(ctx context.Context, id string) (any, error)
+	KnowledgeEffects(ctx context.Context, f KnowledgeFilter) (any, error)
+	KnowledgeFix(ctx context.Context, req KnowledgeChange) (any, error)
+	KnowledgeDeleteFact(ctx context.Context, req KnowledgeChange) (any, error)
 }
 
 // Hosted is the audit attribution: every mutating provider call carries the
@@ -135,6 +138,9 @@ func New(opt Options) *Server {
 	mux.HandleFunc("POST /api/import/resume", auth(s.importResume))
 	mux.HandleFunc("GET /api/stats", auth(s.data(s.opt.Provider.Stats)))
 	mux.HandleFunc("GET /api/journal", auth(s.data(s.opt.Provider.Journal)))
+	mux.HandleFunc("GET /api/knowledge-effects", auth(s.knowledgeEffects))
+	mux.HandleFunc("POST /api/knowledge-effects/fix", auth(s.knowledgeChange("fix")))
+	mux.HandleFunc("POST /api/knowledge-effects/delete", auth(s.knowledgeChange("delete")))
 	mux.HandleFunc("GET /api/llmcalls", auth(s.llmCalls))
 	mux.HandleFunc("GET /api/llmcalls/{id}", auth(s.llmCall))
 	mux.HandleFunc("GET /api/stream", auth(s.stream))

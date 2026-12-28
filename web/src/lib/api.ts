@@ -108,6 +108,22 @@ deleteCountryTitle: (code: string) => request('DELETE', `/api/country-titles/${e
   },
   llmCall: (id: string) => request<LLMCallFull>('GET', `/api/llmcalls/${encodeURIComponent(id)}`),
   journal: () => request<{ events: EventRow[] }>('GET', '/api/journal'),
+  knowledgeEffects: (f: {
+    country?: string; key?: string; from?: string; to?: string
+    query?: string; unresolved?: boolean; limit?: number; offset?: number
+  }) => {
+    const q = new URLSearchParams()
+    for (const [k, v] of Object.entries(f)) {
+      // unresolved accepts only "1" on the backend, never "true".
+      if (v && k !== 'unresolved') q.set(k, String(v))
+    }
+    if (f.unresolved) q.set('unresolved', '1')
+    return request<KnowledgeEffectsPage>('GET', `/api/knowledge-effects?${q}`)
+  },
+  knowledgeFix: (req: KnowledgeChange) =>
+    request<{ ok: boolean }>('POST', '/api/knowledge-effects/fix', req),
+  knowledgeDeleteFact: (req: KnowledgeChange) =>
+    request<{ ok: boolean }>('POST', '/api/knowledge-effects/delete', req),
 }
 
 // Types mirror the Go DTOs.
@@ -234,4 +250,46 @@ export interface LLMCallFull extends LLMCallRow {
   request_body: string
   response_body: string
   finished_at?: string
+}
+// One extracted fact: the raw strings come straight from the model.
+export interface KnowledgeEffect {
+  subject: string
+  key: string
+  op: string
+  value: string
+  quote: string
+  at?: string
+}
+// One public revision with its extract: effects and unresolved fragments
+// may both be absent (null), e.g. a report that produced nothing.
+export interface KnowledgeEffectRow {
+  Msg: number
+  Rev: number
+  Generation: number
+  Day: string
+  Country: string
+  Origin: string
+  Body: string
+  Effects: KnowledgeEffect[] | null
+  Unresolved: string[] | null
+}
+export interface KnowledgeEffectsPage {
+  effects: KnowledgeEffectRow[]
+  version: number
+}
+// Optimistic change of one effect: version/Generation pin the state the host
+// saw; quote pins the exact effect when several share subject and key.
+export interface KnowledgeChange {
+  msg_id: number
+  rev: number
+  generation: number
+  version: number
+  /** 0-based index of the effect in the original extract. */
+  index: number
+  subject: string
+  key: string
+  op: string
+  value: string
+  quote: string
+  new_quote: string
 }

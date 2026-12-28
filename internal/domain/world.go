@@ -304,7 +304,7 @@ func ValidateExtraction(src Source, x Extraction, facts []Fact, entities map[str
 	return w.Apply(src, x, entities, countries...)
 }
 
-var eventRef = regexp.MustCompile(`^E[1-9][0-9]*\.[1-9][0-9]*$`)
+var eventRef = regexp.MustCompile(`^E-?[1-9][0-9]*\.[1-9][0-9]*$`)
 
 // Apply validates first, then swaps the fact slice. A rejected extraction leaves no trace.
 func (w *World) Apply(src Source, x Extraction, entities map[string][]string, countries ...map[string]bool) error {

@@ -552,6 +552,106 @@ func (s *Server) deleteCountryTitle(w http.ResponseWriter, r *http.Request, code
 	s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// KnowledgeFilter narrows the extract-result list on the Знания ИИ screen.
+type KnowledgeFilter struct {
+	Country    string `json:"country"`
+	Key        string `json:"key"`
+	From       string `json:"from"`
+	To         string `json:"to"`
+	Query      string `json:"query"`
+	Unresolved bool   `json:"unresolved"`
+	Limit      int    `json:"limit"`
+	Offset     int    `json:"offset"`
+}
+
+// KnowledgeChange names one effect inside one extract. Version is the
+// optimistic token: the current game generation as seen by the host. Any
+// rebuild or correction bumps it, so a change against a stale version is
+// rejected instead of overwriting newer data. Generation is the effect-set
+// generation the host saw.
+type KnowledgeChange struct {
+	MsgID      int64  `json:"msg_id"`
+	Rev        int64  `json:"rev"`
+	Generation int64  `json:"generation"`
+	Version    int64  `json:"version"`
+	Subject    string `json:"subject"`
+	Key        string `json:"key"`
+	Op         string `json:"op"`
+	// Value is the corrected value; empty on delete.
+	Value string `json:"value"`
+	// Quote pins the exact effect when one revision holds several with the
+	// same subject and key.
+	Quote string `json:"quote"`
+	// NewQuote optionally replaces the verbatim quote of the fixed effect;
+	// it must remain an exact substring of the untouched source post.
+	NewQuote string `json:"new_quote"`
+	// Index is the optional zero-based position of the effect in the stored
+	// effects array. Duplicated extracts (same subject, key, op and quote)
+	// are indistinguishable by name alone: without Index such ambiguity is
+	// rejected, with Index exactly the pointed effect is changed (it must
+	// still name the same subject and key).
+	Index *int `json:"index"`
+}
+
+// knowledgeEffects serves the extract results for the Знания ИИ screen.
+func (s *Server) knowledgeEffects(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.current(w, r)
+	if !ok {
+		s.fail(w, http.StatusUnauthorized, "требуется вход")
+		return
+	}
+	r = withHostReq(r, sess)
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	out, err := s.opt.Provider.KnowledgeEffects(r.Context(), KnowledgeFilter{
+		Country: q.Get("country"), Key: q.Get("key"), From: q.Get("from"),
+		To: q.Get("to"), Query: q.Get("query"), Unresolved: q.Get("unresolved") == "1",
+		Limit: limit, Offset: offset,
+	})
+	if err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
+// knowledgeFix applies a host-corrected value; knowledgeDeleteFact removes
+// one erroneous effect. Both keep the source post and the full history.
+func (s *Server) knowledgeChange(kind string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := s.current(w, r)
+		if !ok {
+			s.fail(w, http.StatusUnauthorized, "требуется вход")
+			return
+		}
+		if !csrfOK(r, sess) {
+			s.fail(w, http.StatusForbidden, "csrf")
+			return
+		}
+		var req KnowledgeChange
+		if r.Body != nil {
+			lim := &ioLimited{r: r, left: 1 << 20}
+			if json.NewDecoder(lim).Decode(&req) != nil {
+				s.fail(w, http.StatusBadRequest, "неверный JSON")
+				return
+			}
+		}
+		r = withHostReq(r, sess)
+		var err error
+		if kind == "fix" {
+			_, err = s.opt.Provider.KnowledgeFix(r.Context(), req)
+		} else {
+			_, err = s.opt.Provider.KnowledgeDeleteFact(r.Context(), req)
+		}
+		if err != nil {
+			s.fail(w, http.StatusBadRequest, safeMessage(err))
+			return
+		}
+		s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}
+}
+
 // llmCalls serves the journal list. Only authorized hosts: bodies may contain
 // private game material.
 func (s *Server) llmCalls(w http.ResponseWriter, r *http.Request) {

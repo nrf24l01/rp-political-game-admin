@@ -14,6 +14,7 @@ const router = createRouter({
     { path: '/import', name: 'import', component: () => import('./views/Import.vue') },
     { path: '/journal', name: 'journal', component: () => import('./views/Journal.vue') },
     { path: '/llmlog', name: 'llmlog', component: () => import('./views/LLMLog.vue') },
+    { path: '/knowledge', name: 'knowledge', component: () => import('./views/Knowledge.vue') },
     { path: '/login', name: 'login', component: () => import('./views/Login.vue') },
   ],
 })

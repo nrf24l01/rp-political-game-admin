@@ -87,6 +87,7 @@ async function logout() {
       <router-link class="nav-item" to="/import">Импорт</router-link>
       <router-link class="nav-item" to="/journal">Журнал</router-link>
       <router-link class="nav-item" to="/llmlog">Запросы к ИИ</router-link>
+      <router-link class="nav-item" to="/knowledge">Знания ИИ</router-link>
       <div class="footer">
         <div class="dim">{{ login }}</div>
         <button class="btn small mt" @click="logout">Выйти</button>

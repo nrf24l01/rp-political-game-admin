@@ -324,6 +324,15 @@ func (p *stubProvider) LLMCalls(_ context.Context, f LLMCallFilter) (any, error)
 func (p *stubProvider) LLMCall(_ context.Context, id string) (any, error) {
 	return map[string]any{"attempt_id": id}, nil
 }
+func (p *stubProvider) KnowledgeEffects(_ context.Context, f KnowledgeFilter) (any, error) {
+	return map[string]any{"effects": []any{}}, nil
+}
+func (p *stubProvider) KnowledgeFix(_ context.Context, req KnowledgeChange) (any, error) {
+	return map[string]bool{"ok": true}, nil
+}
+func (p *stubProvider) KnowledgeDeleteFact(_ context.Context, req KnowledgeChange) (any, error) {
+	return map[string]bool{"ok": true}, nil
+}
 
 func (p *stubProvider) SetNPCList(_ context.Context, list string) (any, error) {
 	return map[string]int{"count": 2}, nil
