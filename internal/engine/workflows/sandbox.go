@@ -52,14 +52,23 @@ func (s *Service) serveBattle(m *nats.Msg) {
 		replyJSON(m, out)
 		return
 	}
-	reply := &pb.ContextReply{Scope: &pb.Scope{}, InputJson: req.Input}
-	_, result, err := s.Workflow(ctx, bus.Battle, reply)
+	_, result, err := s.sandboxBattle(ctx, req.Input)
 	if err != nil {
 		out.Error = classify(err).Error()
 	} else {
 		out.OK, out.Result = true, result
 	}
 	replyJSON(m, out)
+}
+
+// sandboxBattle serves one sandbox battle on the real request path: a
+// per-request copy of the service marked as sandbox. The sandbox grant is
+// empty by construction, so no stage may run with tools, and no validator
+// is weakened.
+func (s *Service) sandboxBattle(ctx context.Context, input json.RawMessage) (*pb.PublicResult, []byte, error) {
+	svc := *s
+	svc.sandbox = true
+	return svc.Workflow(ctx, bus.Battle, &pb.ContextReply{Scope: &pb.Scope{}, InputJson: input})
 }
 
 func (s *Service) serveTags(m *nats.Msg) {

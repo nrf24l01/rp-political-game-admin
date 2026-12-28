@@ -18,10 +18,13 @@ import (
 
 // Service runs workflows against one model transport and broker connection.
 // Model and Bus are required; a zero Config selects the built-in stage limits.
+// Sandbox marks a per-request copy serving the isolated sandbox battle: its
+// grant is empty by construction, so no stage may run with tools.
 type Service struct {
-	Model  runtime.ChatModel
-	Bus    *bus.Bus
-	Config runtime.Config
+	Model   runtime.ChatModel
+	Bus     *bus.Bus
+	Config  runtime.Config
+	sandbox bool
 }
 
 // Workflow dispatches one job to exactly one stage sequence.

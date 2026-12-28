@@ -61,6 +61,13 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 		missing = append(missing, "B")
 	}
 	reads := s.reads(reply.Scope, &allowed)
+	if s.sandbox {
+		// The sandbox grant is empty by construction: an empty Scope must
+		// never hand the model the party read tools. This holds for every
+		// stage — the review and repair stages already run tool-free, so
+		// the main stage is the only one that needs the explicit cut.
+		reads = nil
+	}
 	if len(missing) > 0 {
 		payload["sides_without_orders"] = missing
 		reads = nil
