@@ -185,10 +185,7 @@ export interface SandboxRequest {
   party_b: string
   brief_a: string
   brief_b: string
-  pools_a: string
-  pools_b: string
   use_current_day: boolean
-  manual_state: string
 }
 export interface SandboxResult { result: unknown; cost: number | null; error?: string }
 export interface ImportPreview {

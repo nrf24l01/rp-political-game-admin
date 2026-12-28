@@ -370,6 +370,36 @@ func (w *World) put(f Fact) {
 	w.Facts = append(w.Facts, f)
 }
 
+// internalPolicyReport is the one attribution exception: a policy report on
+// the source country may be grounded by source.country itself when that
+// source names exactly one known country and the verbatim quote names no
+// other known country. set and every non-policy key keep the strict quote
+// rule; a substituted subject or a foreign or ambiguous quote is rejected.
+// Internal events go to World.Reports as reports, never to objective facts.
+func (s Scenario) internalPolicyReport(src Source, id string, e Effect) bool {
+	if e.Key != "policy" || e.Op != "report" {
+		return false
+	}
+	if strings.TrimSpace(src.Country) == "" {
+		return false
+	}
+	srcID, ok := s.Resolve(src.Country)
+	if !ok || !s.CountryCodes[srcID] || s.kind(srcID) != "country" {
+		return false
+	}
+	if id != srcID {
+		return false
+	}
+	// Ambiguous attribution or an explicitly foreign country: the quote
+	// names another known country, so source.country cannot ground it.
+	for cid := range s.Entities {
+		if cid != srcID && s.kind(cid) == "country" && s.subjectMentioned(e.Quote, cid) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s Scenario) validateEffect(src Source, w *World, e Effect) error {
 	if strings.TrimSpace(e.Quote) == "" || !strings.Contains(src.Text, e.Quote) {
 		return ErrQuote
@@ -387,7 +417,8 @@ func (s Scenario) validateEffect(src Source, w *World, e Effect) error {
 	}
 	// Evidence must be about the subject: a claim sourced from a quote that
 	// never names the object is not grounded, even if the words look plausible.
-	if !s.grounded(e.Quote, id) {
+	// The single exception is the sole-source-country policy report below.
+	if !s.grounded(e.Quote, id) && !s.internalPolicyReport(src, id, e) {
 		return ErrEntity
 	}
 	kind := s.kind(id)

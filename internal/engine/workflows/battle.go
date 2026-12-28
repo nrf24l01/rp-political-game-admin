@@ -19,11 +19,20 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 		return nil, nil, worker.ErrInvalid
 	}
 	allowed := in.Allowed()
+	// Human-readable party names from the entity registry: the model names
+	// sides by them instead of bare country codes. Absent entries stay empty.
+	partyName := func(code string) string {
+		if names := in.Entities[code]; len(names) > 0 && names[0] != "" {
+			return names[0]
+		}
+		return ""
+	}
 	payload := map[string]any{
 		"cutoff": in.Date, "A": sideInput(in.Round.A), "B": sideInput(in.Round.B),
 		"evidence": in.Evidence, "overrides": sourceList(in.Round.Overrides), "unknown": sourceList(in.Round.Unknown),
 		"pools": in.Round.Pools, "state": in.State, "places": in.Places,
 		"party_a": in.Round.PartyA, "party_b": in.Round.PartyB,
+		"party_a_name": partyName(in.Round.PartyA), "party_b_name": partyName(in.Round.PartyB),
 	}
 	assets := map[string]string{}
 	for _, f := range in.State {

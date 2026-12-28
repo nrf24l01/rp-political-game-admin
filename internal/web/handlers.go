@@ -56,14 +56,13 @@ type SetTagRequest struct {
 // SandboxBattleRequest carries hand-entered briefs; nothing here is read from
 // Telegram or written back to game storage.
 type SandboxBattleRequest struct {
-	PartyA        string `json:"party_a"`
-	PartyB        string `json:"party_b"`
-	BriefA        string `json:"brief_a"`
-	BriefB        string `json:"brief_b"`
-	PoolsA        string `json:"pools_a"`
-	PoolsB        string `json:"pools_b"`
-	UseCurrentDay bool   `json:"use_current_day"`
-	ManualState   string `json:"manual_state"`
+	PartyA string `json:"party_a"`
+	PartyB string `json:"party_b"`
+	BriefA string `json:"brief_a"`
+	BriefB string `json:"brief_b"`
+	// UseCurrentDay pulls only the two parties' public context from the
+	// current snapshot; without it the battle runs on the briefs alone.
+	UseCurrentDay bool `json:"use_current_day"`
 }
 
 // SandboxBattleResult is the private answer shown only to the host.

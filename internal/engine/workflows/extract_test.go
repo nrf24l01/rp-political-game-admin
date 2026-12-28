@@ -88,6 +88,51 @@ func TestExtractSkipsDuplicateUnresolvedQuote(t *testing.T) {
 	}
 }
 
+// The sole source country names itself nowhere in the quote, but a policy
+// report on that country is now attributed from source.country and applied
+// as a real report instead of being demoted to unresolved.
+func TestExtractAttributesSoleSourceCountryPolicyReport(t *testing.T) {
+	in := extractInput("Правительство объявило налоговую реформу. Начато расследование подозрений.")
+	in.Source.Country = "US"
+	in.Context.Entities["US"] = []string{"США"}
+	in.Context.Countries = []string{"IT", "FR", "US"}
+	reply := extractReply(t, []map[string]any{
+		effect("US", "policy", "report", "налоговая реформа", "Правительство объявило налоговую реформу."),
+		effect("US", "policy", "report", "расследование коррупции", "Начато расследование подозрений."),
+	}, []string{})
+	res, err := runExtract(t, in, reply)
+	if err != nil {
+		t.Fatalf("sole source country reports must be applied: %v", err)
+	}
+	ex := res.GetExtraction()
+	if ex == nil || len(ex.Effects) != 2 || len(ex.Unresolved) != 0 {
+		t.Fatalf("both reports must be applied verbatim: %+v", ex)
+	}
+	if ex.Effects[0].Subject != "US" || ex.Effects[0].Quote != "Правительство объявило налоговую реформу." {
+		t.Fatalf("report altered: %+v", ex.Effects[0])
+	}
+}
+
+// A quote that names another known country stays ambiguous and keeps the
+// demotion-to-unresolved path instead of being attributed to the source.
+func TestExtractKeepsForeignQuoteUnresolved(t *testing.T) {
+	in := extractInput("Франция обсудила новую налоговую реформу.")
+	in.Source.Country = "US"
+	in.Context.Entities["US"] = []string{"США"}
+	in.Context.Countries = []string{"IT", "FR", "US"}
+	reply := extractReply(t, []map[string]any{
+		effect("US", "policy", "report", "налоговая реформа", "Франция обсудила новую налоговую реформу."),
+	}, []string{})
+	res, err := runExtract(t, in, reply)
+	if err != nil {
+		t.Fatalf("got %v", err)
+	}
+	ex := res.GetExtraction()
+	if len(ex.Effects) != 0 || len(ex.Unresolved) != 1 {
+		t.Fatalf("foreign quote must stay unresolved: %+v", ex)
+	}
+}
+
 func TestExtractRejectsInventedQuote(t *testing.T) {
 	in := extractInput("Италия объявила о новой программе.")
 	reply := extractReply(t, []map[string]any{

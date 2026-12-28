@@ -78,6 +78,32 @@ func battleReplies() (string, string) {
 	return full, insufficient
 }
 
+// The packet carries human-readable party names from the entity registry so
+// the model names sides by them, not by bare codes.
+func TestBattlePayloadCarriesPartyNames(t *testing.T) {
+	full, _ := battleReplies()
+	m := &capturing{replies: []string{full, `{"issues":[]}`}}
+	svc := &Service{Model: m}
+	raw := battleInput(t, true)
+	var in domain.Input
+	if json.Unmarshal(raw, &in) != nil {
+		t.Fatal("bad input")
+	}
+	in.Entities = map[string][]string{"DE": {"Германский рейх"}, "PL": {"Польша"}}
+	payload, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.Workflow(t.Context(), bus.Battle, &pb.ContextReply{Scope: &pb.Scope{}, InputJson: payload}); err != nil {
+		t.Fatalf("battle failed: %v", err)
+	}
+	for _, want := range []string{`"party_a_name":"Германский рейх"`, `"party_b_name":"Польша"`} {
+		if !strings.Contains(m.calls[0].user, want) {
+			t.Fatalf("payload missing %s: %.400s", want, m.calls[0].user)
+		}
+	}
+}
+
 // A battle with a side that submitted no inputs runs tool-free: no budget is
 // spent searching the shared chronicle, and the packet marks the missing side.
 func TestBattleWithoutOneSideRunsToolFree(t *testing.T) {

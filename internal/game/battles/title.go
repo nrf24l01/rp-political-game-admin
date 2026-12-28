@@ -13,7 +13,7 @@ import (
 // the /bind_war topic-title detection shares one truth with the tag
 // recognition in the game package.
 var countryDictionary = map[string]string{
-	"ссср": "SU", "советский союз": "SU", "союз": "SU", "soviet union": "SU", "uSSR": "SU",
+	"ссср": "SU", "советский союз": "SU", "союз": "SU", "soviet union": "SU", "ussr": "SU",
 	"россия": "RU", "russia": "RU",
 	"латвия": "LV", "latvia": "LV",
 	"литва": "LT", "lithuania": "LT",

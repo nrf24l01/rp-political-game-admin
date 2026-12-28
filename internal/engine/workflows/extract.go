@@ -40,7 +40,7 @@ func (s *Service) extract(ctx context.Context, in domain.Input) (*pb.PublicResul
 		}
 		var x domain.Extraction
 		if json.Unmarshal(raw, &x) != nil {
-			return fmt.Errorf("%w: extract rules failed: quote must be exact substring of source.text; subject must exist in context entities; allowed keys depend on entity type (place: control/defense, unit: personnel/operational_aircraft/location/readiness, project: stage/promised_by, agreement: status/parties, office: prime_minister); numeric values must match units and quotes; dates must be valid and not future; control side must be named next to the subject (attributing a place to a side that is explicitly holding another place is rejected; if the occupant is unnamed use control=unknown or unresolved)", runtime.ErrInvalid)
+			return fmt.Errorf("%w: extract rules failed: quote must be exact substring of source.text; subject must exist in context entities; allowed keys depend on entity type (place: control/defense, unit: personnel/operational_aircraft/location/readiness, project: stage/promised_by, agreement: status/parties, office: prime_minister); numeric values must match units and quotes; dates must be valid and not future; control side must be named next to the subject (attributing a place to a side that is explicitly holding another place is rejected; if the occupant is unnamed use control=unknown or unresolved); a country.policy report on the sole source country is attributed from source.country even when the quote names no country, but a quote naming another known country stays unresolved", runtime.ErrInvalid)
 		}
 		if err := domain.ValidateExtraction(src, x, facts, entities, countries); err != nil {
 			// The one benign ambiguity: a policy report on a known country
@@ -48,7 +48,7 @@ func (s *Service) extract(ctx context.Context, in domain.Input) (*pb.PublicResul
 			// unresolved quote instead of blocking the whole chronicle. Every
 			// other error keeps the strict validation and repair path.
 			if !errors.Is(err, domain.ErrEntity) || !demoteUnconfirmedReports(&x, src, facts, entities, countries) {
-				return fmt.Errorf("%w: extract rules failed: quote must be exact substring of source.text; subject must exist in context entities; allowed keys depend on entity type (place: control/defense, unit: personnel/operational_aircraft/location/readiness, project: stage/promised_by, agreement: status/parties, office: prime_minister); numeric values must match units and quotes; dates must be valid and not future; control side must be named next to the subject (attributing a place to a side that is explicitly holding another place is rejected; if the occupant is unnamed use control=unknown or unresolved)", runtime.ErrInvalid)
+				return fmt.Errorf("%w: extract rules failed: quote must be exact substring of source.text; subject must exist in context entities; allowed keys depend on entity type (place: control/defense, unit: personnel/operational_aircraft/location/readiness, project: stage/promised_by, agreement: status/parties, office: prime_minister); numeric values must match units and quotes; dates must be valid and not future; control side must be named next to the subject (attributing a place to a side that is explicitly holding another place is rejected; if the occupant is unnamed use control=unknown or unresolved); a country.policy report on the sole source country is attributed from source.country even when the quote names no country, but a quote naming another known country stays unresolved", runtime.ErrInvalid)
 			}
 		}
 		accepted = &x

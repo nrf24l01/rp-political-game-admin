@@ -565,30 +565,161 @@ func (g *Game) SuggestTags(ctx context.Context) (any, error) {
 	return map[string]any{"suggestions": reply.Suggestions}, nil
 }
 
+// sandboxParty resolves a free-form country name (a code, a dictionary name,
+// a catalog title or alias) to a canonical code and a friendly display title.
+// It is read-only: an unknown name derives a code locally and never creates
+// or renames a catalog entry from the sandbox.
+func (g *Game) sandboxParty(ctx context.Context, tx pgx.Tx, name string) (code, title string, err error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", "", errUser("сторона не указана")
+	}
+	if c, ok := dictionaryCountry(name); ok {
+		code = normalizeTagCode(c)
+	} else if code, err = g.repo.TitleByTag(ctx, tx, name); err != nil {
+		return "", "", err
+	} else if code == "" {
+		code = sandboxCountryCode(name)
+	}
+	if code == "" {
+		return "", "", errUser("не удалось определить страну: " + name)
+	}
+	rows, err := g.repo.ListTitles(ctx, tx)
+	if err != nil {
+		return "", "", err
+	}
+	title = name
+	for _, r := range rows {
+		if r.Code == code {
+			title = r.Title
+			break
+		}
+	}
+	return code, title, nil
+}
+
+// appendUnique adds a name once; the catalog title and an alias may repeat.
+func appendUnique(list []string, name string) []string {
+	name = strings.TrimSpace(name)
+	if name == "" || slices.Contains(list, name) {
+		return list
+	}
+	return append(list, name)
+}
+
+// sandboxCountryCode derives a code from a free-form name the same way the
+// catalog does (Latin uppercased, Cyrillic transliterated) without storing it.
+func sandboxCountryCode(title string) string {
+	var cyr = map[rune]string{
+		'А': "A", 'Б': "B", 'В': "V", 'Г': "G", 'Д': "D", 'Е': "E", 'Ж': "ZH",
+		'З': "Z", 'И': "I", 'Й': "Y", 'К': "K", 'Л': "L", 'М': "M", 'Н': "N",
+		'О': "O", 'П': "P", 'Р': "R", 'С': "S", 'Т': "T", 'У': "U", 'Ф': "F",
+		'Х': "KH", 'Ц': "TS", 'Ч': "CH", 'Ш': "SH", 'Щ': "SHCH", 'Ъ': "", 'Ы': "Y",
+		'Ь': "", 'Э': "E", 'Ю': "YU", 'Я': "YA",
+	}
+	var b strings.Builder
+	for _, r := range strings.ToUpper(strings.TrimSpace(title)) {
+		switch {
+		case r >= 'A' && r <= 'Z' || r >= '0' && r <= '9':
+			b.WriteRune(r)
+		default:
+			b.WriteString(cyr[r])
+		}
+	}
+	code := b.String()
+	if len(code) > 16 {
+		code = code[:16]
+	}
+	return code
+}
+
+// sandboxPublicState builds the sandbox state from the current snapshot:
+// only the public facts of the two sides that are active on the day, the
+// agreements naming them, the places they control (a control fact naming the
+// party code) with the facts of those places, and the related world reports.
+// Reports keep their «report» status — they stay unconfirmed. Facts of other
+// subjects, the scenario demo entries (SC.*) and anything not valid on the
+// day never enter the sandbox.
+func sandboxPublicState(w domain.World, day, partyA, partyB, version string) []domain.Fact {
+	party := map[string]bool{partyA: true, partyB: true}
+	inParty := func(value string) bool {
+		for _, p := range strings.Split(value, ",") {
+			if party[strings.TrimSpace(p)] {
+				return true
+			}
+		}
+		return false
+	}
+	// Demo facts never travel, whichever side they mention. The training
+	// scenario (training-1936-v1) marks its nine demo facts by Ref (SC.GB,
+	// SC.R7…) while the subject itself stays real (GB.cabinet, R7): those
+	// go out by Ref. Any other subject spelled SC.* goes out by subject.
+	// Real evidence refs (E*, S*) are never filtered.
+	training := version == "training-1936-v1"
+	demo := func(f domain.Fact) bool {
+		return strings.HasPrefix(f.Subject, "SC.") || training && strings.HasPrefix(f.Ref, "SC.")
+	}
+	var out []domain.Fact
+	// Places controlled by either side, so the related facts of those
+	// objects (defense, state…) travel with the control fact.
+	controlled := map[string]bool{}
+	for _, f := range w.At(day) {
+		if !demo(f) && f.Key == "control" && party[strings.TrimSpace(f.Value)] {
+			controlled[f.Subject] = true
+		}
+	}
+	related := func(f domain.Fact) bool {
+		owner, _, _ := strings.Cut(f.Subject, ".")
+		return party[owner] || controlled[f.Subject] || f.Key == "parties" && inParty(f.Value)
+	}
+	for _, f := range w.At(day) {
+		if !demo(f) && related(f) {
+			out = append(out, f)
+		}
+	}
+	for _, r := range w.Reports {
+		if r.Since > day || r.Until != "" && day >= r.Until {
+			continue
+		}
+		if !demo(r) && related(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // SandboxBattle builds an isolated Round from hand-entered briefs and sends
 // it to the engine over the direct request subject. Nothing touches game
-// storage, JetStream or Telegram; the result stays in this reply.
+// storage, JetStream or Telegram; the result stays in this reply. Parties
+// travel as canonical codes; the friendly names ride in the entity catalog.
+// Without «use current day» only the briefs are sent; with it, only the
+// public context of the two parties from the snapshot enters the sandbox —
+// never scenario demo facts, foreign subjects or hidden material.
 func (g *Game) SandboxBattle(ctx context.Context, req web.SandboxBattleRequest) (*web.SandboxBattleResult, error) {
 	if strings.TrimSpace(req.BriefA) == "" || strings.TrimSpace(req.BriefB) == "" {
 		return nil, errUser("нужны вводные обеих сторон")
 	}
-	a := domain.Source{ID: "SB_A", Text: req.BriefA, Country: normalizeCountry(req.PartyA), Date: g.Now().Format("2006-01-02")}
-	b := domain.Source{ID: "SB_B", Text: req.BriefB, Country: normalizeCountry(req.PartyB), Date: a.Date}
-	in := domain.Input{
-		Context: domain.Context{
-			Version: g.Scenario.Version, Date: a.Date, Entities: g.Scenario.Entities,
-			Places: g.Scenario.Places, Keys: domain.Keys, Evidence: []domain.Source{a, b},
-		},
-		Round: &domain.Round{
-			A: []domain.Source{a}, B: []domain.Source{b},
-			Pools:  append(g.parsePools("A", req.PoolsA), g.parsePools("B", req.PoolsB)...),
-			PartyA: req.PartyA, PartyB: req.PartyB,
-		},
-	}
-	// Optional real state: read the current projection snapshot. This is a
-	// plain DB read, not a model call, and it never grants private material.
-	if req.UseCurrentDay {
-		err := g.transaction(ctx, func(tx pgx.Tx) error {
+	day := g.Now().Format("2006-01-02")
+	var (
+		partyA, partyB string
+		titleA, titleB string
+		state          []domain.Fact
+		entities       map[string][]string
+	)
+	err := g.transaction(ctx, func(tx pgx.Tx) (e error) {
+		if partyA, titleA, e = g.sandboxParty(ctx, tx, req.PartyA); e != nil {
+			return e
+		}
+		if partyB, titleB, e = g.sandboxParty(ctx, tx, req.PartyB); e != nil {
+			return e
+		}
+		if partyA == partyB {
+			return errUser("стороны должны различаться")
+		}
+		// Optional real state: read the current projection snapshot. This is
+		// a plain DB read, not a model call, and it never grants private
+		// material or another side's facts.
+		if req.UseCurrentDay {
 			st, err := g.repo.State(ctx, tx)
 			if err != nil {
 				return err
@@ -601,16 +732,41 @@ func (g *Game) SandboxBattle(ctx context.Context, req web.SandboxBattleRequest) 
 			if json.Unmarshal(raw, &w) != nil {
 				return errUser("снимок состояния повреждён")
 			}
-			in.Context.Date = st.Day
-			in.Context.State = w.Facts
-			return nil
-		})
-		if err != nil {
-			return nil, err
+			day = st.Day
+			state = sandboxPublicState(w, day, partyA, partyB, g.Scenario.Version)
 		}
+		// The model sees the dynamic catalog names only: no scenario demo
+		// entities and no tutorial geography.
+		rows, err := g.repo.ListTitles(ctx, tx)
+		if err != nil {
+			return err
+		}
+		entities = make(map[string][]string, len(rows)+2)
+		for _, r := range rows {
+			names := append([]string{r.Title}, r.Aliases...)
+			entities[r.Code] = nil
+			for _, n := range names {
+				entities[r.Code] = appendUnique(entities[r.Code], n)
+			}
+		}
+		entities[partyA] = appendUnique(entities[partyA], titleA)
+		entities[partyB] = appendUnique(entities[partyB], titleB)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	if strings.TrimSpace(req.ManualState) != "" {
-		in.Context.State = append(in.Context.State, domain.Fact{Key: "state", Subject: "sandbox", Value: req.ManualState})
+	a := domain.Source{ID: "SB_A", Text: req.BriefA, Country: partyA, Date: day}
+	b := domain.Source{ID: "SB_B", Text: req.BriefB, Country: partyB, Date: day}
+	in := domain.Input{
+		Context: domain.Context{
+			Version: g.Scenario.Version, Date: day, Entities: entities, Keys: domain.Keys,
+			State: state, Evidence: []domain.Source{a, b},
+		},
+		Round: &domain.Round{
+			A: []domain.Source{a}, B: []domain.Source{b},
+			Pools: []domain.Pool{}, PartyA: partyA, PartyB: partyB,
+		},
 	}
 	input, err := json.Marshal(in)
 	if err != nil {
