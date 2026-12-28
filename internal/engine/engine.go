@@ -45,5 +45,8 @@ func RunSandbox(ctx context.Context, b *bus.Bus, svc *Service) error {
 	if _, err := svc.SubscribeTags(); err != nil {
 		return err
 	}
+	if _, err := svc.SubscribeEventDate(); err != nil {
+		return err
+	}
 	return worker.Run(ctx, b, svc.Workflow)
 }
