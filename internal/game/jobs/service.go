@@ -62,6 +62,19 @@ type Meta struct {
 	// Notify marks the extract of an inbound Telegram event: its successful
 	// apply is acknowledged with a 👍 reaction on the original message.
 	Notify bool
+	// Refs lists the revisions of the contiguous cached tail that follows the
+	// queued post: revisions whose stored extraction is replayed through the
+	// shared helper right after this job applies, without a model call and
+	// without reactions. The last position of the whole batch — the job or its
+	// final ref — carries Target and publishes the snapshot.
+	Refs []Ref
+}
+
+// Ref is one replayed revision of a cached tail.
+type Ref struct {
+	Msg, Rev int64
+	Day      string
+	Target   bool
 }
 type Run struct {
 	Job                *pb.Job

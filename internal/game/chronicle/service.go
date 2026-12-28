@@ -44,6 +44,11 @@ type Post struct {
 	Sent, Edited               time.Time
 	Void                       bool
 	SenderTag                  string
+	// Dated marks a chronicle post whose ISO Day was recognised from the post
+	// itself by the date component. Dated posts drive the game calendar and
+	// replay the chronicle from cached extractions: the model is never asked
+	// again for already accepted revisions.
+	Dated bool
 }
 type Projection struct {
 	World   domain.World
@@ -159,6 +164,7 @@ func (s *Service) AppendPost(ctx context.Context, tx pgx.Tx, p Post) error {
 	var old string
 	var edited *time.Time
 	var void bool
+	inDay := p.Day
 	last, err := s.Repo.LastRevisionState(ctx, tx, p.ID)
 	if err == nil {
 		rev, old, p.Sent, edited, p.Day, lastUpdate, void = last.Rev, last.Body, last.Sent, last.Edited, last.Day, last.UpdateID, last.Voided
@@ -173,6 +179,19 @@ func (s *Service) AppendPost(ctx context.Context, tx pgx.Tx, p Post) error {
 	}
 	if p.Void {
 		p.Body = old
+		p.Dated = last.Dated
+		p.Day = last.Day
+	} else if rev > 0 {
+		// An edit keeps the dated identity of the post: a date shift is
+		// allowed whenever the component supplies a new ISO day.
+		if !p.Dated {
+			p.Dated = last.Dated
+		}
+		if p.Dated && inDay != "" {
+			p.Day = inDay
+		} else if p.Dated {
+			p.Day = last.Day
+		}
 	}
 	head, gen, today, err := s.Repo.AdvanceHeadDay(ctx, tx)
 	if err != nil {
@@ -189,8 +208,16 @@ func (s *Service) AppendPost(ctx context.Context, tx pgx.Tx, p Post) error {
 	if !p.Edited.IsZero() {
 		edit = &p.Edited
 	}
-	if err := s.Repo.InsertRevisionTagged(ctx, tx, p.ID, rev+1, head, p.Sent, edit, p.Day, p.User, p.Origin, p.Body, p.Void, p.Country, p.Update, p.SenderTag); err != nil {
+	if err := s.Repo.InsertRevisionTagged(ctx, tx, p.ID, rev+1, head, p.Sent, edit, p.Day, p.User, p.Origin, p.Body, p.Void, p.Country, p.Update, p.SenderTag, p.Dated); err != nil {
 		return err
+	}
+	// Dated posts own the calendar: the game day is the maximum day of the
+	// active dated revisions, so a post behind the head keeps its own day and
+	// the first dated post replaces the manual date exactly once.
+	if p.Dated {
+		if _, err := s.Repo.RecomputeGameDay(ctx, tx); err != nil {
+			return err
+		}
 	}
 	event := "new"
 	if rev > 0 {
@@ -204,7 +231,16 @@ func (s *Service) AppendPost(ctx context.Context, tx pgx.Tx, p Post) error {
 	// A web event is synthetic: its id is negative and no reaction is
 	// possible on a message that does not exist in the chat.
 	notify := p.ID > 0 && p.Origin != "import" && !p.Void
-	if outOfOrder || rev > 0 {
+	if p.Dated {
+		// Late insertion or edit of a dated post never re-asks the model for
+		// accepted revisions: cached extractions are replayed, only missing
+		// parses are queued.
+		if outOfOrder || rev > 0 || p.Void {
+			return s.replayChronicle(ctx, tx, head, notifyID(p, notify))
+		}
+		// A plain dated append at the end of the chronicle follows the
+		// ordinary single-queue path: no earlier revision is touched.
+	} else if outOfOrder || rev > 0 {
 		return s.rebuildFrom(ctx, tx, head, notifyID(p, notify))
 	}
 	position, err := s.Repo.ActivePostCount(ctx, tx)
@@ -230,6 +266,173 @@ func (s *Service) scheduleExtract(ctx context.Context, tx pgx.Tx, gen int64, m j
 
 func (s *Service) Rebuild(ctx context.Context, tx pgx.Tx, head int64) error {
 	return s.rebuildFrom(ctx, tx, head, 0)
+}
+
+// replayChronicle recomputes the chronicle after a dated late insertion, edit
+// or void. Like a rebuild it bumps the generation, supersedes the old extract
+// jobs and folds every active post into a fresh projection — but the model is
+// never asked again for accepted revisions: every post with a stored
+// extraction (LatestEffectSetAny, as in knowledge_reextract) is replayed
+// synchronously through the ordinary Apply path, and only revisions whose
+// parse is missing enter the extract queue. Each queued job carries the refs
+// of the following contiguous cached tail in its Meta; its Apply replays that
+// tail in the same transaction, without reactions, and only the last position
+// of the whole batch publishes the snapshot. Concurrent pending positions are
+// safe: the supersede above removes them and this fold rebuilds everything.
+func (s *Service) replayChronicle(ctx context.Context, tx pgx.Tx, head, notify int64) error {
+	gen, err := s.Repo.BumpGeneration(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := s.Repo.SupersedeExtractJobs(ctx, tx); err != nil {
+		return err
+	}
+	state := Projection{World: s.Scenario.Initial(), Sources: map[string]int64{}}
+	stateJSON, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	if err := s.Repo.InsertProjection(ctx, tx, gen, stateJSON); err != nil {
+		return err
+	}
+	posts, err := s.Repo.ActivePostsInOrder(ctx, tx)
+	if err != nil {
+		return err
+	}
+	audit.Rebuild(gen, head, len(posts), "dated_event")
+	if len(posts) == 0 {
+		// Empty end of history is safe: nothing to fold, calendar untouched.
+		return s.publishSnapshot(ctx, tx, head, state)
+	}
+	// Cached parses are read before the generation moves.
+	cache := make([]*pb.Extraction, len(posts))
+	cached := 0
+	for i, p := range posts {
+		x, err := s.cachedExtraction(ctx, tx, p.Msg, p.Rev)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		cache[i] = x
+		cached++
+	}
+	if cached == len(posts) {
+		// Defensive: everything already parsed — no queue round at all.
+		if err := s.applyRange(ctx, tx, gen, posts, cache, 0, len(posts), 0); err != nil {
+			return err
+		}
+		final, err := s.Repo.ProjectionState(ctx, tx, gen, int64(len(posts)))
+		if err != nil {
+			return err
+		}
+		var state Projection
+		if err := json.Unmarshal(final, &state); err != nil {
+			return err
+		}
+		return s.publishSnapshot(ctx, tx, head, state)
+	}
+	queued := false
+	for i := 0; i < len(posts); {
+		if cache[i] != nil {
+			// Prefix of cached revisions: replayed synchronously.
+			end := i
+			for end < len(posts) && cache[end] != nil {
+				end++
+			}
+			if err := s.applyRange(ctx, tx, gen, posts, cache, i, end, 0); err != nil {
+				return err
+			}
+			i = end
+			continue
+		}
+		m := jobs.Meta{Msg: posts[i].Msg, Rev: posts[i].Rev, Day: posts[i].Day, Position: int64(i + 1)}
+		if notify != 0 && m.Msg == notify {
+			m.Notify = true
+		}
+		j := i + 1
+		for j < len(posts) && cache[j] != nil {
+			j++
+		}
+		// Every queued job carries the refs of its following contiguous
+		// cached tail; the tail that reaches the end of the chronicle ends
+		// with the ref that publishes the snapshot.
+		if j > i+1 {
+			m.Refs = make([]jobs.Ref, 0, j-i-1)
+			for k := i + 1; k < j; k++ {
+				m.Refs = append(m.Refs, jobs.Ref{Msg: posts[k].Msg, Rev: posts[k].Rev, Day: posts[k].Day, Target: k == len(posts)-1})
+			}
+			if j == len(posts) {
+				// The tail reaches the end: the last ref publishes, so the job
+				// must know the head to pass it down.
+				m.Target = head
+			}
+		} else if j == len(posts) {
+			m.Target = head
+		}
+		if err := s.scheduleExtract(ctx, tx, gen, m); err != nil {
+			return err
+		}
+		queued = true
+		i = j
+	}
+	if !queued {
+		final, err := s.Repo.ProjectionState(ctx, tx, gen, int64(len(posts)))
+		if err != nil {
+			return err
+		}
+		var state Projection
+		if err := json.Unmarshal(final, &state); err != nil {
+			return err
+		}
+		return s.publishSnapshot(ctx, tx, head, state)
+	}
+	return nil
+}
+
+// cachedExtraction loads the newest stored parse of one revision and converts
+// it to the wire shape used by the replay: shared by the initial cache build
+// and by the tail replay inside Apply. A missing parse reports ErrNoRows.
+func (s *Service) cachedExtraction(ctx context.Context, tx pgx.Tx, msg, rev int64) (*pb.Extraction, error) {
+	raw, unresolved, err := s.Repo.LatestEffectSetAny(ctx, tx, msg, rev)
+	if err != nil {
+		return nil, err
+	}
+	var effects []domain.Effect
+	if err = json.Unmarshal(raw, &effects); err != nil {
+		return nil, err
+	}
+	var unres []string
+	if err = json.Unmarshal(unresolved, &unres); err != nil {
+		return nil, err
+	}
+	if unres == nil {
+		// A null unresolved column must marshal back as a real array, never
+		// as null: the extract schema rejects null.
+		unres = []string{}
+	}
+	x := pb.Extraction{Unresolved: unres}
+	for _, e := range effects {
+		x.Effects = append(x.Effects, &pb.Effect{Subject: e.Subject, Key: e.Key, Value: e.Value, Op: e.Op, At: e.At, Quote: e.Quote})
+	}
+	return &x, nil
+}
+
+// applyRange folds posts[from:to] through the ordinary Apply path from their
+// cached extractions. No job, no reactions: the returned hook is dropped.
+func (s *Service) applyRange(ctx context.Context, tx pgx.Tx, gen int64, posts []postgres.PostRef, cache []*pb.Extraction, from, to int, target int64) error {
+	for i := from; i < to; i++ {
+		m := jobs.Meta{Msg: posts[i].Msg, Rev: posts[i].Rev, Day: posts[i].Day, Position: int64(i + 1)}
+		if target > 0 && i == to-1 {
+			m.Target = target
+		}
+		if _, err := s.Apply(ctx, tx, &jobs.Run{Generation: gen, Meta: m},
+			&pb.PublicResult{Result: &pb.PublicResult_Extraction{Extraction: cache[i]}}); err != nil {
+			return fmt.Errorf("replay E%d.%d: %w", posts[i].Msg, posts[i].Rev, err)
+		}
+	}
+	return nil
 }
 
 // rebuildFrom replays every active post into a fresh generation. notify is
@@ -312,6 +515,10 @@ func (s *Service) preparePost(ctx context.Context, tx pgx.Tx, r *jobs.Run, p *pb
 
 func extraction(v *pb.Extraction) domain.Extraction {
 	x := domain.Extraction{Effects: []domain.Effect{}, Unresolved: append([]string{}, v.Unresolved...)}
+	if x.Unresolved == nil {
+		// A nil slice marshals as null, which the extract schema rejects.
+		x.Unresolved = []string{}
+	}
 	for _, e := range v.Effects {
 		x.Effects = append(x.Effects, domain.Effect{Subject: e.Subject, Key: e.Key, Value: e.Value, Op: e.Op, At: e.At, Quote: e.Quote})
 	}
@@ -417,9 +624,27 @@ func (s *Service) Apply(ctx context.Context, tx pgx.Tx, r *jobs.Run, v *pb.Publi
 	if err := s.Repo.SaveProjection(ctx, tx, stateOut, m.Position, r.Generation); err != nil {
 		return nil, err
 	}
-	if m.Target > 0 {
+	if m.Target > 0 && len(m.Refs) == 0 {
 		if err = s.publishSnapshot(ctx, tx, m.Target, state); err != nil {
 			return nil, err
+		}
+	}
+	// The cached tail attached to this job is replayed in the same
+	// transaction through the ordinary Apply path: no model call, no
+	// reactions, and only the last ref of the batch carries Target and
+	// publishes the snapshot.
+	for i, rf := range m.Refs {
+		x, err := s.cachedExtraction(ctx, tx, rf.Msg, rf.Rev)
+		if err != nil {
+			return nil, fmt.Errorf("load ref E%d.%d: %w", rf.Msg, rf.Rev, err)
+		}
+		rm := jobs.Meta{Msg: rf.Msg, Rev: rf.Rev, Day: rf.Day, Position: m.Position + int64(i) + 1}
+		if rf.Target && m.Target > 0 {
+			rm.Target = m.Target
+		}
+		if _, err := s.Apply(ctx, tx, &jobs.Run{Generation: r.Generation, Meta: rm},
+			&pb.PublicResult{Result: &pb.PublicResult_Extraction{Extraction: x}}); err != nil {
+			return nil, fmt.Errorf("replay ref E%d.%d: %w", rf.Msg, rf.Rev, err)
 		}
 	}
 	return func() {

@@ -74,13 +74,14 @@ type RevisionState struct {
 	Edited    *time.Time
 	UpdateID  int64
 	Voided    bool
+	Dated     bool
 }
 
 func (r *Repo) LastRevisionState(ctx context.Context, tx pgx.Tx, msg int64) (RevisionState, error) {
 	var s RevisionState
-	err := tx.QueryRow(ctx, `select rev,body,posted_at,edited_at,game_day::text,update_id,voided
+	err := tx.QueryRow(ctx, `select rev,body,posted_at,edited_at,game_day::text,update_id,voided,dated
 		from pub_revision where game_id=1 and msg_id=$1 order by rev desc limit 1`, msg).
-		Scan(&s.Rev, &s.Body, &s.Sent, &s.Edited, &s.Day, &s.UpdateID, &s.Voided)
+		Scan(&s.Rev, &s.Body, &s.Sent, &s.Edited, &s.Day, &s.UpdateID, &s.Voided, &s.Dated)
 	return s, err
 }
 
@@ -96,16 +97,35 @@ func (r *Repo) HasLaterPost(ctx context.Context, tx pgx.Tx, day string, sent tim
 }
 
 func (r *Repo) InsertRevision(ctx context.Context, tx pgx.Tx, msg, rev, seq int64, sent time.Time, edited *time.Time, day string, author int64, origin, body string, voided bool, country string, updateID int64) error {
-	return r.InsertRevisionTagged(ctx, tx, msg, rev, seq, sent, edited, day, author, origin, body, voided, country, updateID, "")
+	return r.InsertRevisionTagged(ctx, tx, msg, rev, seq, sent, edited, day, author, origin, body, voided, country, updateID, "", false)
 }
 
 // InsertRevisionTagged also stores the historical sender tag as it was known
 // at the moment of the event; legacy callers keep the plain signature.
-func (r *Repo) InsertRevisionTagged(ctx context.Context, tx pgx.Tx, msg, rev, seq int64, sent time.Time, edited *time.Time, day string, author int64, origin, body string, voided bool, country string, updateID int64, tag string) error {
-	_, err := tx.Exec(ctx, `insert into pub_revision(game_id,msg_id,rev,seq,posted_at,edited_at,game_day,author_id,origin,body,voided,country,update_id,sender_tag)
-		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,nullif($11,''),$12,$13)`,
-		msg, rev, seq, sent, edited, day, author, origin, body, voided, country, updateID, tag)
+// dated marks a revision whose ISO day was recognised from the post itself.
+func (r *Repo) InsertRevisionTagged(ctx context.Context, tx pgx.Tx, msg, rev, seq int64, sent time.Time, edited *time.Time, day string, author int64, origin, body string, voided bool, country string, updateID int64, tag string, dated bool) error {
+	_, err := tx.Exec(ctx, `insert into pub_revision(game_id,msg_id,rev,seq,posted_at,edited_at,game_day,author_id,origin,body,voided,country,update_id,sender_tag,dated)
+		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,nullif($11,''),$12,$13,$14)`,
+		msg, rev, seq, sent, edited, day, author, origin, body, voided, country, updateID, tag, dated)
 	return err
+}
+
+// RecomputeGameDay derives the calendar from the posts: the latest revision
+// per message is picked first (distinct on), and both the dated and the voided
+// filters apply to that pick, so a voided post never resurrects an older
+// dated revision of the same message. When no dated active revision exists
+// yet the previous — manual — calendar is kept, so an empty end of history is
+// safe and the first dated post replaces the manual date once and only once.
+func (r *Repo) RecomputeGameDay(ctx context.Context, tx pgx.Tx) (string, error) {
+	var day string
+	err := tx.QueryRow(ctx, `update game set game_day=coalesce((
+			select max(game_day) from (
+				select distinct on(msg_id) msg_id, game_day, dated, voided from pub_revision
+				where game_id=1
+				order by msg_id, rev desc) d
+			where dated and not voided), game_day)
+		where id=1 returning game_day::text`).Scan(&day)
+	return day, err
 }
 
 func (r *Repo) ActivePostCount(ctx context.Context, tx pgx.Tx) (int64, error) {
