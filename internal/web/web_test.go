@@ -334,6 +334,10 @@ func (p *stubProvider) KnowledgeDeleteFact(_ context.Context, req KnowledgeChang
 	return map[string]bool{"ok": true}, nil
 }
 
+func (p *stubProvider) KnowledgeReextract(_ context.Context, req KnowledgeReextractRequest) (any, error) {
+	return map[string]any{"ok": true, "queued": 0, "country": req.Country}, nil
+}
+
 func (p *stubProvider) SetNPCList(_ context.Context, list string) (any, error) {
 	return map[string]int{"count": 2}, nil
 }

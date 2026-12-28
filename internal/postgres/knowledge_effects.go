@@ -76,6 +76,47 @@ func (r *Repo) LatestEffects(ctx context.Context, tx pgx.Tx, msg, rev int64) (ef
 	return effects, unresolved, generation, day, err
 }
 
+// UnextractedPosts lists the active posts (latest non-voided revision) whose
+// CURRENT-generation extract left them completely unsolved: no effects at all
+// and at least one unresolved quote, without any manual correction. Media
+// placeholders can never extract and stay out. The country matches the author
+// binding or any post_country row, exactly like the KnowledgeEffects list.
+func (r *Repo) UnextractedPosts(ctx context.Context, tx pgx.Tx, country string) ([]PostRef, error) {
+	rows, err := tx.Query(ctx, `select distinct on (p.msg_id) p.msg_id,p.rev,'' from (
+		select distinct on (msg_id) msg_id,rev,body,country,voided
+		from pub_revision where game_id=1 order by msg_id,rev desc) p
+		join effect_set e on e.game_id=1 and e.msg_id=p.msg_id and e.rev=p.rev
+			and e.generation=(select generation from game where id=1)
+		where not p.voided
+			and jsonb_array_length(coalesce(nullif(e.effects,'null'::jsonb),'[]'::jsonb))=0
+			and jsonb_array_length(coalesce(nullif(e.unresolved,'null'::jsonb),'[]'::jsonb))>0
+			and p.body not like '[media]%'
+			and not exists (select 1 from correction c where c.msg_id=p.msg_id and c.rev=p.rev)
+			and ($1='' or coalesce(p.country,'')=$1
+				or exists (select 1 from post_country pc where pc.game_id=1 and pc.msg_id=p.msg_id and pc.rev=p.rev and pc.code=$1))
+		order by p.msg_id`, country)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (PostRef, error) {
+		var p PostRef
+		err := row.Scan(&p.Msg, &p.Rev, &p.Day)
+		return p, err
+	})
+}
+
+// LatestEffectSetAny returns the stored extraction of one revision from the
+// newest generation that has one, regardless of the current game generation:
+// the replay of a rebuild must read the result the projection actually used,
+// even after the generation counter moved.
+func (r *Repo) LatestEffectSetAny(ctx context.Context, tx pgx.Tx, msg, rev int64) (effects, unresolved []byte, err error) {
+	err = tx.QueryRow(ctx, `select coalesce(nullif(e.effects,'null'::jsonb),'[]'::jsonb),
+			coalesce(nullif(e.unresolved,'null'::jsonb),'[]'::jsonb)
+		from effect_set e where e.game_id=1 and e.msg_id=$1 and e.rev=$2
+		order by e.generation desc limit 1`, msg, rev).Scan(&effects, &unresolved)
+	return
+}
+
 // GameGeneration returns the current generation of game 1: the optimistic
 // version token for web corrections. Read-only; the correction path locks
 // the game row through InTx before calling this.

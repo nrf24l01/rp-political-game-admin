@@ -58,6 +58,7 @@ type Provider interface {
 	KnowledgeEffects(ctx context.Context, f KnowledgeFilter) (any, error)
 	KnowledgeFix(ctx context.Context, req KnowledgeChange) (any, error)
 	KnowledgeDeleteFact(ctx context.Context, req KnowledgeChange) (any, error)
+	KnowledgeReextract(ctx context.Context, req KnowledgeReextractRequest) (any, error)
 }
 
 // Hosted is the audit attribution: every mutating provider call carries the
@@ -141,6 +142,7 @@ func New(opt Options) *Server {
 	mux.HandleFunc("GET /api/knowledge-effects", auth(s.knowledgeEffects))
 	mux.HandleFunc("POST /api/knowledge-effects/fix", auth(s.knowledgeChange("fix")))
 	mux.HandleFunc("POST /api/knowledge-effects/delete", auth(s.knowledgeChange("delete")))
+	mux.HandleFunc("POST /api/knowledge-effects/reextract", auth(s.knowledgeReextract))
 	mux.HandleFunc("GET /api/llmcalls", auth(s.llmCalls))
 	mux.HandleFunc("GET /api/llmcalls/{id}", auth(s.llmCall))
 	mux.HandleFunc("GET /api/stream", auth(s.stream))

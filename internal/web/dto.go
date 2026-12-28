@@ -28,6 +28,14 @@ type RetryExtractRequest struct {
 	Rev   int   `json:"rev"`
 }
 
+// KnowledgeReextractRequest names one country whose completely unsolved
+// extracts the host wants to re-run after a model fix. Version is the
+// optimistic token: the current game generation as seen by the host.
+type KnowledgeReextractRequest struct {
+	Version int64  `json:"version"`
+	Country string `json:"country"`
+}
+
 // Player is one author seen in public posts, with the historical tag known at
 // their latest message and the current binding state.
 type Player struct {

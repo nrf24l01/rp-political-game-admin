@@ -651,6 +651,36 @@ func (s *Server) knowledgeChange(kind string) http.HandlerFunc {
 	}
 }
 
+// knowledgeReextract re-queues the completely unsolved extracts of one
+// country after a model fix: session, CSRF and the optimistic version
+// protect an explicit host action that starts a new generation.
+func (s *Server) knowledgeReextract(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.current(w, r)
+	if !ok {
+		s.fail(w, http.StatusUnauthorized, "требуется вход")
+		return
+	}
+	if !csrfOK(r, sess) {
+		s.fail(w, http.StatusForbidden, "csrf")
+		return
+	}
+	var req KnowledgeReextractRequest
+	if r.Body != nil {
+		lim := &ioLimited{r: r, left: 1 << 20}
+		if json.NewDecoder(lim).Decode(&req) != nil {
+			s.fail(w, http.StatusBadRequest, "неверный JSON")
+			return
+		}
+	}
+	r = withHostReq(r, sess)
+	out, err := s.opt.Provider.KnowledgeReextract(r.Context(), req)
+	if err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
 // llmCalls serves the journal list. Only authorized hosts: bodies may contain
 // private game material.
 func (s *Server) llmCalls(w http.ResponseWriter, r *http.Request) {
