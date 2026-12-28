@@ -3,6 +3,7 @@
 package game
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -209,6 +210,14 @@ func TestGroupRegistrationViaReg(t *testing.T) {
 	}
 	testkit.Must(t, g.Init(t.Context()))
 	g.SetMessenger(&fakeMessenger{})
+	// Test date resolver: the signature date is the current calendar day.
+	g.dateProbe = func(ctx context.Context, text string) (string, error) {
+		var day string
+		if err := p.QueryRow(ctx, `select game_day::text from game where id=1`).Scan(&day); err != nil {
+			return "", err
+		}
+		return day, nil
+	}
 	ctx := t.Context()
 	// Before /reg group posts are ignored.
 	testkit.Must(t, g.Handle(ctx, telegram.Update{ID: 1, Message: telegram.Message{ID: 2, Chat: -555, Thread: 10, User: 101, Text: "Ранний пост", Sent: time.Now()}}))

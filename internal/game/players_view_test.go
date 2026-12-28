@@ -25,6 +25,11 @@ func TestPlayersViewWithAndWithoutTag(t *testing.T) {
 	testkit.Must(t, err)
 	testkit.Must(t, g.Init(ctx))
 	g.SetMessenger(&fakeMessenger{})
+	// The events posts must be recorded: the fixture resolver recognizes
+	// the fixed signature date without a model call.
+	g.dateProbe = func(ctx context.Context, text string) (string, error) {
+		return "1936-06-01", nil
+	}
 
 	// Register the group with the Events topic like a real install.
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {

@@ -85,6 +85,22 @@ func (r *Repo) LastRevisionState(ctx context.Context, tx pgx.Tx, msg int64) (Rev
 	return s, err
 }
 
+// ClaimEventDate applies one probe verdict under the durable watermark
+// (chat, msg, update). It returns false when the attempt is outdated: a
+// newer update of the same message has already been applied, so a late
+// answer — including one from a previously rejected edit — must not win.
+// An empty day records a rejected attempt and never moves the calendar.
+func (r *Repo) ClaimEventDate(ctx context.Context, tx pgx.Tx, chat, msg, update int64, day string) (bool, error) {
+	tag, err := tx.Exec(ctx, `insert into event_watermark(chat_id,msg_id,update_id,day)
+		values($1,$2,$3,nullif($4,'')::date)
+		on conflict (chat_id,msg_id) do update set update_id=excluded.update_id, day=excluded.day
+		where excluded.update_id > event_watermark.update_id`, chat, msg, update, day)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 func (r *Repo) AdvanceHeadDay(ctx context.Context, tx pgx.Tx) (head, generation int64, today string, err error) {
 	err = tx.QueryRow(ctx, `update game set head=head+1 where id=1 returning head,generation,game_day::text`).Scan(&head, &generation, &today)
 	return

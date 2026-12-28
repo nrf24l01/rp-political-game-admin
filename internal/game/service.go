@@ -3,6 +3,7 @@ package game
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -44,6 +45,9 @@ type Game struct {
 	secrets   *secrets.Service
 	admin     *administration.Service
 	hmacKey   [32]byte
+	// dateProbe resolves the signature date of one events post over the
+	// event-date subject. Real NATS in New; tests inject a stub.
+	dateProbe func(ctx context.Context, text string) (string, error)
 	// admins is the resolved trusted-host list: the primary owner first,
 	// then telegram.admin_user_ids. It is captured at startup; a host removed
 	// from config loses all rights on the next restart.
@@ -69,6 +73,22 @@ func New(p *pgxpool.Pool, b *bus.Bus, c Config) (*Game, error) {
 		return nil, fmt.Errorf("hmac_seed: %w", err)
 	}
 	g.hmacKey = key
+	// The real probe asks the engine over the event-date subject. It runs
+	// only outside the game-locked transaction (Handle probes before it).
+	if b != nil {
+		g.dateProbe = func(ctx context.Context, text string) (string, error) {
+			var reply bus.EventDateReply
+			if err := b.RequestJSON(ctx, bus.EventDateSubject, bus.EventDateRequest{Text: text}, &reply, time.Minute); err != nil {
+				return "", err
+			}
+			if !reply.OK {
+				// A provider or model failure is a retryable error, never an
+				// absence of a date; the fixed reply code travels alone.
+				return "", errors.New(reply.Error)
+			}
+			return reply.Day, nil
+		}
+	}
 	js, err := jobs.New(jobs.Deps{
 		Repo: g.repo, Bus: b, Now: func() time.Time { return g.Now() }, Key: key,
 		Prepare: g.prepare, Apply: g.apply, Read: g.tool, Reserve: g.reserve,

@@ -25,6 +25,9 @@ func bindWarFixture(t *testing.T) (*Game, *fakeMessenger, context.Context) {
 	testkit.Must(t, g.Init(ctx))
 	fm := &fakeMessenger{}
 	g.SetMessenger(fm)
+	// Test date resolver: every events post carries a fixed signature date
+	// so the real Handle path accepts it without the engine.
+	g.dateProbe = func(ctx context.Context, text string) (string, error) { return "1936-06-02", nil }
 
 	// The host DM exists before the bind: /start.
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 1, Message: client.Message{ID: 1, Chat: 900, User: 900, Private: true, Text: "/start", Sent: time.Now()}}))
@@ -306,6 +309,7 @@ func TestBindWarSideResolution(t *testing.T) {
 	testkit.Must(t, g.Init(ctx))
 	fm := &fakeMessenger{}
 	g.SetMessenger(fm)
+	g.dateProbe = func(ctx context.Context, text string) (string, error) { return "1936-06-02", nil }
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 1, Message: client.Message{ID: 1, Chat: 900, User: 900, Private: true, Text: "/start", Sent: time.Now()}}))
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 2, Message: client.Message{ID: 2, Chat: -100, Thread: 10, User: 900, Text: "/bind_events", Sent: time.Now()}}))
 	// One assigned player (Китай), one with only a historical tag.

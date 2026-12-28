@@ -23,6 +23,12 @@ func TestHandleTagCountryLifecycle(t *testing.T) {
 	testkit.Must(t, err)
 	testkit.Must(t, g.Init(ctx))
 	g.SetMessenger(&fakeMessenger{})
+	// The events posts must be recorded: without a resolver every post is
+	// rejected as unverified. The fixture resolver recognizes the fixed
+	// signature date without a model call.
+	g.dateProbe = func(ctx context.Context, text string) (string, error) {
+		return "1936-06-01", nil
+	}
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
 		return g.repo.SetAdminDM(ctx, tx, 900)
 	}))

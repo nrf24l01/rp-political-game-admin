@@ -27,6 +27,22 @@ func (r *Repo) State(ctx context.Context, tx pgx.Tx) (State, error) {
 	return s, err
 }
 
+// PeekEventsPost reports, without a lock and without writing, whether one
+// group message is a public post of the events topic, is not a battle input,
+// and whether the update has already been processed. It gates the date probe
+// only: the probe itself must run outside the game-locked transaction, so
+// private, foreign, service, command, battle and known-duplicate texts are
+// filtered before anything leaves the process.
+func (r *Repo) PeekEventsPost(ctx context.Context, botID, chat, thread, update int64) (candidate, seen bool, err error) {
+	err = r.pool.QueryRow(ctx, `select
+			events_thread <> 0 and $2=tg_chat and $3=events_thread
+			and not exists(select 1 from battle where game_id=1 and thread_id=$3),
+			exists(select 1 from tg_seen where bot_id=$1 and update_id=$4)
+			from game where id=1`,
+		botID, chat, thread, update).Scan(&candidate, &seen)
+	return candidate, seen, err
+}
+
 // Day returns only the game calendar day.
 func (r *Repo) Day(ctx context.Context, tx pgx.Tx) (string, error) {
 	var day string
@@ -77,13 +93,6 @@ func (r *Repo) SetScheduleEnabled(ctx context.Context, tx pgx.Tx, enabled bool) 
 	}
 	_, err := tx.Exec(ctx, `update game set enabled_at=null,config_revision=config_revision+1 where id=1`)
 	return err
-}
-
-// SetDay updates the calendar day and returns the new head revision.
-func (r *Repo) SetDay(ctx context.Context, tx pgx.Tx, day string) (int64, error) {
-	var head int64
-	err := tx.QueryRow(ctx, `update game set game_day=$1,head=head+1,config_revision=config_revision+1 where id=1 returning head`, day).Scan(&head)
-	return head, err
 }
 
 // AdvanceHead is used by history corrections.

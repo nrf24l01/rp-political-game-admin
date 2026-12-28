@@ -38,6 +38,10 @@ func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 		imp, impErr = g.readImport()
 	}
 	var outs, edits []telegram.Out
+	// The date probe runs before the game lock: a model call never happens
+	// inside the game-locked transaction. Only a candidate events post leaves
+	// the process; the verdict is applied under the transaction below.
+	probe := g.probeEventDate(ctx, u)
 	duplicate := false
 	err := g.transaction(ctx, func(tx pgx.Tx) error {
 		outs = nil
@@ -50,7 +54,7 @@ func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 			duplicate = true
 			return nil
 		}
-		if err := g.route(ctx, tx, u, imp, impErr, &outs, &edits); err != nil {
+		if err := g.route(ctx, tx, u, probe, imp, impErr, &outs, &edits); err != nil {
 			return err
 		}
 		items := make([]postgres.Intent, 0, len(outs)+len(edits))
@@ -89,7 +93,57 @@ func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 	return nil
 }
 
-func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, imp *importFile, impErr error, outs, edits *[]telegram.Out) error {
+// eventDateProbe carries the verdict of the date probe of one candidate
+// events post. Probed is false when the message never reaches the events
+// branch or when no resolver is installed.
+type eventDateProbe struct {
+	Probed bool
+	Day    string
+	Err    error
+}
+
+// eventDateMissingReply is the exact fixed answer to a post without a usable
+// signature date. The post is never edited and never reacted to.
+const eventDateMissingReply = "сообщение не обработано, нет времени"
+
+// eventDateProviderReply asks for a repeat by edit. Telegram rejects an edit
+// that does not change the text, so the request names a real change. The
+// message is never edited by the bot itself.
+const eventDateProviderReply = "Не удалось определить дату публикации: сервис временно недоступен. Повторите попытку позже, отредактировав сообщение (текст должен фактически измениться)."
+
+// probeEventDate resolves the signature date of one candidate events post
+// before the game-locked transaction: a model call never runs inside it. Only
+// a public group post of the events topic may leave the process — private,
+// foreign, service, command, battle and known-duplicate texts are filtered by
+// a read-only check first. Request/reply is synchronous per update, so an
+// answer to an already corrected post, including a previously rejected edit,
+// cannot arrive after the newer attempt.
+func (g *Game) probeEventDate(ctx context.Context, u telegram.Update) eventDateProbe {
+	m := u.Message
+	if g.dateProbe == nil || u.CallbackID != "" || m.Bot || m.Private || m.Service ||
+		strings.HasPrefix(strings.TrimSpace(m.Text), "/") {
+		return eventDateProbe{}
+	}
+	candidate, seen, err := g.repo.PeekEventsPost(ctx, g.Config.BotID, m.Chat, m.Thread, u.ID)
+	if err != nil {
+		// The post cannot be classified: treat it as a retryable failure in
+		// the events branch and never as a successful save.
+		return eventDateProbe{Probed: true, Err: err}
+	}
+	if seen || !candidate {
+		return eventDateProbe{}
+	}
+	day, perr := g.dateProbe(ctx, m.Text)
+	return eventDateProbe{Probed: true, Day: day, Err: perr}
+}
+
+// validEventDay re-checks the calendar form of a recognized date.
+func validEventDay(day string) bool {
+	d, err := time.Parse("2006-01-02", day)
+	return err == nil && d.Format("2006-01-02") == day
+}
+
+func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, probe eventDateProbe, imp *importFile, impErr error, outs, edits *[]telegram.Out) error {
 	m := u.Message
 	if u.CallbackID != "" {
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "callback", "callback", "callback")
@@ -210,6 +264,41 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, imp *imp
 		}
 	}
 	if m.Thread == events && events != 0 {
+		// The probe verdict decides the fate of the post. A post that was
+		// never probed is never recorded: an events post without a verified
+		// date has no place in the chronicle.
+		if !probe.Probed {
+			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "events", "", "date_unverified")
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Reply: m.ID, Text: eventDateMissingReply})
+			return nil
+		}
+		if probe.Err != nil {
+			// A provider failure is a retryable processing error, not the
+			// absence of a date. Telegram rejects an edit without changes, so
+			// the repeat request names a real change of the text.
+			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "events", "", "date_provider")
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Reply: m.ID, Text: eventDateProviderReply})
+			return nil
+		}
+		// Durable watermark (chat, msg): the claim runs before the verdict.
+		// A newer rejected edit also supersedes an older valid one: an
+		// answer of an outdated attempt — a redelivery, a retry or an
+		// edit Telegram has since superseded, including a previously
+		// rejected one — is never applied on top of a newer update.
+		fresh, err := g.repo.ClaimEventDate(ctx, tx, m.Chat, m.ID, u.ID, probe.Day)
+		if err != nil {
+			return err
+		}
+		if !fresh {
+			// A stale claim leaves the chronicle untouched.
+			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "events", "", "stale_attempt_ignored")
+			return nil
+		}
+		if !validEventDay(probe.Day) {
+			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "events", "", "date_missing")
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Reply: m.ID, Text: eventDateMissingReply})
+			return nil
+		}
 		origin := "player"
 		if g.IsAdmin(m.User) {
 			origin = "admin"
@@ -227,7 +316,7 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, imp *imp
 			}
 		}
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "events", "", "public_post")
-		return g.appendPost(ctx, tx, Post{ID: m.ID, User: m.User, Update: u.ID, Body: m.Text, Origin: origin, Country: postCountry, Sent: m.Sent, Edited: m.Edited, SenderTag: m.Tag})
+		return g.appendPost(ctx, tx, Post{ID: m.ID, User: m.User, Update: u.ID, Body: m.Text, Origin: origin, Country: postCountry, Sent: m.Sent, Edited: m.Edited, SenderTag: m.Tag, Day: probe.Day, Dated: probe.Probed})
 	}
 	if m.Thread <= 0 {
 		return nil
@@ -826,20 +915,6 @@ func (g *Game) private(ctx context.Context, tx pgx.Tx, m telegram.Message, imp *
 			return nil
 		}
 		return g.importCmd(ctx, tx, cmd, m.Chat, m.User, imp, impErr, outs)
-	case "/date":
-		if !isAdmin || len(fields) < 2 {
-			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("forbidden")})
-			return nil
-		}
-		if _, err := time.Parse("2006-01-02", fields[1]); err != nil {
-			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
-			return nil
-		}
-		if err := g.setGameDay(ctx, tx, fields[1]); err != nil {
-			return err
-		}
-		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("date_set", menus.Data{"Day": fields[1]})})
-		return nil
 	case "/assign":
 		if !isAdmin || len(fields) < 3 {
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("forbidden")})

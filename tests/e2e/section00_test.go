@@ -257,6 +257,13 @@ func TestSection00(t *testing.T) {
 		g, err := game.New(db, gb, cfg)
 		testkit.Must(t, err)
 		testkit.Must(t, g.Init(run))
+		// The stub engine answers the event-date subject: the signature date
+		// is the current calendar day, so dated posts keep flowing. The
+		// subscription lives with the connection, no per-run unsubscribe.
+		_, err = eb.NC.Subscribe(bus.EventDateSubject, func(m *nats.Msg) {
+			_ = m.Respond([]byte(`{"ok":true,"day":"1936-06-02"}`))
+		})
+		testkit.Must(t, err)
 		g.SetMessenger(telegram.New(botSrv.URL, "42:test"))
 		go func() { _ = g.Serve(run) }()
 		go func() { _ = engine.Run(run, eb, (&engine.Service{Model: model, Bus: eb}).Workflow) }()

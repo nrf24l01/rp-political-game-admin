@@ -56,6 +56,15 @@ func setup(t *testing.T) (*Game, *bus.Bus) {
 	_, err = p.Exec(t.Context(), `update game set tg_chat=-100, events_thread=10, admin_dm=900 where id=1`)
 	testkit.Must(t, err)
 	g.SetMessenger(&fakeMessenger{})
+	// Test date resolver: the signature date is the current calendar day, so
+	// posts keep flowing without the engine model.
+	g.dateProbe = func(ctx context.Context, text string) (string, error) {
+		var day string
+		if err := p.QueryRow(ctx, `select game_day::text from game where id=1`).Scan(&day); err != nil {
+			return "", err
+		}
+		return day, nil
+	}
 	return g, b
 }
 

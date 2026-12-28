@@ -109,7 +109,7 @@ func (g *Game) mainMenu(ctx context.Context, tx pgx.Tx, user, chat, edit int64) 
 	return g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("menu_main"), [][]uiButton{
 		{btn("btn_state_short", "menu:state"), btn("btn_battles_short", "menu:battles"), btn("btn_secrets_short", "menu:secrets")},
 		{btn("btn_schedule_short", "menu:schedule"), btn("btn_players", "menu:players"), btn("btn_import", "menu:import")},
-		{btn("btn_set_date", "flow:date"), btn("btn_ask", "flow:ask"), btn("btn_help", "menu:help")},
+		{btn("btn_ask", "flow:ask"), btn("btn_help", "menu:help")},
 	})
 }
 
@@ -195,7 +195,6 @@ func (g *Game) menuSection(ctx context.Context, tx pgx.Tx, user, chat, edit int6
 		ms, _ := g.repo.MenuState(ctx, tx)
 		text := menus.Text("menu_state", menus.Data{"Day": ms.Day, "Head": ms.Head, "Ready": ms.Ready, "Errors": ms.FailedJobs})
 		btnRows := [][]uiButton{
-			{{text: "−1 день", command: "date:shift:-1"}, {text: "+1 день", command: "date:shift:1"}, btn("btn_set_date", "flow:date")},
 			{btn("btn_import_check", "import:preview"), btn("btn_import_commit", "import:commit")},
 			back[0],
 		}
@@ -555,18 +554,6 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 				[][]uiButton{{btn("btn_resolve", fmt.Sprintf("battle:%d:resolve", row.No))}})}, nil
 		}
 		return nil, ErrInvalid
-	case "date":
-		if parts[1] == "shift" {
-			delta, _ := strconv.Atoi(parts[2])
-			day, _ := g.repo.Day(ctx, tx)
-			t, _ := time.Parse("2006-01-02", day)
-			day = t.AddDate(0, 0, delta).Format("2006-01-02")
-			if err := g.setGameDay(ctx, tx, day); err != nil {
-				return nil, err
-			}
-			out := g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("date_set_ok", menus.Data{"Day": day}), [][]uiButton{{btn("btn_back", "menu:state")}})
-			return []telegram.Out{out}, nil
-		}
 	case "battle":
 		no, _ := strconv.ParseInt(parts[1], 10, 64)
 		action := ""
@@ -716,17 +703,6 @@ func (g *Game) handlePrivateText(ctx context.Context, tx pgx.Tx, m telegram.Mess
 			return err
 		}
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("player_ask_queued")})
-	case "date":
-		day := strings.TrimSpace(m.Text)
-		if _, err := time.Parse("2006-01-02", day); err != nil {
-			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("date_prompt")})
-			return nil
-		}
-		if err := g.setGameDay(ctx, tx, day); err != nil {
-			return err
-		}
-		g.clearUI(ctx, tx, m.User)
-		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("date_set_ok", menus.Data{"Day": day})}, g.mainMenu(ctx, tx, m.User, m.Chat, 0))
 	case "secret":
 		if st.Step == "until_custom" {
 			until := strings.TrimSpace(m.Text)
@@ -795,8 +771,4 @@ func (g *Game) saveSecret(ctx context.Context, tx pgx.Tx, admin int64, countries
 
 func (g *Game) saveNote(ctx context.Context, tx pgx.Tx, admin int64, no int64, body string) (int, error) {
 	return g.secrets.CreateNote(ctx, tx, admin, no, body)
-}
-
-func (g *Game) setGameDay(ctx context.Context, tx pgx.Tx, day string) error {
-	return g.admin.SetDay(ctx, tx, day, g.rebuild)
 }

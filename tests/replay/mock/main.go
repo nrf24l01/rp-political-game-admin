@@ -7,10 +7,12 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -150,6 +152,20 @@ func main() {
 		content := `{"effects":[],"unresolved":[]}`
 		stage := "extract"
 		switch {
+		case !strings.HasPrefix(strings.TrimSpace(user), "{"):
+			// The event-date probe sends the raw post tail, not JSON. The
+			// mock scans only the finishing line for a date signature, the
+			// same rule the engine verifies afterwards: a date inside the
+			// narrative is not a signature.
+			stage = "event_date"
+			date, quote := replaySignatureDate(user)
+			if date == "" {
+				content = `{"date":null,"quote":""}`
+			} else {
+				if raw, err := json.Marshal(map[string]string{"date": date, "quote": quote}); err == nil {
+					content = string(raw)
+				}
+			}
 		case strings.Contains(user, `"candidate"`):
 			// The review stage input carries "candidate"; the review schema
 			// requires an issues list.
@@ -364,4 +380,33 @@ func envOr(name, def string) string {
 		return v
 	}
 	return def
+}
+
+// replaySignatureDate scans the finishing line of one post tail for a date
+// signature and returns it in the YYYY-MM-DD form with that line verbatim.
+// Supported forms: 13.01.1936, 1936-01-13, 13 января 1936. An empty result
+// means no usable signature.
+func replaySignatureDate(tail string) (string, string) {
+	lines := strings.Split(strings.TrimRight(tail, " \t\n\r"), "\n")
+	last := strings.TrimSpace(lines[len(lines)-1])
+	if last == "" {
+		return "", ""
+	}
+	months := map[string]string{
+		"января": "01", "февраля": "02", "марта": "03", "апреля": "04",
+		"мая": "05", "июня": "06", "июля": "07", "августа": "08",
+		"сентября": "09", "октября": "10", "ноября": "11", "декабря": "12",
+	}
+	if m := regexp.MustCompile(`(\d{4})-(\d{2})-(\d{2})`).FindStringSubmatch(last); m != nil {
+		return fmt.Sprintf("%s-%s-%s", m[1], m[2], m[3]), last
+	}
+	if m := regexp.MustCompile(`(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{4})`).FindStringSubmatch(last); m != nil {
+		return fmt.Sprintf("%s-%02s-%02s", m[3], m[2], m[1]), last
+	}
+	if m := regexp.MustCompile(`(\d{1,2})\s+([а-яё]+)\s+(\d{4})`).FindStringSubmatch(strings.ToLower(last)); m != nil {
+		if mon, ok := months[m[2]]; ok {
+			return fmt.Sprintf("%s-%s-%02s", m[3], mon, m[1]), last
+		}
+	}
+	return "", ""
 }

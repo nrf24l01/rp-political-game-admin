@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -19,10 +20,14 @@ type state struct {
 	served   map[int64]bool
 	sent     []string
 	llmCalls int
-	badAuth  int
-	badPath  int
-	msgID    int64
-	llmUp    bool
+	// eventDateCalls counts the raw-text event-date probes: they are
+	// distinguishable from every JSON stage because the post tail is sent
+	// verbatim, not as a JSON object.
+	eventDateCalls int
+	badAuth        int
+	badPath        int
+	msgID          int64
+	llmUp          bool
 }
 
 func main() {
@@ -50,7 +55,7 @@ func main() {
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"sent": st.sent, "llm_calls": st.llmCalls, "bad_auth": st.badAuth, "bad_path": st.badPath,
+			"sent": st.sent, "llm_calls": st.llmCalls, "event_date_calls": st.eventDateCalls, "bad_auth": st.badAuth, "bad_path": st.badPath,
 		})
 	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
@@ -93,6 +98,19 @@ func main() {
 		}
 		content := `{"effects":[],"unresolved":[]}`
 		switch {
+		case !strings.HasPrefix(strings.TrimSpace(user), "{"):
+			// The event-date probe sends the raw post tail: only a date in
+			// the finishing line counts as the signature. The fixture post
+			// carries its date on the last line.
+			st.mu.Lock()
+			st.eventDateCalls++
+			st.mu.Unlock()
+			content = `{"date":null,"quote":""}`
+			if m := regexp.MustCompile(`(\d{4})-(\d{2})-(\d{2})\s*$`).FindStringSubmatch(strings.TrimRight(user, " \t\n\r")); m != nil {
+				if raw, err := json.Marshal(map[string]string{"date": m[1] + "-" + m[2] + "-" + m[3], "quote": lastLine(user)}); err == nil {
+					content = string(raw)
+				}
+			}
 		case strings.Contains(user, `"question"`):
 			content = `{"status":"unknown","text":"Нет подтверждённых данных.","refs":[]}`
 		case strings.Contains(user, `"options"`):
@@ -189,4 +207,11 @@ func envOr(name, def string) string {
 		return v
 	}
 	return def
+}
+
+// lastLine returns the verbatim finishing line of the post tail: the quote
+// the engine must verify against the body.
+func lastLine(tail string) string {
+	lines := strings.Split(strings.TrimRight(tail, " \t\n\r"), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
 }

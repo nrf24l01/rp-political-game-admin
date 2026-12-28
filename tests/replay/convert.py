@@ -320,8 +320,13 @@ def main():
 			continue
 		uid = users.get(m.get("from_id") or m.get("actor_id"), 1099)
 		tag = tag_of.get(uid, "")
-		add({"message": group_msg(m["id"], uid, EVENTS_THREAD, text, tag)})
-		events.append({"id": m["id"], "author": uid, "tag": tag, "text": text})
+		# The replay posts carry a synthetic signature date on their own
+		# final line: the game probes the finishing part for a date and
+		# refuses an undated post, so the update stream and expected.json
+		# both carry the dated text.
+		stored = text + "\n1936-06-02"
+		add({"message": group_msg(m["id"], uid, EVENTS_THREAD, stored, tag)})
+		events.append({"id": m["id"], "author": uid, "tag": tag, "text": stored})
 	# 4. Every selected battle input, in export order; the battle gate passes
 	# only explicit game orders to divisions.
 	for m in raw_battle:

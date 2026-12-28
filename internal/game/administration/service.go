@@ -85,11 +85,5 @@ func (s *Service) Commit(ctx context.Context, tx pgx.Tx, items []Item, hash stri
 	return count, nil
 }
 
-// SetDay updates the calendar and rebuilds the projection atomically.
-func (s *Service) SetDay(ctx context.Context, tx pgx.Tx, day string, rebuild func(context.Context, pgx.Tx, int64) error) error {
-	head, err := s.Repo.SetDay(ctx, tx, day)
-	if err != nil {
-		return err
-	}
-	return rebuild(ctx, tx, head)
-}
+// SetDay was removed: the calendar is only moved forward by accepted event
+// dates now.

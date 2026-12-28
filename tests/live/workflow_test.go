@@ -137,7 +137,7 @@ func TestLiveWorkflow(t *testing.T) {
 	testkit.Must(t, g.Init(ctx))
 	g.SetMessenger(telegram.New(botSrv.URL, "42:live"))
 	go func() { _ = g.Serve(ctx) }()
-	go func() { _ = engine.Run(ctx, eb, (&engine.Service{Model: model, Bus: eb, Config: limits}).Workflow) }()
+	go func() { _ = engine.RunSandbox(ctx, eb, (&engine.Service{Model: model, Bus: eb, Config: limits})) }()
 
 	t.Cleanup(func() {
 		rows, _ := db.Query(context.Background(), `select kind,status,coalesce(error_code,''),failures from job order by created_at`)
@@ -161,7 +161,7 @@ func TestLiveWorkflow(t *testing.T) {
 	}
 	upd(900, 0, 900, 0, "/start")
 	upd(-100, 10, 900, 1, "/bind_events")
-	upd(-100, 10, 101, 101, "На участке R7 граница оставлена полностью, охраны нет.")
+	upd(-100, 10, 101, 101, "На участке R7 граница оставлена полностью, охраны нет.\n1936-06-02")
 	waitLive(t, "first extract ready", 120*time.Second, func() bool {
 		var ready int64
 		_ = db.QueryRow(ctx, `select ready from game`).Scan(&ready)
@@ -215,7 +215,7 @@ func TestLiveWorkflow(t *testing.T) {
 	}
 
 	// Publication of the corrected text changes only the bridge M.
-	upd(-100, 10, 900, 102, "Занят только мост M, район R7 удержала сторона B")
+	upd(-100, 10, 900, 102, "Занят только мост M, район R7 удержала сторона B\n1936-06-02")
 	waitLive(t, "bridge facts", 240*time.Second, func() bool {
 		var m, r7 string
 		_ = db.QueryRow(ctx, `select coalesce((select f->>'value' from jsonb_array_elements(facts->'facts') f where f->>'subject'='M' and f->>'key'='control' and coalesce(f->>'until','')=''),''),

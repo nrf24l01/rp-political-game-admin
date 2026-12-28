@@ -101,12 +101,20 @@ wait_text() {
 	done
 }
 
+# The engine must be ready (NATS event-date subject subscribed) before the
+# first dated event: the game probes the signature date over NATS before
+# storing the post.
+i=0
+until [ "$(ready engine)" = "200" ]; do
+	i=$((i + 1)); [ "$i" -gt 120 ] && { echo "engine was not ready before the event" >&2; exit 1; }; sleep 1
+done
+
 # Registration, menu, public event and a question. The question forces an LLM call.
 push '{"update_id":1,"message":{"message_id":101,"date":1,"chat":{"id":-100,"type":"supergroup","title":"1936"},"from":{"id":900,"is_bot":false},"message_thread_id":10,"text":"/reg"}}'
 wait_text 'Группа'
 push '{"update_id":2,"message":{"message_id":102,"date":1,"chat":{"id":900,"type":"private"},"from":{"id":900,"is_bot":false},"text":"/start"}}'
 wait_text 'меню'
-push '{"update_id":3,"message":{"message_id":103,"date":1,"chat":{"id":-100,"type":"supergroup","title":"1936"},"from":{"id":101,"is_bot":false},"message_thread_id":10,"text":"На участке R7 охраны нет."}}'
+push '{"update_id":3,"message":{"message_id":103,"date":1,"chat":{"id":-100,"type":"supergroup","title":"1936"},"from":{"id":101,"is_bot":false},"message_thread_id":10,"text":"На участке R7 охраны нет.\n1936-06-02"}}'
 push '{"update_id":4,"message":{"message_id":104,"date":1,"chat":{"id":101,"type":"private"},"from":{"id":101,"is_bot":false},"text":"СМОК_ПРИВАТНЫЙ_МАРКЕР: есть ли охрана на R7?"}}'
 i=0
 until [ "$(pg 'select count(*) from pub_revision where msg_id=103')" = "1" ]; do
@@ -116,6 +124,14 @@ i=0
 until [ "$(sent | grep -o '"llm_calls":[0-9]*' | cut -d: -f2)" -gt 0 ]; do
 	i=$((i + 1)); [ "$i" -gt 90 ] && { echo "LLM was never called" >&2; exit 1; }; sleep 1
 done
+# The event-date probe must have reached the mock as a distinguishable
+# raw-text request before the post was stored.
+i=0
+until [ "$(sent | grep -o '"event_date_calls":[0-9]*' | cut -d: -f2)" -gt 0 ]; do
+	i=$((i + 1)); [ "$i" -gt 90 ] && { echo "event-date probe never reached the engine" >&2; exit 1; }; sleep 1
+done
+# The stored event keeps the recognized signature date.
+[ "$(pg "select count(*) from pub_revision where msg_id=103 and game_day='1936-06-02'")" = "1" ] || { echo "event stored without the recognized date" >&2; exit 1; }
 
 # The duplicate update must not create a second registration.
 before=$(sent | grep -o 'Группа' | wc -l)

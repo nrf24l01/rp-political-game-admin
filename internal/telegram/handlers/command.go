@@ -16,7 +16,7 @@ type Command struct {
 var Known = map[string]bool{
 	"/assistant": true, "/reg": true, "/start": true, "/menu": true, "/help": true,
 	"/ask": true, "/secret": true, "/note": true, "/void": true, "/correct": true,
-	"/import_preview": true, "/import_commit": true, "/date": true, "/assign": true,
+	"/import_preview": true, "/import_commit": true, "/assign": true,
 	"/pause": true, "/resume": true, "/schedule_on": true, "/status": true,
 	"/battle": true, "/a": true, "/b": true, "/check": true, "/resolve": true,
 	"/round": true, "/close": true, "/reconcile": true, "/bind_events": true,
