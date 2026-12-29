@@ -72,29 +72,33 @@ func TestAdminSecretWizardAndBattleButtons(t *testing.T) {
 		t.Fatalf("access_revision=%d", access)
 	}
 
-	// Battle control from DM button: resolve freezes and queues one job.
+	// Battle control from DM button: resolve queues one job and the
+	// «Расчёт начат» notice goes only to the initiator's DM.
 	_, err := g.DB.Exec(ctx, `insert into battle(game_id,thread_id,round_no,battle_no,party_a,party_b,status,version) values(1,20,1,1,'GB','DE','open',0)`)
 	testkit.Must(t, err)
 	_, err = g.DB.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,side,body,sent_at,update_id,author_id)
 		values(1,20,1,5,1,-100,'A','200 человек',now(),5,900)`)
 	testkit.Must(t, err)
-	var groupNotice string
+	var dmNotice string
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
 		outs, err := g.runAction(ctx, tx, admin, "battle:1:resolve")
 		if err != nil {
 			return err
 		}
 		for _, o := range outs {
-			if o.Edit == 0 && o.Chat == -100 && o.Thread == 20 {
-				groupNotice = o.Text
+			if o.Chat == -100 {
+				t.Fatalf("calculation notice leaked to the group: %+v", o)
+			}
+			if o.Chat == 900 && strings.Contains(o.Text, "Расчёт начат") {
+				dmNotice = o.Text
 			}
 		}
 		return nil
 	}))
 	var statuses int
 	testkit.Must(t, g.DB.QueryRow(ctx, `select count(*) from job where kind='battle'`).Scan(&statuses))
-	if statuses != 1 || groupNotice == "" {
-		t.Fatalf("battle job=%d notice=%q", statuses, groupNotice)
+	if statuses != 1 || dmNotice == "" {
+		t.Fatalf("battle job=%d dm notice=%q", statuses, dmNotice)
 	}
 	// A second press while the calculation is in flight must not duplicate it.
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {

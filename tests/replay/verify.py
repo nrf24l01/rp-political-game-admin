@@ -107,9 +107,14 @@ if live:
 		  live_filtered > 0 or accepted == len(exp["events"]) + len(exp["battle"]))
 
 # 2. The events tree: exactly the selected posts, no excluded branch leaked in.
+# In bindwar mode the dated war posts are chronicle events too: the war intake
+# records every accepted war post in pub_revision as well as in battle_input,
+# so the events tree carries both trees.
 db_events = nonempty_texts("db_events.json")
 got = sorted(e for e in db_events)
 want = sorted((e["id"], e["text"]) for e in exp["events"])
+if bind_war:
+	want = sorted(set(want + [(e["id"], e["text"]) for e in exp["battle"]]))
 check("events tree complete and exclusive", got == want, "db=%d want=%d" % (len(got), len(want)))
 check("no duplicate event revisions",
 	  len({r for r, _ in db_events if r is not None}) == len(want))
@@ -313,9 +318,9 @@ if bind_war:
 	check("bind_war derived exactly the JP/CN pair",
 		  {b["party_a"], b["party_b"]} == {"JP", "CN"}, str(b))
 	# The calculation ran through the private button, not /resolve: the round
-	# froze (never open after the calculation) and the update stream carried
-	# no /resolve at all.
-	check("callback froze the round", b["status"] in ("frozen", "closed"), str(b))
+	# stays open (the calculation does not freeze the war — dated posts keep
+	# flowing) and the update stream carried no /resolve at all.
+	check("callback leaves the round open", b["status"] == "open", str(b))
 	stream = os.path.join(work, "updates.jsonl")
 	if os.path.exists(stream):
 		updates = [json.loads(l) for l in open(stream, encoding="utf-8") if l.strip()]
@@ -327,17 +332,22 @@ if bind_war:
 	# The «Рассчитать» button rides the private bind_war_dm status only (the
 	# /start menu has its own buttons and stays in the DM too): the mock
 	# preserved the message id and the callback_data the driver pressed.
+	# The button is found by its real inline markup — the text of the
+	# btn_resolve template plus a callback_data — never by reply wording.
 	buttons_bind = [s for s in sent if s.get("reply_markup")
-					and "Рассчитать» закрывает раунд" in s["text"]]
-	check("Рассчитать button only in the host DM", len(buttons_bind) == 1
-		  and buttons_bind[0]["chat"] == ADM,
+					and any(b.get("text") == "Рассчитать" and b.get("callback_data")
+							for row in s["reply_markup"].get("inline_keyboard", []) for b in row)]
+	# Several «Рассчитать» keyboards in the host DM are allowed (the status
+	# message may be refreshed), but every one of them stays in the DM.
+	check("Рассчитать buttons only in the host DM", buttons_bind
+		  and all(s["chat"] == ADM for s in buttons_bind),
 		  str([(s["chat"], s.get("message_id")) for s in buttons_bind]))
 	check("button carries the real inline markup", bool(buttons_bind) and
 		  buttons_bind[0].get("message_id", 0) > 0
 		  and any(b.get("text") == "Рассчитать" and b.get("callback_data")
 				  for row in buttons_bind[0]["reply_markup"].get("inline_keyboard", []) for b in row))
-	check("no buttons ever sent to the group", not any(
-		s.get("reply_markup") and s["chat"] == CH for s in sent))
+	check("all keyboards stay in the host DM", not any(
+		s.get("reply_markup") and s["chat"] != ADM for s in sent))
 	# The callback payload must match what the game consumes
 	# (client.go apiUpdate.Callback): exactly one press by the host on the
 	# bot's own button message, with the same action token the keyboard
@@ -419,17 +429,21 @@ check("unresolved entries are references, not invented facts",
 
 # 12. Web panel: overview, events and knowledge carry the replayed content.
 # /api/events serves the events tree only (pub_revision): the panel rows must
-# equal the expected events exactly, id for id and text for text, with every
-# battle message excluded.
+# equal the expected events exactly, id for id and text for text. In bindwar
+# mode the dated war posts are chronicle events too (the double record), so
+# the tree carries both trees.
 check("overview counts every event",
-	  api_overview.get("counts", {}).get("events") == len(exp["events"]),
+	  api_overview.get("counts", {}).get("events") == len(want),
 	  str(api_overview.get("counts")))
 ev_list = api_events if isinstance(api_events, list) else api_events.get("events", [])
 web_rows = sorted((int(e["msg_id"]), e["body"]) for e in ev_list)
 check("web events equal the events tree exactly", web_rows == want,
 	  "web=%d want=%d" % (len(web_rows), len(want)))
-check("no battle message in web events", not any(
-	int(e["msg_id"]) in dict(want_b) for e in ev_list))
+# In bindwar mode the dated war posts are chronicle events too (the double
+# record): the tree carries both trees.
+if not bind_war:
+	check("no battle message in web events", not any(
+		int(e["msg_id"]) in dict(want_b) for e in ev_list))
 knowledge = load("api_knowledge.json")
 check("knowledge endpoint carries real content",
 	  (isinstance(knowledge, dict) and any(k in knowledge for k in ("facts", "sources", "battles", "state")))

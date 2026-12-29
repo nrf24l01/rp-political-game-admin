@@ -454,7 +454,12 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			g.reply(outs, m, menus.Text("war_registered", menus.Data{"PartyA": row.PartyA, "PartyB": row.PartyB, "Title": m.Topic}))
 			return nil
 		}
-		// /check and /resolve share one handler.
+		// /check and /resolve share one handler; they never touch the
+		// events branch and never run without a topic. A topic already
+		// bound through /bind_war is never re-drained here: the war
+		// intake owns its buffer and the undated or rejected messages
+		// stay for the next authorized bind — only the legacy
+		// registration path below replays the raw buffer.
 		if m.Thread == events || m.Thread == 0 {
 			return nil
 		}
@@ -465,16 +470,27 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 				a, b = strings.ToUpper(args[0]), strings.ToUpper(args[1])
 			}
 			row, err = g.registerThread(ctx, tx, m.Thread, a, b)
+			if err != nil {
+				return err
+			}
+			if err := g.moveBuffer(ctx, tx, m.Thread); err != nil {
+				return err
+			}
 		}
 		if err != nil {
 			return err
 		}
 		switch row.Status {
 		case "open":
-			if err := g.moveBuffer(ctx, tx, m.Thread); err != nil {
-				return err
-			}
 			if _, err := g.freezeRound(ctx, tx, m.Thread, m.User); err != nil {
+				if err.Error() == "already_running" {
+					// A calculation in flight is never an error: the
+					// initiator's DM learns it explicitly.
+					if dm, e := g.repo.AdminHostDM(ctx, tx, m.User); e == nil && dm != 0 {
+						*outs = append(*outs, telegram.Out{Chat: dm, Text: menus.Text("check_running")})
+					}
+					return nil
+				}
 				if err.Error() == "no_inputs" {
 					if st, e := g.repo.State(ctx, tx); e == nil && st.AdminDM != 0 {
 						*outs = append(*outs, telegram.Out{Chat: st.AdminDM, Text: menus.Text("check_no_inputs")})
@@ -493,8 +509,13 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 				return err
 			}
 		case "frozen":
-			if _, err := g.rerunRound(ctx, tx, m.Thread, m.User); err != nil && err.Error() != "already_running" {
-				return err
+			if _, err := g.rerunRound(ctx, tx, m.Thread, m.User); err != nil {
+				if err.Error() != "already_running" {
+					return err
+				}
+				if dm, e := g.repo.AdminHostDM(ctx, tx, m.User); e == nil && dm != 0 {
+					*outs = append(*outs, telegram.Out{Chat: dm, Text: menus.Text("check_running")})
+				}
 			}
 		}
 		g.reply(outs, m, menus.Text("check_started"))

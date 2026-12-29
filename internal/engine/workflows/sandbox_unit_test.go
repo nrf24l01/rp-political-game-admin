@@ -17,6 +17,7 @@ import (
 // with a read_map call, mirroring a real model that found tools in its packet.
 type unitToolScripted struct {
 	toolCall string
+	toolName string
 	replies  []string
 	tools    []int
 }
@@ -26,9 +27,13 @@ func (m *unitToolScripted) Generate(_ context.Context, _ []*schema.Message, info
 	if m.toolCall != "" && len(infos) > 0 {
 		args := m.toolCall
 		m.toolCall = ""
+		name := m.toolName
+		if name == "" {
+			name = "read_map"
+		}
 		return &schema.Message{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{
 			ID:       "call_1",
-			Function: schema.FunctionCall{Name: "read_map", Arguments: args},
+			Function: schema.FunctionCall{Name: name, Arguments: args},
 		}}}, nil
 	}
 	if len(m.replies) == 0 {

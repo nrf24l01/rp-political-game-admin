@@ -136,7 +136,7 @@ func (m *llmMock) reply(user string) string {
 		if strings.Contains(text, "охраны нет") {
 			effects = append(effects, map[string]any{"subject": "R7", "key": "defense", "op": "set", "value": "none", "quote": text, "at": nil})
 		} else if strings.Contains(text, "мост M") {
-			effects = append(effects, map[string]any{"subject": "мост M", "key": "control", "op": "set", "value": "A", "quote": text, "at": nil})
+			effects = append(effects, map[string]any{"subject": "M", "key": "control", "op": "set", "value": "A", "quote": text, "at": nil})
 		}
 		b, _ := json.Marshal(map[string]any{"effects": effects, "unresolved": []string{}})
 		return string(b)
@@ -155,10 +155,11 @@ func (m *llmMock) reply(user string) string {
 	if payload.Candidate != nil {
 		return `{"issues":[]}`
 	}
-	// Battle draft. Only the draft suggests a district change; it is never applied.
+	// Battle draft. Only the draft proposes a change; it is proposed in the
+	// summary text and never as an unsupported effect, and it is never
+	// applied to the world.
 	m.mu.Lock()
 	m.battles++
-	n := m.battles
 	m.mu.Unlock()
 	refs := []string{}
 	for _, id := range strings.Split(payload.A.ID, ",") {
@@ -171,13 +172,11 @@ func (m *llmMock) reply(user string) string {
 			refs = append(refs, id)
 		}
 	}
-	summary := "ЧЕРНОВИК_ТОКЕН A заняла район. Город G остался у B."
-	changes := []map[string]any{}
-	if n == 1 {
-		changes = append(changes, map[string]any{"region": "R7", "before": "B", "after": "A", "refs": refs})
-	} else {
+	summary := "ЧЕРНОВИК_ТОКЕН Предлагается: сторона A заняла район R7, город G остался у B; подтверждений захвата нет."
+	if strings.Contains(user, "E102.1") {
 		summary = "Повторный расчёт: мост M у A, район R7 у B."
 	}
+	changes := []map[string]any{}
 	b, _ := json.Marshal(map[string]any{
 		"outcome": "partial", "summary": summary,
 		"sides": []map[string]any{
@@ -326,8 +325,9 @@ func TestSection00(t *testing.T) {
 		t.Fatal("draft body was persisted")
 	}
 
-	// The host publishes the corrected text; only the bridge changes.
-	upd(-100, 10, 900, 102, "Занят только мост M, район R7 удержала сторона B")
+	// The host publishes the corrected text; only the bridge changes. The
+	// post names GB explicitly, so the bridge fact belongs to side GB.
+	upd(-100, 10, 900, 102, "Занят только мост M стороной GB, район R7 удержала сторона B")
 	waitFor(t, "bridge extracted", func() bool {
 		return strings.Contains(fmt.Sprint(modelRequests(llm)), "мост M")
 	})
@@ -357,7 +357,9 @@ func TestSection00(t *testing.T) {
 		return false
 	})
 
-	// A new battle after restart must see R7=B in its input, not the draft.
+	// A new battle after restart must see the real M fact in its input, not
+	// the draft: the scenario's side labels A/B do not match the battle's
+	// GB/DE parties, so the filtered state carries no educational SC.* facts.
 	upd2(-100, 21, 101, 8, "Цель — занять мост M. 200 человек.")
 	upd2(-100, 21, 102, 9, "Цель — удержать R7. 100 человек.")
 	upd2(-100, 21, 900, 10, "/check GB DE")
@@ -374,11 +376,52 @@ func TestSection00(t *testing.T) {
 			battle = req
 		}
 	}
-	if !strings.Contains(battle, `"subject":"M"`) && !strings.Contains(battle, `"subject": "M"`) {
-		t.Fatalf("battle input misses M: %s", battle)
+	var bsc struct {
+		Input struct {
+			State []struct {
+				Subject string `json:"subject"`
+			} `json:"state"`
+		} `json:"input"`
 	}
-	if !strings.Contains(battle, `"value":"B"`) && !strings.Contains(battle, `"value": "B"`) {
-		t.Fatalf("battle input misses prior control: %s", battle)
+	if err := json.Unmarshal([]byte(battle), &bsc); err != nil {
+		t.Fatalf("battle input json: %v", err)
+	}
+	for _, f := range bsc.Input.State {
+		if strings.HasPrefix(f.Subject, "SC.") {
+			t.Fatalf("battle input state carries a scenario fact %q: %s", f.Subject, battle)
+		}
+	}
+	// The starting summary carries the real events of the sides — the
+	// published bridge post — and never a scenario seed or a private draft.
+	// Scenario facts stay in the world state; the summary is real posts only.
+	var bi struct {
+		Input struct {
+			Evidence []struct {
+				ID   string `json:"id"`
+				Text string `json:"text"`
+			} `json:"evidence"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal([]byte(battle), &bi); err != nil {
+		t.Fatalf("battle input json: %v", err)
+	}
+	sawBridge := false
+	for _, e := range bi.Input.Evidence {
+		if strings.HasPrefix(e.ID, "SC.") {
+			t.Fatalf("starting summary carries a scenario seed source: %s", battle)
+		}
+		if e.ID == "E102.1" {
+			sawBridge = true
+			if !strings.Contains(e.Text, "мост M") {
+				t.Fatalf("E102.1 text misses мост M: %s", battle)
+			}
+		}
+	}
+	if !sawBridge {
+		t.Fatalf("starting summary misses the real bridge post E102.1: %s", battle)
+	}
+	if strings.Contains(battle, "ЧЕРНОВИК_ТОКЕН") {
+		t.Fatalf("private draft leaked into the next battle input: %s", battle)
 	}
 	for {
 		msg, err := sub.NextMsg(200 * time.Millisecond)

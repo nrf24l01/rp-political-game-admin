@@ -634,7 +634,6 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 			action = parts[2]
 		}
 		extra := []telegram.Out{}
-		gameChat, _ := g.groupChat(ctx, tx)
 		if action == "resolve" {
 			// The only calculation entry: an open war is calculated, a
 			// running one is repeated. Legacy buttons of removed actions
@@ -664,7 +663,11 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 				}
 				return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text(msg), [][]uiButton{{btn("btn_back", fmt.Sprintf("battle:%d", no))}})}, nil
 			}
-			extra = append(extra, telegram.Out{Chat: gameChat, Thread: thread, Text: menus.Text("check_started")})
+			// The launch notice goes to the initiator's DM, not to the
+			// game chat; a closed war runs nothing, so it is silent.
+			if status != "closed" {
+				extra = append(extra, telegram.Out{Chat: user, Text: menus.Text("check_started")})
+			}
 		}
 		out, err := g.warDetail(ctx, tx, user, chat, edit, no)
 		if err != nil {

@@ -205,7 +205,10 @@ while IFS= read -r line; do
 	n=$((n + 1))
 done <"$work/updates.jsonl"
 
-exp_events=$(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))['events']))" "$work/expected.json")
+exp_events=$(python3 -c "
+import json,sys
+d=json.load(open(sys.argv[1]))
+print(len(d['events']) + (len(d['battle']) if d.get('bind_war') else 0))" "$work/expected.json")
 exp_battle=$(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))['battle']))" "$work/expected.json")
 
 wait_sql "select count(*) from pub_revision" "$exp_events" "events stored"
@@ -223,8 +226,7 @@ if [ "$bind_war" = "1" ]; then
 import json,sys
 d=json.load(sys.stdin)
 for s in d["sent"]:
-	if s.get("chat") == 900 and s.get("reply_markup") \
-			and "Рассчитать» закрывает раунд" in s.get("text", ""):
+	if s.get("chat") == 900 and s.get("reply_markup"):
 		for row in s["reply_markup"].get("inline_keyboard", []):
 			for b in row:
 				if b.get("callback_data") and b.get("text") == "Рассчитать":

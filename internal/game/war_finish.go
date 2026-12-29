@@ -111,7 +111,7 @@ func (g *Game) finishWar(ctx context.Context, tx pgx.Tx, user, thread int64, tex
 	}
 	// Итог связывается с топиком: архив охватывает и его, а read_battles
 	// находит итог по явной отрицательной связи.
-	if _, err := tx.Exec(ctx, `insert into war_post(thread_id,msg_id) values($1,$2) on conflict (msg_id) do nothing`, thread, id); err != nil {
+	if err := g.repo.LinkWarPost(ctx, tx, thread, id); err != nil {
 		return err
 	}
 	// Биндинги обеих стран — как у WebEvent: каждая страна своей строкой,

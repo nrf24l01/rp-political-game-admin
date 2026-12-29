@@ -39,7 +39,7 @@ func builtinLimits() map[string]Limits {
 		"npc_write":  {0, 5000, 3000, 35 * time.Second},
 		"battle":     {10, 60000, 16000, 120 * time.Second},
 		"answer":     {5, 10000, 3000, 45 * time.Second},
-		"review":     {0, 14000, 4000, 50 * time.Second},
+		"review":     {0, 14000, 8000, 50 * time.Second},
 	}
 }
 

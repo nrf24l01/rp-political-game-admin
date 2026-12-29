@@ -68,9 +68,10 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 		}
 	}
 	// A side without submitted inputs has nothing to arbitrate beyond the
-	// passed materials. Tools only invite endless searches for the missing
-	// orders in the shared chronicle: in this mode the model decides strictly
-	// from the input, and the absent side gets insufficient, not a guess.
+	// passed materials. The model must not invent the absent orders: the
+	// packet keeps the sides_without_orders mark, and the prompt forbids
+	// searching for the missing commands. The read tools stay granted for
+	// the legitimate clarifications of sources and context.
 	var missing []string
 	if len(in.Round.A) == 0 {
 		missing = append(missing, "A")
@@ -86,9 +87,54 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 		// the main stage is the only one that needs the explicit cut.
 		reads = nil
 	}
+	// Tool-confirmed material for the review: a read_state can return
+	// facts the start snapshot lacked, and page.sources carries the full
+	// originals behind a digest entry. Both go to the review session, so
+	// it does not dismiss what the tools already confirmed.
+	var toolFacts []domain.Fact
+	var toolSources []domain.Source
+	if reads != nil {
+		// Tool results extend the local check: a read_state can return newly
+		// confirmed control/state facts that the start snapshot lacked. They
+		// enter the check maps like start facts, so a correct before passes.
+		// Reports and unknowns are statements, never state: they only add
+		// their ref to the allowed set, not the maps.
+		base := reads
+		reads = func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+			page, err := base(ctx, name, args)
+			if err != nil {
+				return page, err
+			}
+			var p struct {
+				Sources []domain.Source `json:"sources"`
+				State   []domain.Fact   `json:"state"`
+			}
+			if json.Unmarshal(page, &p) != nil {
+				return page, nil
+			}
+			toolSources = append(toolSources, p.Sources...)
+			for _, f := range p.State {
+				if f.Ref != "" {
+					allowed[f.Ref] = true
+				}
+				if f.Status == "report" || f.Status == "unknown" || f.Value == "unknown" {
+					continue
+				}
+				switch f.Key {
+				case "control":
+					control[f.Subject] = f.Value
+					allowed[f.Subject] = true
+					toolFacts = append(toolFacts, f)
+				case "state":
+					assets[f.Subject] = f.Value
+					toolFacts = append(toolFacts, f)
+				}
+			}
+			return page, nil
+		}
+	}
 	if len(missing) > 0 {
 		payload["sides_without_orders"] = missing
-		reads = nil
 	}
 	validate := func(raw json.RawMessage) error {
 		if domain.Validate("battle", raw) != nil {
@@ -104,11 +150,82 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 	if err != nil {
 		return nil, nil, err
 	}
-	fixed, err := s.reviewed(ctx, "battle", out, payload, in, map[string]any{"round": in.Round}, validate)
+	// The review sees the same input plus what the tools confirmed during
+	// the run: merged without duplicates and capped, so the review never
+	// rejects a claim the main stage proved through a read tool.
+	reviewIn := in
+	reviewIn.State = mergeFacts(in.State, toolFacts)
+	reviewIn.Evidence = mergeSources(in.Evidence, toolSources)
+	fixed, err := s.reviewed(ctx, "battle", out, payload, reviewIn, map[string]any{"round": in.Round}, validate)
 	if err != nil {
 		return nil, nil, err
 	}
 	return nil, fixed, nil
+}
+
+// mergeFacts appends tool-confirmed facts to the base state without
+// duplicates and within a size budget: the review payload already carries
+// the whole battle packet, so the additions stay compact.
+const (
+	maxToolFacts     = 40
+	maxToolFactChars = 600
+)
+
+func mergeFacts(base, extra []domain.Fact) []domain.Fact {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]bool, len(base)+len(extra))
+	key := func(f domain.Fact) string { return f.Key + "|" + f.Subject + "|" + f.Value + "|" + f.Ref }
+	for _, f := range base {
+		seen[key(f)] = true
+	}
+	out := base
+	for _, f := range extra {
+		if seen[key(f)] || len(out) >= maxToolFacts {
+			continue
+		}
+		seen[key(f)] = true
+		if len(f.Value) > maxToolFactChars {
+			f.Value = string([]byte(f.Value[:maxToolFactChars])) + "…"
+		}
+		if len(f.Quote) > maxToolFactChars {
+			f.Quote = string([]byte(f.Quote[:maxToolFactChars])) + "…"
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// mergeSources appends tool-fetched originals to the evidence without
+// duplicates and within a per-source budget: a digest entry already
+// shortened by truncateSources is never replaced, only missing originals
+// arrive whole.
+const (
+	maxToolSources     = 20
+	maxToolSourceChars = 1200
+)
+
+func mergeSources(base, extra []domain.Source) []domain.Source {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]bool, len(base)+len(extra))
+	for _, s := range base {
+		seen[s.ID] = true
+	}
+	out := base
+	for _, s := range extra {
+		if s.ID == "" || seen[s.ID] || len(out) >= maxToolSources {
+			continue
+		}
+		seen[s.ID] = true
+		if len(s.Text) > maxToolSourceChars {
+			s.Text = string([]byte(s.Text[:maxToolSourceChars])) + "…"
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 func sideInput(items []domain.Source) map[string]any {
@@ -117,10 +234,16 @@ func sideInput(items []domain.Source) map[string]any {
 	}
 	var b strings.Builder
 	ids := make([]string, 0, len(items))
-	date := items[0].Date
-	for i, s := range items {
-		if i > 0 {
+	single := len(items) == 1
+	for _, s := range items {
+		if b.Len() > 0 {
 			b.WriteString("\n\n")
+		}
+		// With several sources the date rides with every ID: a consumer
+		// matching one ID must see that source's own day, not one date
+		// shared by the whole side.
+		if !single && s.Date != "" {
+			fmt.Fprintf(&b, "[%s, %s] ", s.ID, s.Date)
 		}
 		b.WriteString(s.Text)
 		// The historical tag rides with the message into the context.
@@ -130,8 +253,10 @@ func sideInput(items []domain.Source) map[string]any {
 		ids = append(ids, s.ID)
 	}
 	side := map[string]any{"id": strings.Join(ids, ","), "refs": ids, "text": b.String()}
-	if date != "" {
-		side["date"] = date
+	if single {
+		if date := items[0].Date; date != "" {
+			side["date"] = date
+		}
 	}
 	return side
 }

@@ -28,7 +28,7 @@ const warBufferProbeTimeout = 2 * time.Minute
 // correct group are repeated inside the bind itself; here they only keep
 // the model out of the loop for anything that is not an authorized bind.
 func (g *Game) warBindCandidate(m telegram.Message) bool {
-	return !m.Bot && !m.Private && !m.Service && m.Thread > 0 &&
+	return !m.Bot && !m.Private && !m.Service && m.Thread > 0 && m.Edited.IsZero() &&
 		g.IsAdmin(m.User) && stripBotCommand(firstToken(m.Text)) == "/bind_war"
 }
 
@@ -36,11 +36,11 @@ func (g *Game) warBindCandidate(m telegram.Message) bool {
 // the signature date of every message OUTSIDE the game-locked transaction.
 // Before the bind nothing is ever sent to the model: the probes run only
 // for an authorized bind of a game-group topic, under a bounded deadline.
-// A probe failure keeps the message buffered — nothing is lost, the next
-// authorized bind retries it.
+// Callbacks never carry a fresh bind command. A probe failure keeps the
+// message buffered — nothing is lost, the next authorized bind retries it.
 func (g *Game) probeBufferedWarPosts(ctx context.Context, u telegram.Update) []postgres.WarBuffered {
 	m := u.Message
-	if g.dateProbe == nil || !g.warBindCandidate(m) {
+	if g.dateProbe == nil || u.CallbackID != "" || !g.warBindCandidate(m) {
 		return nil
 	}
 	chat, events, err := g.repo.Binding(ctx, g.DB)

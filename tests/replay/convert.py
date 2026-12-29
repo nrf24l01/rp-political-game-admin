@@ -328,15 +328,19 @@ def main():
 		add({"message": group_msg(m["id"], uid, EVENTS_THREAD, stored, tag)})
 		events.append({"id": m["id"], "author": uid, "tag": tag, "text": stored})
 	# 4. Every selected battle input, in export order; the battle gate passes
-	# only explicit game orders to divisions.
+	# only explicit game orders to divisions. In bindwar mode every war post
+	# carries the real signature date on its own final line: the war intake
+	# accepts only posts with a verified date, so the update stream and
+	# expected.json both carry the dated text and the chronicle records it.
 	for m in raw_battle:
 		text = scrub(text_of(m))
 		if not live_gate(text, battle=True):
 			continue
 		uid = users.get(m.get("from_id") or m.get("actor_id"), 1099)
 		tag = tag_of.get(uid, "")
-		add({"message": group_msg(m["id"], uid, BATTLE_THREAD, text, tag)})
-		battle.append({"id": m["id"], "author": uid, "tag": tag, "text": text})
+		stored = text + "\n1936-06-02" if bindwar else text
+		add({"message": group_msg(m["id"], uid, BATTLE_THREAD, stored, tag)})
+		battle.append({"id": m["id"], "author": uid, "tag": tag, "text": stored})
 	# The live run must carry real events and real orders: the filter refuses
 	# to start a provider run with fewer than five event posts or without at
 	# least one game order of Japanese divisions.

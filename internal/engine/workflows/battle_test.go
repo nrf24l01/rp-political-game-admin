@@ -7,11 +7,15 @@ import (
 	"testing"
 
 	"github.com/cloudwego/eino/schema"
+	"github.com/google/uuid"
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/runtime"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/worker"
+	"google.golang.org/protobuf/proto"
 )
 
 // capturing records every model call: the advertised tools and the user packet.
@@ -104,8 +108,10 @@ func TestBattlePayloadCarriesPartyNames(t *testing.T) {
 	}
 }
 
-// A battle with a side that submitted no inputs runs tool-free: no budget is
-// spent searching the shared chronicle, and the packet marks the missing side.
+// A battle with a side that submitted no inputs keeps the read tools for the
+// legitimate clarifications of sources and context, but the packet marks the
+// missing side and the review stays tool-free. The model must not search for
+// the absent orders: the validator rejects any win for a side without them.
 func TestBattleWithoutOneSideRunsToolFree(t *testing.T) {
 	_, insufficient := battleReplies()
 	m := &capturing{replies: []string{insufficient, `{"issues":[]}`}}
@@ -120,9 +126,12 @@ func TestBattleWithoutOneSideRunsToolFree(t *testing.T) {
 	if len(m.calls) < 2 {
 		t.Fatalf("expected battle and review calls, got %d", len(m.calls))
 	}
-	for i, c := range m.calls {
+	if m.calls[0].tools != 5 {
+		t.Fatalf("battle call advertised %d tools, expected 5", m.calls[0].tools)
+	}
+	for i, c := range m.calls[1:] {
 		if c.tools != 0 {
-			t.Fatalf("call %d advertised %d tools, expected none", i, c.tools)
+			t.Fatalf("review call %d advertised %d tools, expected none", i, c.tools)
 		}
 	}
 	if !strings.Contains(m.calls[0].user, `"sides_without_orders":["B"]`) {
@@ -170,6 +179,63 @@ func TestBattleInputBudget(t *testing.T) {
 	}
 	if cfg.Pricing.MaxStageUSD != 0.10 {
 		t.Fatalf("battle stage USD cap = %v, expected 0.10", cfg.Pricing.MaxStageUSD)
+	}
+}
+
+// The live defect: a read_state can return a newly confirmed control fact the
+// start snapshot lacked. The check maps only saw the start state, so a correct
+// before from the tool result was rejected and the whole workflow went invalid.
+// Tool state now extends the check maps: a confirmed control fact passes, a
+// report or unknown fact never does. CheckBattle itself is untouched.
+func TestBattleToolStateExtendsControlCheck(t *testing.T) {
+	srv, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, HTTPPort: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Start()
+	defer func() { srv.Shutdown(); srv.WaitForShutdown() }()
+	nc, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	page, err := json.Marshal(domain.Page{State: []domain.Fact{
+		// Confirmed: may drive changes.before.
+		{Subject: "R7", Key: "control", Value: "A", Ref: "E91.1", Status: "known"},
+		// A report and an unknown value are statements, never state.
+		{Subject: "R9", Key: "control", Value: "B", Ref: "E92.1", Status: "report"},
+		{Subject: "R9", Key: "control", Value: "unknown", Ref: "E93.1", Status: "known"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := proto.Marshal(&pb.ReadReply{Code: bus.OK, PageJson: page})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := nc.Subscribe(bus.State, func(msg *nats.Msg) {
+		if err := msg.Respond(raw); err != nil {
+			t.Errorf("respond: %v", err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+
+	full, _ := battleReplies()
+	// The change is grounded by the tool result (R7 turned A), not by the
+	// start state (which still says B): without absorbing tool state the
+	// before check fails and the run goes invalid.
+	withTool := strings.Replace(full, `"changes":[{"region":"R7","before":"B","after":"A","refs":["E90.1"]}]`,
+		`"changes":[{"region":"R7","before":"A","after":"B","refs":["E91.1"]}]`, 1)
+	withTool = strings.ReplaceAll(withTool, `"refs":["T8","E90.1"]`, `"refs":["T8","E90.1","E91.1"]`)
+	m := &unitToolScripted{toolName: "read_state", toolCall: `{"subjects":["R7"],"keys":["control"]}`,
+		replies: []string{withTool, `{"issues":[]}`}}
+	svc := &Service{Model: m, Bus: &bus.Bus{NC: nc}, Config: runtime.DefaultConfig()}
+	scope := &pb.Scope{JobId: uuid.NewString(), AttemptId: uuid.NewString(), Grant: make([]byte, 32)}
+	if _, _, err := svc.Workflow(t.Context(), bus.Battle, &pb.ContextReply{Scope: scope, InputJson: battleInput(t, true)}); err != nil {
+		t.Fatalf("tool-confirmed control must pass the check: %v", err)
 	}
 }
 

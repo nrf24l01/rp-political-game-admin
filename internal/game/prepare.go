@@ -335,7 +335,10 @@ func (g *Game) reserve(ctx context.Context, tx pgx.Tx, r *Run, d *pb.Deliver) (f
 	if err != nil {
 		return nil, ErrStale
 	}
-	raw, err := g.repo.LatestSnapshotFacts(ctx, tx)
+	// The world context is pinned to the snapshot the calculation was
+	// made for, not to the latest one: a snapshot materialized after the
+	// job was enqueued never leaks into this preparation.
+	raw, err := g.repo.SnapshotFacts(ctx, tx, int64(r.Job.Expected.Snapshot))
 	if err != nil {
 		return nil, err
 	}

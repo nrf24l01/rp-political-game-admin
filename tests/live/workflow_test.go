@@ -159,6 +159,13 @@ func TestLiveWorkflow(t *testing.T) {
 			ID: msg, Chat: chat, Thread: thread, User: user, Text: text, Sent: time.Now(), Title: "1936", Private: chat > 0,
 		}}))
 	}
+	updTopic := func(chat, thread, user, msg int64, topic, text string) {
+		update++
+		testkit.Must(t, g.Handle(ctx, telegram.Update{ID: update, Message: telegram.Message{
+			ID: msg, Chat: chat, Thread: thread, User: user, Text: text, Sent: time.Now(), Title: "1936", Private: chat > 0,
+			Topic: topic,
+		}}))
+	}
 	upd(900, 0, 900, 0, "/start")
 	upd(-100, 10, 900, 1, "/bind_events")
 	upd(-100, 10, 101, 101, "На участке R7 граница оставлена полностью, охраны нет.\n1936-06-02")
@@ -223,16 +230,29 @@ func TestLiveWorkflow(t *testing.T) {
 		return (m == "A" || m == "unknown") && r7 == "B"
 	})
 
-	// Second battle after the publication must receive M=A and R7=B in its model input.
-	// The two inputs arrive from real sides: 101/102 are bound to GB/DE the way
-	// an assigned player is, so /check's buffer replay resolves their sides.
+	// Second war: bind the topic by title, publish one dated GB war post and
+	// let the real intake record it twice — once in the chronicle
+	// (pub_revision) and once as a war input (battle_input). The war post
+	// carries its signature date on the final line: the date probe accepts
+	// the post only with a verified date, and the battle model input must
+	// carry its source id E7.1 and never a SC.* demo fact.
 	_, err = db.Exec(ctx, `update country set player_id=101 where code='GB'`)
 	testkit.Must(t, err)
-	_, err = db.Exec(ctx, `update country set player_id=102 where code='DE'`)
-	testkit.Must(t, err)
-	upd(-100, 21, 101, 8, "Цель — занять мост M. Группа A1, 200 человек наступает на мост M.")
-	upd(-100, 21, 102, 9, "Цель — удержать район R7. Группа B1, 100 человек занимает оборону у R7.")
-	upd(-100, 21, 900, 10, "/check GB DE")
+	upd(-100, 21, 101, 7, "Сводка группы A1: GB наступает на участке R7\n1936-06-02")
+	updTopic(-100, 21, 900, 8, "Британия против Германии", "/bind_war")
+	// The war post's extract must have applied before the calculation: the
+	// battle evidence is built from the snapshot's source map, which only
+	// carries E7.1 after its extract job has settled.
+	waitLive(t, "war post recorded", 240*time.Second, func() bool {
+		var rev, inputs, extract int
+		_ = db.QueryRow(ctx, `select
+			(select count(*) from pub_revision where msg_id=7 and not voided),
+			(select count(*) from battle_input where msg_id=7),
+			(select count(*) from job where kind='extract' and meta->>'Msg'='7'
+			 and status in ('accepted','done'))`).Scan(&rev, &inputs, &extract)
+		return rev >= 1 && inputs >= 1 && extract >= 1
+	})
+	upd(-100, 21, 900, 10, "/resolve")
 	waitLive(t, "second battle done", 600*time.Second, func() bool {
 		var n int
 		_ = db.QueryRow(ctx, `select count(*) from job where kind='battle' and status='done'`).Scan(&n)
@@ -252,28 +272,35 @@ func TestLiveWorkflow(t *testing.T) {
 			battleInput = msg
 		}
 	}
-	var battlePayload struct {
+	// The second battle's evidence carries the real war summary E7.1 and
+	// never an SC.* demo source: the demo facts of the training scenario
+	// stay in the state, the evidence must not carry them. The runtime
+	// nests the stage payload under "input".
+	var battleEnvelope struct {
 		Input struct {
-			State []struct {
-				Subject string `json:"subject"`
-				Key     string `json:"key"`
-				Value   string `json:"value"`
-			} `json:"state"`
+			Evidence []struct {
+				ID string `json:"id"`
+			} `json:"evidence"`
 		} `json:"input"`
 	}
-	if err := json.Unmarshal([]byte(battleInput), &battlePayload); err != nil {
+	if err := json.Unmarshal([]byte(battleInput), &battleEnvelope); err != nil {
 		t.Fatalf("battle input is not JSON: %v: %.500s", err, battleInput)
 	}
-	got := map[string]string{}
-	for _, f := range battlePayload.Input.State {
-		if f.Key == "control" {
-			got[f.Subject] = f.Value
+	warPost, demo := false, false
+	for _, src := range battleEnvelope.Input.Evidence {
+		switch {
+		case src.ID == "E7.1":
+			warPost = true
+		case strings.HasPrefix(src.ID, "SC."):
+			demo = true
 		}
 	}
-	if got["R7"] != "B" || (got["M"] != "A" && got["M"] != "unknown") {
-		t.Fatalf("second battle input facts: %+v", got)
+	if !warPost {
+		t.Fatalf("second battle evidence lost the war post E7.1: %.500s", battleInput)
 	}
-	t.Logf("BATTLE2 facts: %+v", got)
+	if demo {
+		t.Fatal("SC.* demo source entered the second battle evidence")
+	}
 
 	// One NPC slot: real plan/select/write/review through the Game tools.
 	g.Now = func() time.Time { return time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC) }
