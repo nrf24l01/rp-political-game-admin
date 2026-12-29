@@ -352,18 +352,15 @@ func (s *Service) Freeze(ctx context.Context, tx pgx.Tx, thread int64, initiator
 	return s.freezeMode(ctx, tx, thread, false, initiator)
 }
 
-// RerunWith starts a new calculation for already frozen inputs on behalf of
-// one initiator.
+// RerunWith starts a new calculation for already computed inputs on behalf of
+// one initiator. It refuses when a calculation is already in flight.
 func (s *Service) RerunWith(ctx context.Context, tx pgx.Tx, thread, initiator int64) (*pb.Job, error) {
-	// rerunRound starts a new calculation for already frozen inputs (for example
-	// after an unknown or failed private delivery). It refuses when a calculation
-	// is already in flight.
 	b, err := s.Battle(ctx, tx, thread)
 	if err != nil {
 		return nil, err
 	}
-	if b.Status != "frozen" {
-		return nil, errors.New("round_not_frozen")
+	if b.Status != "open" {
+		return nil, errors.New("round_not_open")
 	}
 	running, err := s.Repo.RunningBattleJob(ctx, tx, thread, b.Round)
 	if err != nil {
@@ -380,13 +377,22 @@ func (s *Service) freezeMode(ctx context.Context, tx pgx.Tx, thread int64, rerun
 	if err != nil {
 		return nil, err
 	}
-	if b.Status != "open" && (!rerun || b.Status != "frozen") {
+	if b.Status != "open" && b.Status != "frozen" {
 		return nil, errors.New("round_not_open")
 	}
 	// A round without two decided sides is never frozen: the draft would
 	// be a guess. The host picks the sides first (/bind_war wizard).
 	if b.PartyA == "" || b.PartyB == "" {
 		return nil, errors.New("no_parties")
+	}
+	// One calculation per round at a time: a job still pending, active or
+	// sending refuses a duplicate enqueue.
+	running, err := s.Repo.RunningBattleJob(ctx, tx, thread, b.Round)
+	if err != nil {
+		return nil, err
+	}
+	if running {
+		return nil, errors.New("already_running")
 	}
 	count, err := s.Repo.BattleInputCount(ctx, tx, thread, b.Round)
 	if err != nil {
@@ -395,36 +401,89 @@ func (s *Service) freezeMode(ctx context.Context, tx pgx.Tx, thread int64, rerun
 	if count == 0 {
 		return nil, errors.New("no_inputs")
 	}
-	revs, err := s.Repo.BattleInputRefs(ctx, tx, thread, b.Round)
-	if err != nil {
-		return nil, err
-	}
-	data, err := json.Marshal(revs)
-	if err != nil {
-		return nil, err
-	}
-	frozenID := uuid.NewString()
+	// The snapshot carries the full round and the initiator, pinned at
+	// click time: the real revs, every part of the latest revision of each
+	// message and the real event day of each message. Parties and sides
+	// never follow a later re-side or head change.
 	day, err := s.Repo.Day(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.Repo.InsertFrozen(ctx, tx, frozenID, thread, b.Round, data, day); err != nil {
-		return nil, err
-	}
-	if err := s.Repo.FreezeBattle(ctx, tx, thread, b.Round); err != nil {
-		return nil, err
-	}
-	// The draft is confidential to the initiating host.
-	if err := s.Repo.SetBattleInitiator(ctx, tx, thread, b.Round, initiator); err != nil {
-		return nil, err
-	}
-	metrics.BattleRounds.WithLabelValues("frozen").Inc()
-	audit.Battle(b.No, b.Round, thread, "frozen", "frozen", b.PartyA, b.PartyB, count)
-	head, access, config, err := s.Repo.Revisions(ctx, tx)
+	parts, err := s.Repo.BattleInputSnapshot(ctx, tx, thread, b.Round, day)
 	if err != nil {
 		return nil, err
 	}
-	return s.Jobs.EnqueueWithInput(ctx, tx, bus.Battle, frozenID, frozenID, 1, &pb.Versions{Snapshot: uint64(head), AccessRevision: uint64(access), InputRevision: uint64(b.Version + 1), ConfigRevision: uint64(config)},
+	round := &domain.Round{PartyA: b.PartyA, PartyB: b.PartyB, A: []domain.Source{}, B: []domain.Source{}, Unknown: []domain.Source{}}
+	pools := map[string]*domain.Pool{}
+	for _, p := range parts {
+		src := domain.Source{ID: fmt.Sprintf("E%d.%d", p.Msg, p.Rev), Text: p.Body, Date: p.Day}
+		switch p.Side {
+		case "A":
+			round.A = append(round.A, src)
+		case "B":
+			round.B = append(round.B, src)
+		case "admin":
+			round.Overrides = append(round.Overrides, src)
+		default:
+			round.Unknown = append(round.Unknown, src)
+		}
+		for _, pool := range s.ParsePools(p.Side, p.Body) {
+			if old := pools[pool.ID]; old != nil {
+				if pool.Max != nil && (old.Max == nil || *pool.Max > *old.Max) {
+					old.Max = pool.Max
+				}
+				continue
+			}
+			pools[pool.ID] = &pool
+		}
+	}
+	if notes, err := s.Repo.ArbiterNotes(ctx, tx, day, []string{b.PartyA, b.PartyB}); err == nil {
+		for i, body := range notes {
+			round.Overrides = append(round.Overrides, domain.Source{ID: fmt.Sprintf("N%d", i+1), Text: body, Date: day})
+		}
+	}
+	for _, p := range pools {
+		round.Pools = append(round.Pools, *p)
+	}
+	sort.Slice(round.Pools, func(i, j int) bool { return round.Pools[i].ID < round.Pools[j].ID })
+	data, err := json.Marshal(struct {
+		Round     *domain.Round `json:"round"`
+		Initiator int64         `json:"initiator"`
+	}{Round: round, Initiator: initiator})
+	if err != nil {
+		return nil, err
+	}
+	frozenID := uuid.NewString()
+	if err := s.Repo.InsertFrozen(ctx, tx, frozenID, thread, b.Round, data, day); err != nil {
+		return nil, err
+	}
+	// The round stays open: the calculation reads the immutable snapshot
+	// above, message intake continues and a failed attempt never closes
+	// the conflict.
+	if err := s.Repo.SetBattleInitiator(ctx, tx, thread, b.Round, initiator); err != nil {
+		return nil, err
+	}
+	metrics.BattleRounds.WithLabelValues("calculated").Inc()
+	audit.Battle(b.No, b.Round, thread, "calculated", "open", b.PartyA, b.PartyB, count)
+	// The world context is pinned to the newest materialized snapshot, not
+	// to the head: the head is still being projected and has no snapshot
+	// row yet. A calculation refuses to start without any world snapshot.
+	ready, err := s.Repo.Ready(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	world, exists, err := s.Repo.PinnedWorld(ctx, tx, ready)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, errors.New("no_snapshot")
+	}
+	_, access, config, err := s.Repo.Revisions(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	return s.Jobs.EnqueueWithInput(ctx, tx, bus.Battle, frozenID, frozenID, 1, &pb.Versions{Snapshot: uint64(world), AccessRevision: uint64(access), InputRevision: uint64(b.Version + 1), ConfigRevision: uint64(config)},
 		jobs.Meta{Thread: thread, Round: b.Round, Position: b.Version + 1, Battle: b.No, Day: day}, time.Now().Add(6*time.Hour))
 }
 
@@ -433,6 +492,18 @@ func (s *Service) Input(ctx context.Context, tx pgx.Tx, r *jobs.Run) (*domain.Ro
 	if err != nil {
 		return nil, err
 	}
+	// The new snapshot object carries the full round and the initiator,
+	// pinned at click time: the parties never follow a later re-side and
+	// the sources never follow a later edit.
+	var snap struct {
+		Round     *domain.Round `json:"round"`
+		Initiator int64         `json:"initiator"`
+	}
+	if json.Unmarshal(raw, &snap) == nil && snap.Round != nil {
+		return snap.Round, nil
+	}
+	// Legacy array snapshots: exact revisions of one first part each, the
+	// sides and the day read from the live rows.
 	var revs []struct {
 		Msg, Rev int64
 		Side     string

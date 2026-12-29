@@ -123,6 +123,10 @@ type Source struct {
 	// only when no historical sender_tag is stored. It is explicitly a
 	// current value and must not be presented as history to the model.
 	CurrentTagHint string `json:"current_tag_hint,omitempty"`
+	// WarPost marks a message accepted into the war chronicle. Its text is a
+	// public record of statements: a set/add extracted from it is a claim
+	// about intentions, never an installed fact.
+	WarPost bool `json:"war_post,omitempty"`
 }
 type Extraction struct {
 	Effects    []Effect `json:"effects"`

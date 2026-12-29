@@ -71,6 +71,28 @@ func TestExtractDemotesUnconfirmedPolicyReport(t *testing.T) {
 	}
 }
 
+// A war post is a public chronicle of statements: a set extracted from it is
+// never an installed fact — it goes out as a report with the same value and
+// quote, and a defective value moves verbatim to unresolved.
+func TestExtractWarPostSetBecomesReport(t *testing.T) {
+	in := extractInput("Италия объявила о новой налоговой реформе.")
+	in.Source.WarPost = true
+	reply := extractReply(t, []map[string]any{
+		effect("IT", "policy", "set", "новая налоговая реформа", "Италия объявила о новой налоговой реформе."),
+	}, []string{})
+	res, err := runExtract(t, in, reply)
+	if err != nil {
+		t.Fatalf("war-post set must not block the chronicle: %v", err)
+	}
+	ex := res.GetExtraction()
+	if ex == nil || len(ex.Effects) != 1 || len(ex.Unresolved) != 0 {
+		t.Fatalf("want one report, got %+v", ex)
+	}
+	if ex.Effects[0].Op != "report" || ex.Effects[0].Value != "новая налоговая реформа" || ex.Effects[0].Quote != "Италия объявила о новой налоговой реформе." {
+		t.Fatalf("set must become a report with its value and quote: %+v", ex.Effects[0])
+	}
+}
+
 func TestExtractSkipsDuplicateUnresolvedQuote(t *testing.T) {
 	quote := "Обсуждён новый закон о печати."
 	in := extractInput("Италия объявила о новой программе. " + quote)
@@ -175,5 +197,65 @@ func TestExtractKeepsValidMixUntouched(t *testing.T) {
 	ex := res.GetExtraction()
 	if len(ex.Effects) != 1 || !slices.Contains(ex.Unresolved, "Вопрос остаётся открытым.") {
 		t.Fatalf("valid extraction altered: %+v", ex)
+	}
+}
+
+// The live-party defect: an ordinary participant statement arrives as an
+// ungrounded country.policy op=set (the quote names no country, but the
+// subject matches the sole source country). Strict validation rejects it and
+// blocked the whole calculation, so the one salvageable case is demoted to
+// op=report — a statement, never an installed fact — with the full domain
+// validation re-applied to the transformed extraction.
+func TestExtractDemotesUngroundedPolicySetToReport(t *testing.T) {
+	in := extractInput("Правительство объявило новую налоговую реформу.")
+	in.Source.Country = "US"
+	in.Context.Entities["US"] = []string{"США"}
+	in.Context.Countries = []string{"IT", "FR", "US"}
+	reply := extractReply(t, []map[string]any{
+		effect("US", "policy", "set", "новая налоговая реформа", "Правительство объявило новую налоговую реформу."),
+	}, []string{})
+	res, err := runExtract(t, in, reply)
+	if err != nil {
+		t.Fatalf("ungrounded policy set must not block the chronicle: %v", err)
+	}
+	ex := res.GetExtraction()
+	if ex == nil || len(ex.Effects) != 1 || len(ex.Unresolved) != 0 {
+		t.Fatalf("want one demoted report, got %+v", ex)
+	}
+	if ex.Effects[0].Op != "report" || ex.Effects[0].Subject != "US" {
+		t.Fatalf("set must become a report, got %+v", ex.Effects[0])
+	}
+	if ex.Effects[0].Value != "новая налоговая реформа" || ex.Effects[0].Quote != "Правительство объявило новую налоговую реформу." {
+		t.Fatalf("value and quote must survive verbatim: %+v", ex.Effects[0])
+	}
+}
+
+// A grounded set stays a set: the demotion covers only the ungrounded
+// attribution failure, never a real confirmed fact.
+func TestExtractKeepsGroundedPolicySet(t *testing.T) {
+	in := extractInput("Италия провела налоговую реформу.")
+	reply := extractReply(t, []map[string]any{
+		effect("IT", "policy", "set", "налоговая реформа", "Италия провела налоговую реформу."),
+	}, []string{})
+	res, err := runExtract(t, in, reply)
+	if err != nil {
+		t.Fatalf("grounded set must pass unchanged: %v", err)
+	}
+	ex := res.GetExtraction()
+	if len(ex.Effects) != 1 || ex.Effects[0].Op != "set" {
+		t.Fatalf("grounded set altered: %+v", ex)
+	}
+}
+
+// A set whose value fails the value rules (e.g. an agreement-like stage
+// token under policy is fine, but an empty value is not) keeps the strict
+// rejection: only the attribution failure is salvageable.
+func TestExtractRejectsDefectiveSetBeyondGrounding(t *testing.T) {
+	in := extractInput("Италия объявила о новой программе.")
+	reply := extractReply(t, []map[string]any{
+		effect("IT", "policy", "set", "", "Италия объявила о новой программе."),
+	}, nil)
+	if _, err := runExtract(t, in, reply); !errors.Is(err, worker.ErrInvalid) {
+		t.Fatalf("value defect must keep the strict path, got %v", err)
 	}
 }
