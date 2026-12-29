@@ -18,3 +18,11 @@ func (r *Repo) Counters(ctx context.Context, tx pgx.Tx) (Counters, error) {
 		Scan(&c.Head, &c.Generation, &c.Ready, &c.Access, &c.Config, &c.Day)
 	return c, err
 }
+
+// Ready returns the ready counter alone: the world projection the battle
+// calculation pins its context to.
+func (r *Repo) Ready(ctx context.Context, tx pgx.Tx) (int64, error) {
+	var ready int64
+	err := tx.QueryRow(ctx, `select ready from game where id=1`).Scan(&ready)
+	return ready, err
+}

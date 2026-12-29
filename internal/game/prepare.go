@@ -281,6 +281,20 @@ func (g *Game) check(ctx context.Context, tx pgx.Tx, r *Run) error {
 		if int64(r.Job.Expected.AccessRevision) != access || int64(r.Job.Expected.ConfigRevision) != config {
 			return ErrStale
 		}
+		// The world snapshot must exist at the pinned seq. A missing one
+		// with the head still at the expectation is the legacy pending
+		// state: the projection has not caught up yet, wait. A head past
+		// the expectation means the seq was skipped — the snapshot will
+		// never appear, the attempt is stale. An existing snapshot never
+		// waits for the head.
+		if ok, err := g.repo.WorldSnapshotExists(ctx, tx, int64(r.Job.Expected.Snapshot)); err != nil {
+			return ErrStale
+		} else if ok {
+			return nil
+		} else if head == int64(r.Job.Expected.Snapshot) {
+			return ErrPending
+		}
+		return ErrStale
 	}
 	return nil
 }

@@ -405,7 +405,11 @@ func (s *Service) freezeMode(ctx context.Context, tx pgx.Tx, thread int64, rerun
 	// click time: the real revs, every part of the latest revision of each
 	// message and the real event day of each message. Parties and sides
 	// never follow a later re-side or head change.
-	parts, err := s.Repo.BattleInputSnapshot(ctx, tx, thread, b.Round)
+	day, err := s.Repo.Day(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	parts, err := s.Repo.BattleInputSnapshot(ctx, tx, thread, b.Round, day)
 	if err != nil {
 		return nil, err
 	}
@@ -433,6 +437,11 @@ func (s *Service) freezeMode(ctx context.Context, tx pgx.Tx, thread int64, rerun
 			pools[pool.ID] = &pool
 		}
 	}
+	if notes, err := s.Repo.ArbiterNotes(ctx, tx, day, []string{b.PartyA, b.PartyB}); err == nil {
+		for i, body := range notes {
+			round.Overrides = append(round.Overrides, domain.Source{ID: fmt.Sprintf("N%d", i+1), Text: body, Date: day})
+		}
+	}
 	for _, p := range pools {
 		round.Pools = append(round.Pools, *p)
 	}
@@ -445,27 +454,36 @@ func (s *Service) freezeMode(ctx context.Context, tx pgx.Tx, thread int64, rerun
 		return nil, err
 	}
 	frozenID := uuid.NewString()
-	day, err := s.Repo.Day(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
 	if err := s.Repo.InsertFrozen(ctx, tx, frozenID, thread, b.Round, data, day); err != nil {
 		return nil, err
 	}
-	_ = parts
 	// The round stays open: the calculation reads the immutable snapshot
 	// above, message intake continues and a failed attempt never closes
 	// the conflict.
 	if err := s.Repo.SetBattleInitiator(ctx, tx, thread, b.Round, initiator); err != nil {
 		return nil, err
 	}
-	metrics.BattleRounds.WithLabelValues("frozen").Inc()
-	audit.Battle(b.No, b.Round, thread, "frozen", "frozen", b.PartyA, b.PartyB, count)
-	head, access, config, err := s.Repo.Revisions(ctx, tx)
+	metrics.BattleRounds.WithLabelValues("calculated").Inc()
+	audit.Battle(b.No, b.Round, thread, "calculated", "open", b.PartyA, b.PartyB, count)
+	// The world context is pinned to the newest materialized snapshot, not
+	// to the head: the head is still being projected and has no snapshot
+	// row yet. A calculation refuses to start without any world snapshot.
+	ready, err := s.Repo.Ready(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	return s.Jobs.EnqueueWithInput(ctx, tx, bus.Battle, frozenID, frozenID, 1, &pb.Versions{Snapshot: uint64(head), AccessRevision: uint64(access), InputRevision: uint64(b.Version + 1), ConfigRevision: uint64(config)},
+	world, exists, err := s.Repo.PinnedWorld(ctx, tx, ready)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, errors.New("no_snapshot")
+	}
+	_, access, config, err := s.Repo.Revisions(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	return s.Jobs.EnqueueWithInput(ctx, tx, bus.Battle, frozenID, frozenID, 1, &pb.Versions{Snapshot: uint64(world), AccessRevision: uint64(access), InputRevision: uint64(b.Version + 1), ConfigRevision: uint64(config)},
 		jobs.Meta{Thread: thread, Round: b.Round, Position: b.Version + 1, Battle: b.No, Day: day}, time.Now().Add(6*time.Hour))
 }
 

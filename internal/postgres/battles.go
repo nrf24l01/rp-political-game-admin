@@ -223,16 +223,17 @@ type BattleSnapshotPart struct {
 
 // BattleInputSnapshot lists every part of the latest revision of every
 // stored input of one round, stable order: the full text of each message
-// travels, nothing is dropped and nothing is duplicated.
-func (r *Repo) BattleInputSnapshot(ctx context.Context, tx pgx.Tx, thread, round int64) ([]BattleSnapshotPart, error) {
+// travels, nothing is dropped and nothing is duplicated. An input without
+// a published revision (legacy) carries the click's game day.
+func (r *Repo) BattleInputSnapshot(ctx context.Context, tx pgx.Tx, thread, round int64, day string) ([]BattleSnapshotPart, error) {
 	rows, err := tx.Query(ctx, `select bi.msg_id,bi.rev,bi.part_no,bi.side,bi.body,
-			coalesce(pr.game_day::text, bi.sent_at::date::text)
+			coalesce(pr.game_day::text, $3::text)
 		from battle_input bi
 		left join pub_revision pr on pr.game_id=1 and pr.msg_id=bi.msg_id and pr.rev=bi.rev
 		where bi.game_id=1 and bi.thread_id=$1 and bi.round_no=$2
 		  and bi.rev=(select max(bi2.rev) from battle_input bi2
 			where bi2.game_id=1 and bi2.thread_id=$1 and bi2.round_no=$2 and bi2.msg_id=bi.msg_id)
-		order by bi.msg_id,bi.part_no`, thread, round)
+		order by bi.msg_id,bi.part_no`, thread, round, day)
 	if err != nil {
 		return nil, err
 	}
@@ -260,6 +261,27 @@ func (r *Repo) InsertFrozen(ctx context.Context, tx pgx.Tx, id string, thread, r
 func (r *Repo) FrozenExists(ctx context.Context, tx pgx.Tx, id string) (bool, error) {
 	var ok bool
 	err := tx.QueryRow(ctx, `select exists(select 1 from frozen where id=$1)`, id).Scan(&ok)
+	return ok, err
+}
+
+// PinnedWorld returns the newest world snapshot seq not ahead of the ready
+// counter: the battle calculation reads exactly this world projection,
+// never the still-building head. The second result tells whether any
+// snapshot exists at all (seq 0 is a legitimate projection).
+func (r *Repo) PinnedWorld(ctx context.Context, tx pgx.Tx, ready int64) (int64, bool, error) {
+	var seq int64
+	err := tx.QueryRow(ctx, `select coalesce(max(seq),-1) from snapshot where game_id=1 and seq<=$1`, ready).Scan(&seq)
+	if err != nil || seq < 0 {
+		return 0, false, err
+	}
+	return seq, true, nil
+}
+
+// WorldSnapshotExists tells whether the exact world snapshot a job expects
+// is already materialized.
+func (r *Repo) WorldSnapshotExists(ctx context.Context, tx pgx.Tx, seq int64) (bool, error) {
+	var ok bool
+	err := tx.QueryRow(ctx, `select exists(select 1 from snapshot where game_id=1 and seq=$1)`, seq).Scan(&ok)
 	return ok, err
 }
 

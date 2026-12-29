@@ -163,6 +163,19 @@ func TestBattleSnapshotStableAcrossChanges(t *testing.T) {
 	}))
 	var first *pb.Job
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		// The world projection the calculation pins its context to.
+		var ready int64
+		if err := tx.QueryRow(ctx, `select ready from game where id=1`).Scan(&ready); err != nil {
+			return err
+		}
+		facts, merr := json.Marshal(g.Scenario.Initial())
+		if merr != nil {
+			return merr
+		}
+		if _, err := tx.Exec(ctx, `insert into snapshot(game_id,seq,game_day,facts,plans,source_map)
+			values(1,$1,'1936-06-02',$2,'[]','{}') on conflict (game_id,seq) do nothing`, ready, facts); err != nil {
+			return err
+		}
 		var err error
 		first, err = g.freezeRound(ctx, tx, 30, 900)
 		return err
