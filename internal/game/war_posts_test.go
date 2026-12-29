@@ -260,6 +260,49 @@ func TestWarHostPlaysLikeCountry(t *testing.T) {
 	}
 }
 
+// TestWarTwoPartsOneRevision proves: both [A]/[B] parts of one host message
+// share one battle_input revision (the snapshot keeps every part, not only
+// the last one), an edit of the message opens a new revision whose latest
+// state stays one part, and a repeated identical edit neither opens a
+// revision nor rewrites the вводная.
+func TestWarTwoPartsOneRevision(t *testing.T) {
+	g, _, _, ctx := warFixture(t, "1936-06-02")
+	db := g.DB
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 7, Message: client.Message{ID: 7, Chat: -100, Thread: 20, Topic: "Японо-китайский конфликт", User: 900, Text: "/bind_war", Sent: time.Now()}}))
+	// The host's two-part вводная: the typed [A]/[B] marking of the host
+	// is explicit, both parts land in one revision.
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 8, Message: client.Message{ID: 12, Chat: -100, Thread: 20, User: 900, Text: "[A] Приказ наступать [B] Приказ обороняться", Sent: time.Now()}}))
+	var parts, revs int
+	testkit.Must(t, db.QueryRow(ctx, `select count(*),count(distinct rev) from battle_input where msg_id=12`).Scan(&parts, &revs))
+	if parts != 2 || revs != 1 {
+		t.Fatalf("two-part вводная: parts=%d revs=%d", parts, revs)
+	}
+	// The edit is a new revision with a single part; the latest revision
+	// keeps exactly that one part.
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 9, Message: client.Message{ID: 12, Chat: -100, Thread: 20, User: 900, Text: "Единый приказ наступать", Sent: time.Now(), Edited: time.Now()}}))
+	testkit.Must(t, db.QueryRow(ctx, `select count(distinct rev) from battle_input where msg_id=12`).Scan(&revs))
+	if revs != 2 {
+		t.Fatalf("edited revisions=%d", revs)
+	}
+	var latest int
+	testkit.Must(t, db.QueryRow(ctx, `select count(*) from battle_input where msg_id=12
+		and rev=(select max(rev) from battle_input where msg_id=12)`).Scan(&latest))
+	if latest != 1 {
+		t.Fatalf("edited latest parts=%d", latest)
+	}
+	var prevs int
+	testkit.Must(t, db.QueryRow(ctx, `select count(*) from pub_revision where msg_id=12`).Scan(&prevs))
+	// The same edit repeated changes nothing: no new revision, the вводная
+	// of the standing revision is not rewritten.
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 10, Message: client.Message{ID: 12, Chat: -100, Thread: 20, User: 900, Text: "Единый приказ наступать", Sent: time.Now(), Edited: time.Now()}}))
+	var posts, rows int
+	testkit.Must(t, db.QueryRow(ctx, `select count(*) from pub_revision where msg_id=12`).Scan(&posts))
+	testkit.Must(t, db.QueryRow(ctx, `select count(*) from battle_input where msg_id=12`).Scan(&rows))
+	if posts != prevs || rows != parts+latest {
+		t.Fatalf("repeat edit wrote again: posts=%d (was %d) rows=%d", posts, prevs, rows)
+	}
+}
+
 // TestClosedWarAcceptsNothing proves: a closed conflict accepts no
 // messages and writes nothing globally — no reply, no event, no link.
 func TestClosedWarAcceptsNothing(t *testing.T) {

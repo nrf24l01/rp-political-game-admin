@@ -730,23 +730,15 @@ func (g *Game) appendPart(ctx context.Context, tx pgx.Tx, thread, msg, author in
 		return ErrRoundFrozen
 	}
 	// A non-empty incoming side is the marking the author typed ([A]/[B]
-	// or /a, /b). Priority: the typed marking wins, but a player never
-	// commands the enemy: a player's marking of the opposite side is
-	// dropped and the input falls through to their own side. The
-	// historical tag of the message itself comes next: a current
-	// getChatMember hint is never substituted into history. The real
-	// assignment of the author decides the rest.
+	// or /a, /b). Only the host may impose it: any other author — a
+	// player of a battle party or of a third country alike — has his
+	// typed marking dropped entirely, and the side is resolved from the
+	// historical tag of the message and then the real assignment. The
+	// historical tag of the message itself comes before the assignment: a
+	// current getChatMember hint is never substituted into history.
 	marked := side != ""
 	if side != "" && !authorIsAdmin {
-		if code, err := g.repo.InputAuthorCountry(ctx, tx, author); err == nil && code != "" {
-			other := b.PartyB
-			if side == "B" {
-				other = b.PartyA
-			}
-			if code == other {
-				side = ""
-			}
-		}
+		side = ""
 	}
 	if side == "" && historicalTag != "" {
 		if code, err := g.repo.TitleByTag(ctx, tx, strings.TrimPrefix(strings.TrimSpace(historicalTag), "@")); err == nil && code != "" {
@@ -780,6 +772,14 @@ func (g *Game) appendPart(ctx context.Context, tx pgx.Tx, thread, msg, author in
 	rev, err := g.repo.NextBattleInputRev(ctx, tx, thread, b.Round, msg)
 	if err != nil {
 		return err
+	}
+	if part > 0 {
+		// The earlier parts of the same message were just recorded by the
+		// same loop: the revision counter already counts them, so step
+		// back onto the revision of the first part instead of opening a
+		// new one (a fresh max(rev)+1 would hide the earlier parts from
+		// BattleInputSnapshot, which keeps only the latest revision).
+		rev--
 	}
 	st, err := g.repo.State(ctx, tx)
 	if err != nil {

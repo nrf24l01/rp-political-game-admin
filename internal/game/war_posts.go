@@ -89,6 +89,13 @@ func (g *Game) appendWarPost(ctx context.Context, tx pgx.Tx, p postgres.WarPost,
 			country = c
 		}
 	}
+	// A same-content or stale edit produces no new revision: the вводная
+	// of the existing one must not be rewritten. Compare the latest
+	// pub_revision before and after the append.
+	before, err := g.repo.LatestRevision(ctx, tx, p.Msg)
+	if err != nil {
+		before = 0
+	}
 	if err := g.appendPost(ctx, tx, Post{ID: p.Msg, User: p.User, Update: p.Update, Body: p.Body,
 		Origin: origin, Country: country, Sent: p.Sent, Edited: p.Edited, SenderTag: p.Tag,
 		Day: p.Day, Dated: true}); err != nil {
@@ -97,7 +104,15 @@ func (g *Game) appendWarPost(ctx context.Context, tx pgx.Tx, p postgres.WarPost,
 	if err := g.repo.LinkWarPost(ctx, tx, p.Thread, p.Msg); err != nil {
 		return err
 	}
-	var err error
+	after, err := g.repo.LatestRevision(ctx, tx, p.Msg)
+	if err != nil {
+		after = 0
+	}
+	if after == before {
+		// appendPost stored nothing new: the вводная already stands.
+		return nil
+	}
+	err = nil
 	for i, part := range splitSides(p.Body) {
 		// The host is a participant like any player: his powers never turn
 		// the post into an arbiter decision. Only his own typed marking is
