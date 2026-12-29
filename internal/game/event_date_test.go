@@ -81,7 +81,7 @@ func TestEventDateMissing(t *testing.T) {
 		t.Fatalf("replies: %d", n)
 	}
 	out := fm.sent[0]
-	if out.Reply != 11 || out.Text != "сообщение не обработано, нет времени" {
+	if out.Reply != 11 || out.Text != eventDateMissingReply {
 		t.Fatalf("reply wrong: %+v", out)
 	}
 	var n int
@@ -99,7 +99,7 @@ func TestEventDateProviderFailure(t *testing.T) {
 	g, fm, calls, queue, ctx := dateFixture(t)
 	*queue = []stubDate{{err: errors.New("provider_unavailable")}, {day: "1936-08-01"}}
 	postEvents(t, g, 1, 11, "Первое сообщение. 1 августа 1936")
-	if n := len(fm.sent); n != 1 || !strings.Contains(fm.sent[0].Text, "недоступен") {
+	if n := len(fm.sent); n != 1 || !strings.Contains(fm.sent[0].Text, "Сейчас не удалось") {
 		t.Fatalf("provider reply: %+v", fm.sent)
 	}
 	var revisions int

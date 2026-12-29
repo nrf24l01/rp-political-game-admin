@@ -147,12 +147,24 @@ func (g *Game) appendWarPost(ctx context.Context, tx pgx.Tx, p postgres.WarPost,
 // dated events, conflict links and вводные, atomically with the bind.
 // Only accepted posts leave the buffer: a message whose probe failed or
 // found no date stays buffered and is retried by the next authorized bind.
-// The host sees one fixed refusal per undated message in reply to the
-// buffered original — the same answer the live events branch gives — so a
-// silent skip is never mistaken for a saved event.
+// The host sees one fixed reply per undated message in reply to the
+// buffered original — the provider-failure request or the no-date refusal,
+// the same answer the live events branch gives — so a silent skip is never
+// mistaken for a saved event.
 func (g *Game) applyWarBuffer(ctx context.Context, tx pgx.Tx, chat, thread int64, items []postgres.WarBuffered, outs *[]telegram.Out) error {
 	for _, it := range items {
-		if it.Err != nil || !validEventDay(it.Day) {
+		if it.Err != nil {
+			// A provider failure is a retryable processing error, not the
+			// absence of a date: the message stays buffered for the next
+			// authorized bind, and the host gets the repeat-by-edit
+			// request a live post with a failed probe receives. The
+			// replay never edits the buffered original and never reacts
+			// to it.
+			*outs = append(*outs, telegram.Out{Chat: chat, Thread: thread,
+				Reply: it.Item.Msg, Text: eventDateProviderReply})
+			continue
+		}
+		if !validEventDay(it.Day) {
 			// No date verdict: the message stays buffered for the next
 			// authorized bind, and the host gets the same fixed refusal a
 			// live post without a date receives. The replay never edits

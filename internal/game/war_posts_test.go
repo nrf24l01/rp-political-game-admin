@@ -93,7 +93,21 @@ func TestWarBufferWithoutDateStays(t *testing.T) {
 		}
 		return "1936-06-03", nil
 	}
+	// A fresh messenger captures the bind: the buffered probe failure must
+	// be answered with the retry-by-edit request in reply to the buffered
+	// original.
+	fm := &fakeMessenger{}
+	g.SetMessenger(fm)
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 5, Message: client.Message{ID: 5, Chat: -100, Thread: 20, Topic: "Японо-китайский конфликт", User: 900, Text: "/bind_war", Sent: time.Now()}}))
+	var providerReplied bool
+	for _, out := range fm.sent {
+		if out.Reply != 0 && out.Text == eventDateProviderReply {
+			providerReplied = true
+		}
+	}
+	if !providerReplied {
+		t.Fatalf("no provider-failure reply on buffered bind: %+v", fm.sent)
+	}
 	var links int
 	testkit.Must(t, db.QueryRow(ctx, `select count(*) from war_post where thread_id=20`).Scan(&links))
 	if links != 1 {
@@ -203,7 +217,7 @@ func TestWarLivePostMissingDate(t *testing.T) {
 		t.Fatalf("no refusal reply")
 	}
 	out := fm.sent[len(fm.sent)-1]
-	if out.Reply != 10 || out.Text != "сообщение не обработано, нет времени" {
+	if out.Reply != 10 || out.Text != eventDateMissingReply {
 		t.Fatalf("refusal wrong: %+v", out)
 	}
 	var n int

@@ -107,14 +107,17 @@ type eventDateProbe struct {
 	Err    error
 }
 
-// eventDateMissingReply is the exact fixed answer to a post without a usable
-// signature date. The post is never edited and never reacted to.
-const eventDateMissingReply = "сообщение не обработано, нет времени"
+// eventDateMissingReply is the exact fixed answer to a post whose probe
+// found no usable signature date. The post is never edited and never
+// reacted to; the request names the repeat-by-edit path.
+const eventDateMissingReply = "Не удалось распознать игровую дату. Отредактируйте сообщение и укажите дату в конце, например: 13.01.1936."
 
-// eventDateProviderReply asks for a repeat by edit. Telegram rejects an edit
+// eventDateProviderReply is the fixed answer when the date could not be
+// verified at all (no probe ran, the provider failed): a retryable
+// processing error, not the absence of a date. Telegram rejects an edit
 // that does not change the text, so the request names a real change. The
 // message is never edited by the bot itself.
-const eventDateProviderReply = "Не удалось определить дату публикации: сервис временно недоступен. Повторите попытку позже, отредактировав сообщение (текст должен фактически измениться)."
+const eventDateProviderReply = "Сейчас не удалось проверить игровую дату. Попробуйте чуть позже: измените текст исходного сообщения и сохраните его."
 
 // probeEventDate resolves the signature date of one candidate events post
 // before the game-locked transaction: a model call never runs inside it. Only
@@ -249,11 +252,13 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, probe ev
 			return nil
 		}
 		// The probe verdict decides the fate of the post, exactly like the
-		// events branch: no record without a verified signature date, the
-		// same fixed refusal and the same repeat-by-edit request.
+		// events branch: no record without a verified signature date. A
+		// post that was never probed (no resolver, no verdict) is a
+		// retryable processing failure and asks for the repeat-by-edit
+		// retry; a probed post without a date gets the fixed refusal.
 		if !probe.Probed {
 			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "war", "", "date_unverified")
-			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Reply: m.ID, Text: eventDateMissingReply})
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Reply: m.ID, Text: eventDateProviderReply})
 			return nil
 		}
 		if probe.Err != nil {
@@ -290,7 +295,7 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, probe ev
 		// date has no place in the chronicle.
 		if !probe.Probed {
 			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "events", "", "date_unverified")
-			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Reply: m.ID, Text: eventDateMissingReply})
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Reply: m.ID, Text: eventDateProviderReply})
 			return nil
 		}
 		if probe.Err != nil {
