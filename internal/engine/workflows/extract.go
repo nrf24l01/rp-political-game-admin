@@ -61,6 +61,38 @@ func (s *Service) extract(ctx context.Context, in domain.Input) (*pb.PublicResul
 		return nil, nil, worker.ErrInvalid
 	}
 	x := *accepted
+	// A war post is a public chronicle of statements: the model may never
+	// install a fact from it. Every set/add goes out as a report; when the
+	// value cannot stand as a report, the verbatim quote moves to
+	// unresolved. The transformed extraction passes the same strict
+	// validation; anything defective keeps the strict rejection.
+	if src.WarPost {
+		kept := make([]domain.Effect, 0, len(x.Effects))
+		var moved []string
+		changed := false
+		for _, e := range x.Effects {
+			if e.Op == "set" || e.Op == "add" {
+				rep := e
+				rep.Op = "report"
+				cand := domain.Extraction{Effects: append(slices.Clone(kept), rep), Unresolved: append(slices.Clone(x.Unresolved), moved...)}
+				if domain.ValidateExtraction(src, cand, facts, entities, countries) == nil {
+					kept = cand.Effects
+				} else if !slices.Contains(x.Unresolved, e.Quote) && !slices.Contains(moved, e.Quote) {
+					moved = append(moved, e.Quote)
+				}
+				changed = true
+				continue
+			}
+			kept = append(kept, e)
+		}
+		if changed {
+			cand := domain.Extraction{Effects: kept, Unresolved: append(slices.Clone(x.Unresolved), moved...)}
+			if domain.ValidateExtraction(src, cand, facts, entities, countries) != nil {
+				return nil, nil, fmt.Errorf("%w: extract rules failed: a war post carries only statements, never installed facts", runtime.ErrInvalid)
+			}
+			x = cand
+		}
+	}
 	ex := &pb.Extraction{Unresolved: append([]string{}, x.Unresolved...)}
 	for _, e := range x.Effects {
 		ex.Effects = append(ex.Effects, &pb.Effect{Subject: e.Subject, Key: e.Key, Op: e.Op, Value: e.Value, Quote: e.Quote, At: e.At})
@@ -79,7 +111,13 @@ func demoteUnconfirmedReports(x *domain.Extraction, src domain.Source, facts []d
 	for _, e := range x.Effects {
 		if unconfirmedPolicyReport(src, e, facts, entities, countries) {
 			demoted = true
-			if !slices.Contains(x.Unresolved, e.Quote) && !slices.Contains(moved, e.Quote) {
+			if e.Op == "set" {
+				// A policy statement is never an installed fact: an
+				// ungrounded set on the sole source country goes out as a
+				// report with the same value and quote.
+				e.Op = "report"
+				kept = append(kept, e)
+			} else if !slices.Contains(x.Unresolved, e.Quote) && !slices.Contains(moved, e.Quote) {
 				moved = append(moved, e.Quote)
 			}
 			continue
@@ -98,13 +136,14 @@ func demoteUnconfirmedReports(x *domain.Extraction, src domain.Source, facts []d
 }
 
 // unconfirmedPolicyReport matches exactly one salvageable case: a policy
-// report whose subject resolves to a known catalog country but whose exact,
-// non-empty quote never names the subject, so the domain rejects the effect
-// with ErrEntity. The report is not accepted; only its verbatim quote may
-// move to unresolved. Invented quotes, unknown subjects and every other
-// defect fall through to the strict validation and repair path.
+// effect (op=set or op=report) whose subject resolves to a known catalog
+// country but whose exact, non-empty quote never names the subject, so the
+// domain rejects the effect with ErrEntity. A set is demoted to a report; a
+// report's verbatim quote moves to unresolved. Invented quotes, unknown
+// subjects and every other defect fall through to the strict validation
+// and repair path.
 func unconfirmedPolicyReport(src domain.Source, e domain.Effect, facts []domain.Fact, entities map[string][]string, countries map[string]bool) bool {
-	if e.Key != "policy" || e.Op != "report" {
+	if e.Key != "policy" || e.Op != "set" && e.Op != "report" {
 		return false
 	}
 	if strings.TrimSpace(e.Quote) == "" || !strings.Contains(src.Text, e.Quote) {

@@ -50,6 +50,13 @@ func (r *Repo) SnapshotFacts(ctx context.Context, tx pgx.Tx, seq int64) ([]byte,
 	return facts, err
 }
 
+// IsWarPost reports whether the message is accepted into the war chronicle.
+func (r *Repo) IsWarPost(ctx context.Context, tx pgx.Tx, msg int64) (bool, error) {
+	var ok bool
+	err := tx.QueryRow(ctx, `select exists(select 1 from war_post where msg_id=$1)`, msg).Scan(&ok)
+	return ok, err
+}
+
 // VisibleRefs keeps only source IDs visible in the pinned snapshot.
 func (r *Repo) VisibleRefs(ctx context.Context, tx pgx.Tx, snapshot int64, day string, refs []string) ([]string, error) {
 	rows, err := tx.Query(ctx, visiblePosts+`select id from posts where id=any($3)`, snapshot, day, refs)
@@ -65,6 +72,24 @@ func (r *Repo) VisibleRefs(ctx context.Context, tx pgx.Tx, snapshot int64, day s
 
 func (r *Repo) ContextSources(ctx context.Context, tx pgx.Tx, snapshot int64, day, query string, required, related, patterns []string, country string) ([]SourceRow, error) {
 	rows, err := tx.Query(ctx, visiblePosts+contextPosts, snapshot, day, query, required, related, patterns, country)
+	if err != nil {
+		return nil, err
+	}
+	return collectSources(rows)
+}
+
+// ContextBattleSources is the battle variant of ContextSources: only the
+// required refs and the party-related picks. No unconditional newest-post
+// bucket and no country bucket: the whole-world tail never enters a battle
+// digest, and the conflict history travels through the round inputs.
+const battleContextPosts = `, picks as (
+	select id,0 priority from posts where id=any($3)
+	union all (select id,1 from posts where id=any($4) or body ~* any($5::text[])` + newest + `limit 40)
+) ` + publicFields + `join (select id,min(priority) priority from picks group by id) picked using(id)
+	order by priority,game_day desc,posted_at desc,msg_id desc`
+
+func (r *Repo) ContextBattleSources(ctx context.Context, tx pgx.Tx, snapshot int64, day string, required, related, patterns []string) ([]SourceRow, error) {
+	rows, err := tx.Query(ctx, visiblePosts+battleContextPosts, snapshot, day, required, related, patterns)
 	if err != nil {
 		return nil, err
 	}

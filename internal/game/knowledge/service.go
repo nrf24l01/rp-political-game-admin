@@ -354,6 +354,33 @@ func (s *Service) Public(ctx context.Context, tx pgx.Tx, r *jobs.Run, query stri
 	if r.Meta.Country != "" {
 		ids[r.Meta.Country] = true
 	}
+	battle := r.Job.Kind == bus.Battle
+	var patterns []string
+	if battle {
+		// The battle digest serves the two bound sides only: their facts,
+		// their reports and the objects they hold. The parties come from the
+		// frozen round input (s.Battles.Input), never from the mutable
+		// battle row; history travels separately through the round inputs
+		// (A, B, unknown, overrides) and must not be duplicated here.
+		round, err := s.Battles.Input(ctx, tx, r)
+		if err != nil {
+			return domain.Context{}, err
+		}
+		parties := []string{round.PartyA, round.PartyB}
+		if round.PartyA == "" || round.PartyB == "" {
+			return domain.Context{}, ErrInvalid
+		}
+		for _, p := range parties {
+			ids[p] = true
+		}
+		patterns = namePatterns(cat, parties)
+		c.State = s.battleState(w, c.State, r.Meta.Day, parties)
+		if s.Scenario.Version == "training-1936-v1" {
+			// The training map is the tutorial's fiction: its places and its
+			// SC.* demo entries never travel into a battle digest.
+			c.Places = nil
+		}
+	}
 	// Preserve the last confirmed predecessor for each affected location
 	// even if more than six incidental mentions followed it.
 	previous := map[string]domain.Fact{}
@@ -369,7 +396,7 @@ func (s *Service) Public(ctx context.Context, tx pgx.Tx, r *jobs.Run, query stri
 		}
 		area := f.Key == "control" || f.Key == "defense"
 		owner, _, _ := strings.Cut(f.Subject, ".")
-		if ids[f.Subject] || ids[owner] || area && r.Job.Kind == bus.Battle {
+		if ids[f.Subject] || ids[owner] {
 			related = append(related, f.Ref)
 			if area && (f.Status == "" || f.Status == "known") && f.Until >= previous[f.Subject].Until {
 				previous[f.Subject] = f
@@ -380,17 +407,71 @@ func (s *Service) Public(ctx context.Context, tx pgx.Tx, r *jobs.Run, query stri
 		required = append(required, f.Ref)
 	}
 	for _, f := range w.Reports {
-		if f.Since <= c.Date && (ids[f.Subject] || r.Job.Kind == bus.Battle) {
+		if f.Since <= c.Date && ids[f.Subject] {
 			related = append(related, f.Ref)
 		}
 	}
-	rows, err := s.Repo.ContextSources(ctx, tx, int64(r.Job.Expected.Snapshot), r.Meta.Day, strings.TrimSpace(query),
-		required, related, namePatterns(cat, slices.Collect(maps.Keys(ids))), r.Meta.Country)
+	var rows []postgres.SourceRow
+	if battle {
+		rows, err = s.Repo.ContextBattleSources(ctx, tx, int64(r.Job.Expected.Snapshot), r.Meta.Day,
+			required, related, patterns)
+	} else {
+		rows, err = s.Repo.ContextSources(ctx, tx, int64(r.Job.Expected.Snapshot), r.Meta.Day, strings.TrimSpace(query),
+			required, related, namePatterns(cat, slices.Collect(maps.Keys(ids))), r.Meta.Country)
+	}
 	if err != nil {
 		return domain.Context{}, err
 	}
 	c.Evidence = s.attachTagHints(ctx, tx, rows)
 	return c, s.RecordPublic(ctx, tx, r, slices.Collect(maps.Keys(c.Allowed())))
+}
+
+// battleState keeps only what the two sides may see at the digest: real
+// facts and reports of the parties and the objects they hold, with the
+// training scenario's demo entries (SC.*) dropped. Reports keep their
+// status, so a statement never reads as an installed fact.
+func (s *Service) battleState(w domain.World, state []domain.Fact, day string, parties []string) []domain.Fact {
+	training := s.Scenario.Version == "training-1936-v1"
+	demo := func(f domain.Fact) bool {
+		return strings.HasPrefix(f.Subject, "SC.") || training && strings.HasPrefix(f.Ref, "SC.")
+	}
+	party := map[string]bool{}
+	for _, p := range parties {
+		party[p] = true
+	}
+	inParty := func(value string) bool {
+		for _, p := range strings.Split(value, ",") {
+			if party[strings.TrimSpace(p)] {
+				return true
+			}
+		}
+		return false
+	}
+	controlled := map[string]bool{}
+	for _, f := range state {
+		if !demo(f) && f.Key == "control" && party[strings.TrimSpace(f.Value)] {
+			controlled[f.Subject] = true
+		}
+	}
+	related := func(f domain.Fact) bool {
+		owner, _, _ := strings.Cut(f.Subject, ".")
+		return party[owner] || party[f.Subject] || controlled[f.Subject] || f.Key == "parties" && inParty(f.Value)
+	}
+	var out []domain.Fact
+	for _, f := range state {
+		if !demo(f) && related(f) {
+			out = append(out, f)
+		}
+	}
+	for _, rp := range w.Reports {
+		if rp.Since > day || rp.Until != "" && day >= rp.Until {
+			continue
+		}
+		if !demo(rp) && related(rp) {
+			out = append(out, rp)
+		}
+	}
+	return out
 }
 
 func (s *Service) RecordPublic(ctx context.Context, tx pgx.Tx, r *jobs.Run, ids []string) error {
@@ -576,7 +657,11 @@ func (s *Service) readSearch(ctx context.Context, tx pgx.Tx, r *jobs.Run, q *pb.
 }
 
 func (s *Service) readSources(ctx context.Context, tx pgx.Tx, r *jobs.Run, q *pb.Sources) (domain.Page, error) {
-	a, err := s.evidenceAllowed(ctx, tx, r)
+	// Allowed (not evidenceAllowed alone): for a battle it also carries the
+	// frozen round input IDs, so the model can re-read a real public event
+	// of this battle by ID. The snapshot registry still filters private or
+	// unknown revisions; a granted ID absent from the snapshot returns nothing.
+	a, err := s.Allowed(ctx, tx, r)
 	if err != nil {
 		return domain.Page{}, err
 	}

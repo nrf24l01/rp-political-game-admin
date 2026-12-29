@@ -82,6 +82,16 @@ func (g *Game) prepare(ctx context.Context, tx pgx.Tx, r *Run) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		// A war-post record is a public chronicle of statements: only a
+		// positive Telegram message id is classified; a negative one (an
+		// import) is never restricted.
+		if r.Meta.Msg > 0 {
+			war, werr := g.repo.IsWarPost(ctx, tx, r.Meta.Msg)
+			if werr != nil {
+				return nil, werr
+			}
+			src.WarPost = war
+		}
 		in.Date, in.Source = src.Date, &src
 		raw, err := g.repo.ProjectionState(ctx, tx, r.Generation, r.Meta.Position-1)
 		if err != nil {
