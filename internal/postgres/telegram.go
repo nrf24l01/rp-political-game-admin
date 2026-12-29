@@ -149,10 +149,13 @@ type BufferItem struct {
 }
 
 func (r *Repo) PutBuffer(ctx context.Context, tx pgx.Tx, thread, msg, author int64, tag, body string, sent time.Time, edited *time.Time, expires time.Time, updateID int64) error {
+	// An out-of-date redelivery must never overwrite a newer edit the
+	// buffer already kept: the stored body stays the newest one, so a
+	// bind later replays the correction, not the stale original.
 	_, err := tx.Exec(ctx, `insert into thread_buffer(game_id,thread_id,msg_id,author_id,body,sender_tag,sent_at,edited_at,expires_at,update_id)
 		values(1,$1,$2,$3,$4,$5,$6,$7,$8,$9)
 		on conflict(game_id,thread_id,msg_id) do update set body=excluded.body,sender_tag=excluded.sender_tag,edited_at=excluded.edited_at,update_id=excluded.update_id
-		where thread_buffer.edited_at is null or excluded.edited_at >= thread_buffer.edited_at`,
+		where excluded.edited_at is not null and (thread_buffer.edited_at is null or excluded.edited_at > thread_buffer.edited_at)`,
 		thread, msg, author, body, tag, sent, edited, expires, updateID)
 	return err
 }

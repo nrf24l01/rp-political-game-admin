@@ -107,7 +107,7 @@ func (g *Game) mainMenu(ctx context.Context, tx pgx.Tx, user, chat, edit int64) 
 		})
 	}
 	return g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("menu_main"), [][]uiButton{
-		{btn("btn_state_short", "menu:state"), btn("btn_battles_short", "menu:battles"), btn("btn_secrets_short", "menu:secrets")},
+		{btn("btn_state_short", "menu:state"), btn("btn_wars_short", "menu:wars"), btn("btn_secrets_short", "menu:secrets")},
 		{btn("btn_schedule_short", "menu:schedule"), btn("btn_players", "menu:players"), btn("btn_import", "menu:import")},
 		{btn("btn_ask", "flow:ask"), btn("btn_help", "menu:help")},
 	})
@@ -116,20 +116,36 @@ func (g *Game) mainMenu(ctx context.Context, tx pgx.Tx, user, chat, edit int64) 
 func (g *Game) menuSection(ctx context.Context, tx pgx.Tx, user, chat, edit int64, section string) ([]telegram.Out, error) {
 	back := [][]uiButton{{btn("btn_back", "menu:main"), btn("btn_cancel", "menu:main")}}
 	switch section {
-	case "battles":
-		battles, err := g.repo.BattleList(ctx, tx, 10)
+	case "wars":
+		items, err := g.repo.BattleList(ctx, tx, 20)
 		if err != nil {
 			return nil, err
 		}
-		var textList []menus.Data
 		var btnRows [][]uiButton
-		for _, b := range battles {
-			textList = append(textList, menus.Data{"No": b.No, "Round": b.Round, "Status": b.Status, "Inputs": b.Inputs})
-			btnRows = append(btnRows, []uiButton{{text: fmt.Sprintf("B%d · раунд %d · %s", b.No, b.Round, b.Status), command: fmt.Sprintf("battle:%d", b.No)}})
+		seen := map[int64]bool{}
+		for _, it := range items {
+			if seen[it.No] {
+				// One war — one entry: only the newest state of a thread
+				// is shown, no technical rounds.
+				continue
+			}
+			seen[it.No] = true
+			handle, herr := g.repo.BattleHandle(ctx, tx, it.No)
+			if herr != nil {
+				continue
+			}
+			row, berr := g.battle(ctx, tx, handle.Thread)
+			if berr != nil {
+				continue
+			}
+			title := g.warTitle(ctx, tx, handle.Thread, row.PartyA, row.PartyB)
+			btnRows = append(btnRows, []uiButton{{text: title, command: fmt.Sprintf("battle:%d", it.No)}})
 		}
-		text := menus.Text("menu_battles", menus.Data{"Battles": textList})
-		btnRows = append(btnRows, back...)
-		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, text, btnRows)}, nil
+		if len(btnRows) == 0 {
+			btnRows = append(btnRows, []uiButton{{text: menus.Text("wars_empty"), command: "menu:wars"}})
+		}
+		btnRows = append(btnRows, back[0])
+		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("menu_wars"), btnRows)}, nil
 	case "battle":
 		return nil, errors.New("battle_requires_id")
 	case "secrets":
@@ -210,26 +226,74 @@ func truncateRunes(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
-func (g *Game) battleDetail(ctx context.Context, tx pgx.Tx, user, chat, edit, no int64) ([]telegram.Out, error) {
+// warTitle is the user-facing war name: the actual topic title; without it
+// the names of the two countries; never a technical number.
+func (g *Game) warTitle(ctx context.Context, tx pgx.Tx, thread int64, a, b string) string {
+	if t, err := g.repo.ThreadTitle(ctx, tx, thread); err == nil && strings.TrimSpace(t) != "" {
+		return strings.TrimSpace(t)
+	}
+	a, b = g.warCountryLabel(ctx, tx, a), g.warCountryLabel(ctx, tx, b)
+	switch {
+	case a != "" && b != "":
+		return a + " против " + b
+	case a != "":
+		return a
+	case b != "":
+		return b
+	}
+	return "Война"
+}
+
+// warCountryLabel renders a party as the stored country name, the code as
+// the fallback.
+func (g *Game) warCountryLabel(ctx context.Context, tx pgx.Tx, code string) string {
+	if code == "" {
+		return ""
+	}
+	if c, err := g.repo.CountryDetail(ctx, tx, code); err == nil && c.Title != "" {
+		return c.Title
+	}
+	return code
+}
+
+// warStatus is the Russian, user-facing state of a war. The internal
+// statuses never leak into the UI.
+func warStatus(status string) string {
+	switch status {
+	case "closed":
+		return "завершена"
+	case "frozen":
+		return "идёт расчёт"
+	}
+	return "активна"
+}
+
+func (g *Game) warDetail(ctx context.Context, tx pgx.Tx, user, chat, edit, no int64) ([]telegram.Out, error) {
 	d, err := g.repo.BattleDetail(ctx, tx, no)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("invalid"), [][]uiButton{{btn("btn_back", "menu:battles")}})}, nil
+		return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("invalid"), [][]uiButton{{btn("btn_back", "menu:wars")}})}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	text := menus.Text("battle_detail", menus.Data{"No": no, "Round": d.Round, "Status": d.Status, "Inputs": d.Inputs, "Thread": d.Thread})
+	title := g.warTitle(ctx, tx, d.Thread, d.A, d.B)
+	text := menus.Text("war_detail", menus.Data{"Title": title, "PartyA": d.A, "PartyB": d.B, "Status": warStatus(d.Status), "Thread": d.Thread})
 	var rows [][]uiButton
-	switch d.Status {
-	case "open":
+	if d.Status != "closed" {
+		// «Рассчитать» works for both an open war and a running
+		// calculation: a repeat is refused while the job is in flight.
 		rows = append(rows, []uiButton{btn("btn_resolve", fmt.Sprintf("battle:%d:resolve", no))})
-	case "frozen":
-		rows = append(rows, []uiButton{btn("btn_rerun", fmt.Sprintf("battle:%d:resolve", no))})
+		if d.Status == "open" && d.A != "" && d.B != "" {
+			// Only an open war may be re-sided: the button carries the
+			// exact thread and round it was made for.
+			rows = append(rows, []uiButton{btn("btn_change_sides", fmt.Sprintf("bindwar:change:%d:%d", d.Thread, d.Round))})
+		}
+		// The final outcome is typed by the host personally, in their DM.
+		rows = append(rows, []uiButton{btn("btn_finish_war", fmt.Sprintf("flow:finish:%d", d.Thread))})
 	}
 	rows = append(rows,
-		[]uiButton{btn("btn_round", fmt.Sprintf("battle:%d:round", no)), btn("btn_close", fmt.Sprintf("battle:%d:close", no))},
 		[]uiButton{btn("btn_note", fmt.Sprintf("flow:note:%d", no))},
-		[]uiButton{btn("btn_back", "menu:battles"), btn("btn_main", "menu:main")},
+		[]uiButton{btn("btn_back", "menu:wars"), btn("btn_main", "menu:main")},
 	)
 	return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, text, rows)}, nil
 }
@@ -269,7 +333,7 @@ func (g *Game) startFlow(ctx context.Context, tx pgx.Tx, user, chat, edit int64,
 	rows := [][]uiButton{}
 	rows = append(rows, extra...)
 	rows = append(rows, []uiButton{btn("btn_cancel", "flow:cancel")})
-	return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text(promptKey, menus.Data{"Code": data["code"], "No": data["battle_no"]}), rows)}, nil
+	return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text(promptKey, menus.Data{"Code": data["code"]}), rows)}, nil
 }
 
 func (g *Game) secretWizard(ctx context.Context, tx pgx.Tx, user, chat, edit int64, st uiState) ([]telegram.Out, error) {
@@ -367,6 +431,15 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 				return nil, ErrInvalid
 			}
 			return g.startFlow(ctx, tx, user, chat, edit, "note", "text", "note_prompt", map[string]string{"battle_no": parts[2]})
+		case "finish":
+			if len(parts) < 3 {
+				return nil, ErrInvalid
+			}
+			thread, perr := strconv.ParseInt(parts[2], 10, 64)
+			if perr != nil || thread == 0 {
+				return nil, ErrInvalid
+			}
+			return g.startFlow(ctx, tx, user, chat, edit, "warfinish", "text", "finish_war_prompt", map[string]string{"thread": strconv.FormatInt(thread, 10)})
 		case "assign":
 			if len(parts) < 3 {
 				return nil, ErrInvalid
@@ -549,7 +622,7 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 			if err != nil {
 				return nil, err
 			}
-			text := menus.Text("bind_war_done", menus.Data{"No": row.No, "PartyA": row.PartyA, "PartyB": row.PartyB})
+			text := menus.Text("bind_war_done", menus.Data{"PartyA": row.PartyA, "PartyB": row.PartyB})
 			return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, text,
 				[][]uiButton{{btn("btn_resolve", fmt.Sprintf("battle:%d:resolve", row.No))}})}, nil
 		}
@@ -562,48 +635,38 @@ func (g *Game) runAction(ctx context.Context, tx pgx.Tx, u telegram.Update, comm
 		}
 		extra := []telegram.Out{}
 		gameChat, _ := g.groupChat(ctx, tx)
-		if action != "" {
+		if action == "resolve" {
+			// The only calculation entry: an open war is calculated, a
+			// running one is repeated. Legacy buttons of removed actions
+			// (round, close) fall through to the detail card and never
+			// close the war.
 			handle, err := g.repo.BattleHandle(ctx, tx, no)
 			if err != nil {
-				return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("invalid"), [][]uiButton{{btn("btn_back", "menu:battles")}})}, nil
+				return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("invalid"), [][]uiButton{{btn("btn_back", "menu:wars")}})}, nil
 			}
 			thread, status := handle.Thread, handle.Status
-			switch action {
-			case "resolve":
-				var err error
-				switch status {
-				case "open":
-					_, err = g.freezeRound(ctx, tx, thread, user)
-				case "frozen":
-					_, err = g.rerunRound(ctx, tx, thread, user)
-				}
-				if err != nil {
-					msg := "invalid"
-					switch err.Error() {
-					case "no_inputs":
-						msg = "check_no_inputs"
-					case "no_parties":
-						msg = "check_no_parties"
-					case "already_running":
-						msg = "check_running"
-					}
-					return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text(msg), [][]uiButton{{btn("btn_back", fmt.Sprintf("battle:%d", no))}})}, nil
-				}
-				extra = append(extra, telegram.Out{Chat: gameChat, Thread: thread, Text: menus.Text("check_started", menus.Data{"No": no})})
-			case "round":
-				row, err := g.nextRound(ctx, tx, thread)
-				if err != nil {
-					return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text("invalid"), [][]uiButton{{btn("btn_back", fmt.Sprintf("battle:%d", no))}})}, nil
-				}
-				extra = append(extra, telegram.Out{Chat: gameChat, Thread: thread, Text: menus.Text("round_started", menus.Data{"No": row.No, "Round": row.Round})})
-			case "close":
-				if err := g.closeRound(ctx, thread); err != nil {
-					return nil, err
-				}
-				extra = append(extra, telegram.Out{Chat: gameChat, Thread: thread, Text: menus.Text("round_closed")})
+			var err2 error
+			switch status {
+			case "open":
+				_, err2 = g.freezeRound(ctx, tx, thread, user)
+			case "frozen":
+				_, err2 = g.rerunRound(ctx, tx, thread, user)
 			}
+			if err2 != nil {
+				msg := "invalid"
+				switch err2.Error() {
+				case "no_inputs":
+					msg = "check_no_inputs"
+				case "no_parties":
+					msg = "check_no_parties"
+				case "already_running":
+					msg = "check_running"
+				}
+				return []telegram.Out{g.buttonsOut(ctx, tx, user, chat, edit, menus.Text(msg), [][]uiButton{{btn("btn_back", fmt.Sprintf("battle:%d", no))}})}, nil
+			}
+			extra = append(extra, telegram.Out{Chat: gameChat, Thread: thread, Text: menus.Text("check_started")})
 		}
-		out, err := g.battleDetail(ctx, tx, user, chat, edit, no)
+		out, err := g.warDetail(ctx, tx, user, chat, edit, no)
 		if err != nil {
 			return nil, err
 		}
@@ -729,17 +792,46 @@ func (g *Game) handlePrivateText(ctx context.Context, tx pgx.Tx, m telegram.Mess
 		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("secret_saved_wizard", menus.Data{"Audience": audience, "Until": st.Data["until"]})}, g.mainMenu(ctx, tx, m.User, m.Chat, 0))
 	case "note":
 		no, _ := strconv.ParseInt(st.Data["battle_no"], 10, 64)
-		round, err := g.saveNote(ctx, tx, m.User, no, m.Text)
-		if err != nil {
+		if _, err := g.saveNote(ctx, tx, m.User, no, m.Text); err != nil {
 			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
 			g.clearUI(ctx, tx, m.User)
 			return nil
 		}
 		g.clearUI(ctx, tx, m.User)
-		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("note_saved_wizard", menus.Data{"No": no, "Round": round})})
-		if detail, err := g.battleDetail(ctx, tx, m.User, m.Chat, 0, no); err == nil {
+		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("note_saved_wizard")})
+		if detail, err := g.warDetail(ctx, tx, m.User, m.Chat, 0, no); err == nil {
 			*outs = append(*outs, detail...)
 		}
+	case "warfinish":
+		// The final outcome text: only a host may submit it, and only for
+		// the war the button was made for. The war is finished by this
+		// explicit delivery alone; an ordinary host post is never final.
+		if !g.IsAdmin(m.User) {
+			g.clearUI(ctx, tx, m.User)
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("forbidden")})
+			return nil
+		}
+		thread, perr := strconv.ParseInt(st.Data["thread"], 10, 64)
+		if perr != nil || thread == 0 {
+			g.clearUI(ctx, tx, m.User)
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("invalid")})
+			return nil
+		}
+		// The finishing runs in a nested transaction with a savepoint: a
+		// failure of finishWar rolls the archive writes back to the
+		// savepoint, so no partial archiving can be committed by the
+		// enclosing game transaction. On failure the war stays open, the
+		// wizard is dropped and the host sees the retryable refusal.
+		finishErr := pgx.BeginFunc(ctx, tx, func(ftx pgx.Tx) error {
+			return g.finishWar(ctx, ftx, m.User, thread, strings.TrimSpace(m.Text))
+		})
+		if finishErr != nil {
+			g.clearUI(ctx, tx, m.User)
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("war_failed")})
+			return nil
+		}
+		g.clearUI(ctx, tx, m.User)
+		*outs = append(*outs, telegram.Out{Chat: m.Chat, Text: menus.Text("war_finished")}, g.mainMenu(ctx, tx, m.User, m.Chat, 0))
 	case "assign":
 		code := st.Data["code"]
 		user, err := strconv.ParseInt(strings.TrimSpace(m.Text), 10, 64)

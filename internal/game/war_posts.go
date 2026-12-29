@@ -74,9 +74,18 @@ func (g *Game) appendWarPost(ctx context.Context, tx pgx.Tx, p postgres.WarPost,
 	if g.IsAdmin(p.User) {
 		origin = "admin"
 	}
+	// The author's country follows the player rules: the historical tag
+	// decides first; without a tag the real assignment of the author is
+	// the fallback — the host's and the player's alike. A host whose tag
+	// resolves to a third country never becomes an arbiter decision.
 	country := ""
 	if p.Tag != "" {
 		if c, err := g.resolveAuthorTag(ctx, tx, p.User, p.Tag, p.AuthorName); err == nil && c != "" {
+			country = c
+		}
+	}
+	if country == "" {
+		if c, err := g.repo.PlayerCountryCode(ctx, tx, p.User); err == nil && c != "" {
 			country = c
 		}
 	}
@@ -90,27 +99,29 @@ func (g *Game) appendWarPost(ctx context.Context, tx pgx.Tx, p postgres.WarPost,
 	}
 	var err error
 	for i, part := range splitSides(p.Body) {
-		// The host is a participant like any player: no explicit side, no
-		// arbiter override; his marking of a foreign side falls through to
-		// his own country or to unknown.
+		// The host is a participant like any player: his powers never turn
+		// the post into an arbiter decision. Only his own typed marking is
+		// explicit — a side resolved automatically (the assignment or the
+		// historical tag) never is, and a marking of a foreign side falls
+		// through by the same appendPart rules as everywhere.
 		if perr := g.appendPart(ctx, tx, p.Thread, p.Msg, p.User, part.side, part.text,
-			p.Sent, p.Edited, p.Update, i, p.Tag, false); perr != nil {
+			p.Sent, p.Edited, p.Update, i, p.Tag, g.IsAdmin(p.User)); perr != nil {
 			err = perr
 			break
 		}
 	}
 	switch {
 	case err == nil:
-		// A later message still resolves undecided sides.
-		m := telegram.Message{ID: p.Msg, Chat: -100, Thread: p.Thread, Topic: p.Topic, User: p.User, Tag: p.Tag}
+		// A later message still resolves undecided sides. The message
+		// rides with its real chat and topic: a fallback never points at
+		// the wrong group.
+		m := telegram.Message{ID: p.Msg, Chat: p.Chat, Thread: p.Thread, Topic: p.Topic, User: p.User, Tag: p.Tag}
 		return g.tryAutoParties(ctx, tx, p.Thread, m, outs)
 	case errors.Is(err, ErrRoundFrozen):
-		// A frozen round is a user-visible state, not a successful save of
-		// the вводная; the event and the link stand.
-		if b, berr := g.battle(ctx, tx, p.Thread); berr == nil {
-			*outs = append(*outs, telegram.Out{Chat: p.Chat, Thread: p.Thread,
-				Text: menus.Text("round_frozen", menus.Data{"Round": b.Round})})
-		}
+		// A calculation in progress suspends the intake of the вводная;
+		// the event and the link stand, the war stays in the list.
+		*outs = append(*outs, telegram.Out{Chat: p.Chat, Thread: p.Thread,
+			Reply: p.Msg, Text: menus.Text("calc_suspended")})
 		return nil
 	default:
 		return err
@@ -121,9 +132,18 @@ func (g *Game) appendWarPost(ctx context.Context, tx pgx.Tx, p postgres.WarPost,
 // dated events, conflict links and вводные, atomically with the bind.
 // Only accepted posts leave the buffer: a message whose probe failed or
 // found no date stays buffered and is retried by the next authorized bind.
+// The host sees one fixed refusal per undated message in reply to the
+// buffered original — the same answer the live events branch gives — so a
+// silent skip is never mistaken for a saved event.
 func (g *Game) applyWarBuffer(ctx context.Context, tx pgx.Tx, chat, thread int64, items []postgres.WarBuffered, outs *[]telegram.Out) error {
 	for _, it := range items {
 		if it.Err != nil || !validEventDay(it.Day) {
+			// No date verdict: the message stays buffered for the next
+			// authorized bind, and the host gets the same fixed refusal a
+			// live post without a date receives. The replay never edits
+			// the buffered original and never reacts to it.
+			*outs = append(*outs, telegram.Out{Chat: chat, Thread: thread,
+				Reply: it.Item.Msg, Text: eventDateMissingReply})
 			continue
 		}
 		p := postgres.WarPost{Chat: chat, Thread: thread, Msg: it.Item.Msg, User: it.Item.Author,

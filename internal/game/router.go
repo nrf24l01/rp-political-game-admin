@@ -126,7 +126,7 @@ const eventDateProviderReply = "Не удалось определить дат�
 func (g *Game) probeEventDate(ctx context.Context, u telegram.Update) eventDateProbe {
 	m := u.Message
 	if g.dateProbe == nil || u.CallbackID != "" || m.Bot || m.Private || m.Service ||
-		strings.HasPrefix(strings.TrimSpace(m.Text), "/") {
+		!isProbeCandidateText(m.Text) {
 		return eventDateProbe{}
 	}
 	candidate, seen, err := g.repo.PeekEventsPost(ctx, g.Config.BotID, m.Chat, m.Thread, u.ID)
@@ -140,6 +140,17 @@ func (g *Game) probeEventDate(ctx context.Context, u telegram.Update) eventDateP
 	}
 	day, perr := g.dateProbe(ctx, m.Text)
 	return eventDateProbe{Probed: true, Day: day, Err: perr}
+}
+
+// isProbeCandidateText reports whether the text may leave the process for a
+// date probe. A command never does — fresh or an edit of an older one:
+// commands and service messages are not chronicle events, and Telegram
+// rejects an edit that does not change the text, so a re-delivered edited
+// command re-enters the same branch and is refused by the command-seen
+// guard in route, never by a probe verdict. Probe decisions for a conflict
+// topic are taken by the war intake itself.
+func isProbeCandidateText(text string) bool {
+	return !strings.HasPrefix(strings.TrimSpace(text), "/")
 }
 
 // validEventDay re-checks the calendar form of a recognized date.
@@ -224,7 +235,7 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, probe ev
 	if strings.TrimSpace(m.Text) == "" {
 		return nil
 	}
-	// A registered battle accepts inputs only while its round is open.
+	// A registered battle accepts inputs only while its war is open.
 	battle, battleErr := g.battle(ctx, tx, m.Thread)
 	if battleErr != nil && !errors.Is(battleErr, pgx.ErrNoRows) {
 		// A database failure is not "no battle": never index this text as an event.
@@ -440,7 +451,7 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			if err := g.moveBuffer(ctx, tx, m.Thread); err != nil {
 				return err
 			}
-			g.reply(outs, m, menus.Text("battle_registered", menus.Data{"No": row.No, "PartyA": row.PartyA, "PartyB": row.PartyB, "Round": row.Round}))
+			g.reply(outs, m, menus.Text("war_registered", menus.Data{"PartyA": row.PartyA, "PartyB": row.PartyB, "Title": m.Topic}))
 			return nil
 		}
 		// /check and /resolve share one handler.
@@ -486,7 +497,7 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 				return err
 			}
 		}
-		g.reply(outs, m, menus.Text("check_started", menus.Data{"No": row.No}))
+		g.reply(outs, m, menus.Text("check_started"))
 		return nil
 	case "/bind_war":
 		if !isAdmin {
@@ -523,28 +534,6 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 		}
 		g.reply(outs, m, menus.Text("input_saved"))
 		return nil
-	case "/round":
-		if !isAdmin {
-			g.reply(outs, m, menus.Text("resolve_only"))
-			return nil
-		}
-		row, err := g.nextRound(ctx, tx, m.Thread)
-		if err != nil {
-			g.reply(outs, m, menus.Text("invalid"))
-			return nil
-		}
-		g.reply(outs, m, menus.Text("round_started", menus.Data{"No": row.No, "Round": row.Round}))
-		return nil
-	case "/close":
-		if !isAdmin {
-			g.reply(outs, m, menus.Text("resolve_only"))
-			return nil
-		}
-		if err := g.closeRound(ctx, m.Thread); err != nil {
-			return err
-		}
-		g.reply(outs, m, menus.Text("round_closed"))
-		return nil
 	case "/reconcile":
 		if !isAdmin {
 			g.reply(outs, m, menus.Text("resolve_only"))
@@ -577,8 +566,7 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 	return nil
 }
 
-func u64(m telegram.Message) int64 { return m.ID }
-
+func u64(m telegram.Message) int64      { return m.ID }
 func stripBotCommand(cmd string) string { return handlers.StripBotSuffix(cmd) }
 
 func (g *Game) groupChat(ctx context.Context, tx pgx.Tx) (int64, error) {

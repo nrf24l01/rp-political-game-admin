@@ -24,7 +24,7 @@ func Code(err error) string {
 	case err == nil:
 		return ""
 	case errors.Is(err, ErrRoundFrozen):
-		return "battle.round_frozen"
+		return "war.calc_suspended"
 	case errors.Is(err, ErrNoBattle):
 		return "battle.not_found"
 	case errors.Is(err, ErrCountryMissing):
