@@ -200,6 +200,73 @@ func TestAdminTogglesNPCCountry(t *testing.T) {
 	}
 }
 
+// The war finishing is a host's explicit private action: «Завершить
+// войну» opens the text flow, only a host may submit the final text, the
+// war id travels in the wizard state, and the outcome reaches the
+// finishing call verbatim.
+func TestFinishWarFlow(t *testing.T) {
+	g, _ := setup(t)
+	ctx := t.Context()
+	admin := telegram.Update{ID: 1, Message: telegram.Message{ID: 10, Chat: 900, User: 900, Private: true}}
+
+	_, err := g.DB.Exec(ctx, `insert into battle(game_id,thread_id,round_no,battle_no,party_a,party_b,status,version) values(1,20,1,1,'GB','DE','open',0)`)
+	testkit.Must(t, err)
+
+	// The war card offers «Завершить войну» bound to the war's topic.
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		outs, err := g.runAction(ctx, tx, admin, "battle:1")
+		if err != nil {
+			return err
+		}
+		if len(outs) == 0 {
+			t.Fatal("war card missing")
+		}
+		found := false
+		for _, row := range outs[0].Buttons {
+			for _, b := range row {
+				if b.Text == "Завершить войну" && b.Data != "" {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Fatal("finish button missing")
+		}
+		_, err = g.runAction(ctx, tx, admin, "flow:finish:20")
+		return err
+	}))
+
+	// A non-host's text is refused without finishing the war.
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		var outs []telegram.Out
+		if err := g.handlePrivateText(ctx, tx, telegram.Message{Chat: 500, User: 500, Private: true, Text: "не итог"}, &outs); err != nil {
+			return err
+		}
+		return nil
+	}))
+	var open int
+	testkit.Must(t, g.DB.QueryRow(ctx, `select count(*) from battle where game_id=1 and thread_id=20 and status='open'`).Scan(&open))
+	if open != 1 {
+		t.Fatal("war must stay open")
+	}
+
+	// The host's text reaches the finishing call verbatim.
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		var outs []telegram.Out
+		if err := g.handlePrivateText(ctx, tx, telegram.Message{Chat: 900, User: 900, Private: true, Text: "Война окончена: победила сторона А."}, &outs); err != nil {
+			return err
+		}
+		if len(outs) == 0 || !strings.Contains(outs[0].Text, "записан в историю") {
+			t.Fatalf("finish confirmation missing: %+v", outs)
+		}
+		return nil
+	}))
+	thread, text := lastFinish.get()
+	if thread != 20 || text != "Война окончена: победила сторона А." {
+		t.Fatalf("finishWar got thread=%d text=%q", thread, text)
+	}
+}
+
 func TestGroupRegistrationViaReg(t *testing.T) {
 	p, _ := testkit.Database(t)
 	s := testkit.Server(t)

@@ -61,8 +61,8 @@ func TestFrozenRoundDoesNotConfirmSaved(t *testing.T) {
 	if strings.Contains(joined.String(), "Вводная сохранена.") {
 		t.Fatalf("frozen round confirmed a save: %q", joined.String())
 	}
-	if !strings.Contains(joined.String(), "уже закрыт") {
-		t.Fatalf("frozen round reason missing: %q", joined.String())
+	if !strings.Contains(joined.String(), "идёт расчёт") {
+		t.Fatalf("suspended reason missing: %q", joined.String())
 	}
 	var stored int
 	testkit.Must(t, g.DB.QueryRow(ctx, `select count(*) from battle_input where thread_id=20`).Scan(&stored))

@@ -219,8 +219,8 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, probe ev
 	if strings.TrimSpace(m.Text) == "" {
 		return nil
 	}
-	// A registered battle accepts inputs only while its round is open.
-	battle, battleErr := g.battle(ctx, tx, m.Thread)
+	// A registered battle accepts inputs only while its war is open.
+	_, battleErr := g.battle(ctx, tx, m.Thread)
 	if battleErr != nil && !errors.Is(battleErr, pgx.ErrNoRows) {
 		// A database failure is not "no battle": never index this text as an event.
 		return battleErr
@@ -256,8 +256,9 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, probe ev
 			}
 			return nil
 		case errors.Is(err, ErrRoundFrozen):
-			// A frozen round is a user-visible state, not a successful save.
-			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Text: menus.Text("round_frozen", menus.Data{"Round": battle.Round})})
+			// A calculation in progress suspends the intake: the message
+			// is not saved and not lost — the war stays in the list.
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Text: menus.Text("calc_suspended")})
 			return nil
 		default:
 			return err
@@ -430,7 +431,7 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			if err := g.moveBuffer(ctx, tx, m.Thread); err != nil {
 				return err
 			}
-			g.reply(outs, m, menus.Text("battle_registered", menus.Data{"No": row.No, "PartyA": row.PartyA, "PartyB": row.PartyB, "Round": row.Round}))
+			g.reply(outs, m, menus.Text("war_registered", menus.Data{"PartyA": row.PartyA, "PartyB": row.PartyB, "Title": m.Topic}))
 			return nil
 		}
 		// /check and /resolve share one handler.
@@ -476,7 +477,7 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 				return err
 			}
 		}
-		g.reply(outs, m, menus.Text("check_started", menus.Data{"No": row.No}))
+		g.reply(outs, m, menus.Text("check_started"))
 		return nil
 	case "/bind_war":
 		if !isAdmin {
@@ -512,28 +513,6 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 			return nil
 		}
 		g.reply(outs, m, menus.Text("input_saved"))
-		return nil
-	case "/round":
-		if !isAdmin {
-			g.reply(outs, m, menus.Text("resolve_only"))
-			return nil
-		}
-		row, err := g.nextRound(ctx, tx, m.Thread)
-		if err != nil {
-			g.reply(outs, m, menus.Text("invalid"))
-			return nil
-		}
-		g.reply(outs, m, menus.Text("round_started", menus.Data{"No": row.No, "Round": row.Round}))
-		return nil
-	case "/close":
-		if !isAdmin {
-			g.reply(outs, m, menus.Text("resolve_only"))
-			return nil
-		}
-		if err := g.closeRound(ctx, m.Thread); err != nil {
-			return err
-		}
-		g.reply(outs, m, menus.Text("round_closed"))
 		return nil
 	case "/reconcile":
 		if !isAdmin {

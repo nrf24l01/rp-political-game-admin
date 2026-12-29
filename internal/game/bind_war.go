@@ -47,7 +47,7 @@ func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 				if err := g.repo.UpdateParties(ctx, tx, m.Thread, a, b); err != nil {
 					return err
 				}
-				// The binding host keeps the round: a later auto-
+				// The binding host keeps the war: a later auto-
 				// determination offers the «Рассчитать» button to them.
 				if err := g.repo.SetBattleInitiator(ctx, tx, m.Thread, existing.Round, m.User); err != nil {
 					return err
@@ -56,13 +56,14 @@ func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 				undecided = true
 			}
 		}
-		// A frozen round is already cut: a repeated bind changes nothing.
+		// A war under calculation is already cut: a repeated bind changes
+		// nothing.
 		if existing.Status != "open" {
 			g.bindWarDM(ctx, tx, m.User, m, outs)
 			return nil
 		}
 		// Every bind replays the buffer and redistributes still-unknown
-		// inputs of the open round: a player assigned after the fact gets
+		// inputs of the open war: a player assigned after the fact gets
 		// their messages counted. A bound side is never touched.
 		if err := g.moveBuffer(ctx, tx, m.Thread); err != nil {
 			return err
@@ -96,14 +97,15 @@ func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 	if err := g.moveBuffer(ctx, tx, m.Thread); err != nil {
 		return err
 	}
-	// The binding host owns the round until the freeze: auto-determination
-	// offers the «Рассчитать» button to them, in their DM only.
+	// The binding host owns the war state until the calculation: auto-
+	// determination offers the «Рассчитать» button to them, in their DM
+	// only.
 	if err := g.repo.SetBattleInitiator(ctx, tx, m.Thread, row.Round, m.User); err != nil {
 		return err
 	}
 	if ok {
-		g.reply(outs, m, menus.Text("battle_registered", menus.Data{
-			"No": row.No, "PartyA": row.PartyA, "PartyB": row.PartyB, "Round": row.Round}))
+		g.reply(outs, m, menus.Text("war_registered", menus.Data{
+			"PartyA": row.PartyA, "PartyB": row.PartyB, "Title": title}))
 		if !g.bindWarDM(ctx, tx, m.User, m, outs) {
 			g.reply(outs, m, menus.Text("bind_war_dm_hint"))
 		}
@@ -130,8 +132,8 @@ func (g *Game) autoParties(ctx context.Context, tx pgx.Tx, thread int64, title s
 
 // tryAutoParties re-checks the title of a still-undecided topic on a
 // later message and, once two sides are decided, redistributes the stored
-// unknown inputs of the open round to them and offers the «Рассчитать»
-// button to the round's host in their DM — no repeated /bind_war needed.
+// unknown inputs of the open war to them and offers the «Рассчитать»
+// button to the war's host in their DM — no repeated /bind_war needed.
 // A stale wizard is dropped; a conflict never guesses and never
 // overwrites.
 func (g *Game) tryAutoParties(ctx context.Context, tx pgx.Tx, thread int64, m telegram.Message, outs *[]telegram.Out) error {
@@ -155,20 +157,20 @@ func (g *Game) tryAutoParties(ctx context.Context, tx pgx.Tx, thread int64, m te
 	if err := g.repo.ClearUIFlowThread(ctx, tx, "bindwar", thread); err != nil {
 		return err
 	}
-	// The private status with the button goes to the round's host only.
+	// The private status with the button goes to the war's host only.
 	if host, err := g.repo.BattleInitiator(ctx, tx, thread, b.Round); err == nil && host != 0 {
 		g.bindWarDM(ctx, tx, host, telegram.Message{Chat: -1, Thread: thread}, outs)
 	}
 	return nil
 }
 
-// redistributeUnknown reassigns stored unknown inputs of the round through
+// redistributeUnknown reassigns stored unknown inputs of the war through
 // the real assignments and the stored historical tags of their authors.
 func (g *Game) redistributeUnknown(ctx context.Context, tx pgx.Tx, thread int64) (int, error) {
 	return g.battles.RedistributeUnknown(ctx, tx, thread)
 }
 
-// redistributeRound re-sides the whole open round for the new parties:
+// redistributeRound re-sides the whole open war for the new parties:
 // previously auto-distributed sides are reassigned too, explicit markings
 // are preserved.
 func (g *Game) redistributeRound(ctx context.Context, tx pgx.Tx, thread int64) (int, error) {
@@ -244,8 +246,8 @@ func (g *Game) startBindWizard(ctx context.Context, tx pgx.Tx, user int64, m tel
 }
 
 // bindWarDM sends the initiator's private status with the «Рассчитать»
-// button: the freeze needs no further command. Only the initiator's own DM
-// receives it, never another host, never the group. Without the
+// button: the calculation needs no further command. Only the initiator's
+// own DM receives it, never another host, never the group. Without the
 // initiator's DM the caller falls back to the /start hint.
 func (g *Game) bindWarDM(ctx context.Context, tx pgx.Tx, user int64, m telegram.Message, outs *[]telegram.Out) bool {
 	row, err := g.battle(ctx, tx, m.Thread)
@@ -260,13 +262,14 @@ func (g *Game) bindWarDM(ctx context.Context, tx pgx.Tx, user int64, m telegram.
 		return false
 	}
 	text := menus.Text("bind_war_dm", menus.Data{
-		"No": row.No, "Round": row.Round, "PartyA": row.PartyA, "PartyB": row.PartyB, "Status": row.Status})
+		"Title": g.warTitle(ctx, tx, row.Thread, row.PartyA, row.PartyB),
+		"PartyA": row.PartyA, "PartyB": row.PartyB, "Status": warStatus(row.Status)})
 	rows := [][]uiButton{
 		{btn("btn_resolve", fmt.Sprintf("battle:%d:resolve", row.No))},
 	}
-	// An open round can be re-sided from the private status; a frozen or
-	// closed round never offers the button. The button is bound to this
-	// exact round: a newer or older round never accepts it.
+	// An open war can be re-sided from the private status; a war under
+	// calculation or a finished war never offers the button. The button is
+	// bound to this exact war state: a superseded one never accepts it.
 	if row.Status == "open" && row.PartyA != "" && row.PartyB != "" {
 		rows = append(rows, []uiButton{btn("btn_change_sides", fmt.Sprintf("bindwar:change:%d:%d", row.Thread, row.Round))})
 	}

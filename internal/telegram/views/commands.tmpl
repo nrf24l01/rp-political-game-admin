@@ -3,25 +3,23 @@
 {{define "bound_events"}}Ветка «{{if .Topic}}{{.Topic}}{{else}}События{{end}}» в группе «{{.Title}}» привязана.{{end}}
 {{define "ask_hint"}}Задайте вопрос в личной переписке с ботом.{{end}}
 {{define "ask_queued"}}Вопрос принят, ответ придёт в эту ветку.{{end}}
-{{define "battle_registered"}}B{{.No}} · {{if .PartyA}}{{.PartyA}}{{else}}сторона A{{end}} и {{if .PartyB}}{{.PartyB}}{{else}}сторона B{{end}} · раунд {{.Round}}{{end}}
-{{define "battle_bound"}}Ветка привязана к бою B{{.No}} · раунд {{.Round}}.{{end}}
-{{define "bind_war_bound"}}Топик привязан к бою B{{.No}}. Стороны пока не определены — выберите их в личной переписке.{{end}}
-{{define "bind_war_dm"}}Бой B{{.No}} · раунд {{.Round}}{{if .PartyA}} · {{.PartyA}} против {{.PartyB}}{{end}} · {{.Status}}. Накопленные сообщения топика подхвачены, стороны назначены. Кнопка «Рассчитать» закрывает раунд без других команд.{{end}}
-{{define "bind_war_wizard"}}Выберите сторону {{if eq .Step "b"}}B (после {{.A}}){{else}}A{{end}} для боя в выбранном топике.{{end}}
-{{define "bind_war_start_hint"}}Топик боя привязан. Чтобы выбрать стороны кнопками, напишите боту /start в личной переписке — мастер придёт туда.{{end}}
-{{define "bind_war_dm_hint"}}Бой привязан, но личка с ботом не открыта: напишите боту /start и повторите /bind_war — статус и кнопка «Рассчитать» придут в личку.{{end}}
-{{define "bind_war_done"}}Стороны боя B{{.No}}: {{.PartyA}} против {{.PartyB}}. Накопленные сообщения распределены.{{end}}
-{{define "sides_locked"}}Стороны закрытого раунда не меняются.{{end}}
+{{define "battle_registered"}}Война «{{if .Title}}{{.Title}}{{else}}{{if .PartyA}}{{.PartyA}}{{else}}сторона A{{end}} против {{if .PartyB}}{{.PartyB}}{{else}}сторона B{{end}}{{end}}» зарегистрирована в топике. Стороны можно изменить в личной переписке.{{end}}
+{{define "war_registered"}}Война «{{if .Title}}{{.Title}}{{else}}{{if .PartyA}}{{.PartyA}}{{else}}сторона A{{end}} против {{if .PartyB}}{{.PartyB}}{{else}}сторона B{{end}}{{end}}» зарегистрирована в топике. Стороны можно изменить в личной переписке.{{end}}
+{{define "bind_war_bound"}}Топик привязан как война. Стороны пока не определены — выберите их в личной переписке.{{end}}
+{{define "bind_war_dm"}}Война «{{.Title}}»: {{if .PartyA}}{{.PartyA}} против {{.PartyB}}{{else}}стороны не определены{{end}}. Состояние: {{.Status}}. Сообщения топика подхвачены. «Рассчитать» запускает расчёт черновика в личной переписке; приём сообщений войны при этом не останавливается.{{end}}
+{{define "bind_war_wizard"}}Выберите сторону {{if eq .Step "b"}}B (после {{.A}}){{else}}A{{end}} для войны в выбранном топике.{{end}}
+{{define "bind_war_start_hint"}}Топик войны привязан. Чтобы выбрать стороны кнопками, напишите боту /start в личной переписке.{{end}}
+{{define "bind_war_dm_hint"}}Война привязана, но личка с ботом не открыта: напишите боту /start и повторите /bind_war — статус и кнопка «Рассчитать» придут в личку.{{end}}
+{{define "bind_war_done"}}Стороны войны определены: {{.PartyA}} против {{.PartyB}}. Накопленные сообщения распределены.{{end}}
+{{define "sides_locked"}}Стороны этой войны изменить нельзя: она уже рассчитывается или завершена.{{end}}
 {{define "side_conflict"}}Вы назначены другой стороне: командовать за противника нельзя.{{end}}
-{{define "check_started"}}Расчёт B{{.No}} начат.{{end}}
-{{define "check_no_inputs"}}Для этого раунда нет доступных вводных{{end}}
-{{define "check_no_parties"}}Стороны боя не определены: выберите их в личной переписке (/bind_war повторно откроет мастер).{{end}}
+{{define "check_started"}}Расчёт начат. Черновик придёт инициатору в личную переписку.{{end}}
+{{define "check_no_inputs"}}Для этой войны нет доступных вводных{{end}}
+{{define "check_no_parties"}}Стороны войны не определены: выберите их в личной переписке (повторный /bind_war предложит выбор).{{end}}
 {{define "input_saved"}}Вводная сохранена.{{end}}
 {{define "assign_invalid_player"}}Нужен положительный числовой Telegram ID игрока.{{end}}
 {{define "country_not_found"}}Страна не найдена в этой партии. {{end}}
-{{define "round_frozen"}}Раунд №{{.Round}} уже закрыт: вводная не сохранена и не учтена в расчёте.{{end}}
-{{define "round_started"}}Открыт раунд {{.Round}} боя B{{.No}}.{{end}}
-{{define "round_closed"}}Ветка боя закрыта.{{end}}
+{{define "calc_suspended"}}Сообщение не сохранено: идёт расчёт этой войны. Отправьте его позже.{{end}}
 {{define "secret_saved"}}Секрет сохранён. Аудитория: {{.Audience}}.{{if .Until}} Срок до {{.Until}}.{{else}} Бессрочно.{{end}}{{end}}
 {{define "secret_private"}}Команды /secret и /note работают только в личной переписке с ботом.{{end}}
 {{define "voided"}}Событие E{{.Msg}} отменено в истории.{{end}}
@@ -30,9 +28,6 @@
 {{define "status_pending"}}Требуется разбор фрагмента{{end}}
 {{define "action_invalid"}}Действие недоступно или устарело.{{end}}
 {{define "menu_state"}}Состояние игры. День {{.Day}}. Голова {{.Head}}, готово {{.Ready}}. Ошибок: {{.Errors}}.{{end}}
-{{define "menu_battles"}}Бои:{{range .Battles}}
-B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{else}}
-боёв нет{{end}}{{end}}
 {{define "menu_secrets"}}Секретов в базе: {{.Count}}. Тексты видны только назначенной аудитории.{{end}}
 {{define "menu_schedule"}}Расписание: {{.Cycles}}, {{.TZ}}. Автопостинг: {{if .Enabled}}включён{{else}}выключен{{end}}.{{end}}
 {{define "reconcile_ok"}}Публикация сверена и учтена один раз.{{end}}
@@ -44,10 +39,10 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{define "bind_only_admin"}}Привязывать ветку может только ведущий.{{end}}
 {{define "need_reply"}}Ответьте этой командой на нужное сообщение.{{end}}
 {{define "resolve_only"}}Запускать расчёт может только ведущий.{{end}}
-{{define "battle_bound_needed"}}Сначала привяжите ветку боя: /bind_war в топике боя или /battle A B.{{end}}
-{{define "note_saved"}}Уточнение сохранено для раунда.{{end}}
+{{define "battle_bound_needed"}}Сначала привяжите войну: /bind_war в топике войны или /battle A B.{{end}}
+{{define "note_saved"}}Уточнение сохранено. Оно будет учтено в расчёте.{{end}}
 {{define "btn_state"}}Состояние игры{{end}}
-{{define "btn_battles"}}Бои{{end}}
+{{define "btn_battles"}}Войны{{end}}
 {{define "btn_secrets"}}Секреты{{end}}
 {{define "btn_schedule"}}Расписание{{end}}
 {{define "assistant_added"}}Помощник назначен. Он сможет вносить согласованные секреты и видеть только назначенные записи.{{end}}
@@ -57,7 +52,7 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{define "correction_saved"}}Разбор E{{.Msg}}.{{.Rev}} исправлен, зависимые данные пересобираются.{{end}}
 {{define "menu_main"}}Главное меню. Выберите действие кнопкой ниже.{{end}}
 {{define "menu_player"}}Здравствуйте. Публичная история — в ветке «События». Здесь можно задать вопрос или посмотреть подсказку.{{end}}
-{{define "menu_help_admin"}}Кнопки закрывают обычные действия. Команды остаются для опытных: /bind_events, /bind_war, /status, /ask, /battle, /check, /round, /close, /note, /secret, /void, /correct, /import_preview, /import_commit, /schedule_on, /reconcile.{{end}}
+{{define "menu_help_admin"}}Кнопки закрывают обычные действия. Команды остаются для опытных: /bind_events, /bind_war, /status, /ask, /battle, /check, /note, /secret, /void, /correct, /import_preview, /import_commit, /schedule_on, /reconcile.{{end}}
 {{define "menu_help_player"}}Пишите в «События» обычным текстом. Вопрос можно задать здесь простым сообщением или кнопкой «Задать вопрос». /status в ответ на публикацию покажет, разобрана ли она.{{end}}
 {{define "menu_events"}}{{if .Posts}}{{range .Posts}}• {{.Preview}}
 {{end}}{{else}}Пока нет публичных сообщений.{{end}}{{end}}
@@ -66,8 +61,15 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{.Code}} · {{.Title}} · {{if .Player}}игрок {{.Player}}{{else}}{{if .NPC}}{{if .Enabled}}{{if .Active}}NPC{{else}}пауза{{end}}{{else}}нейросеть выкл.{{end}}{{else}}не NPC{{end}}{{end}}{{end}}{{end}}
 {{define "country_detail"}}{{.Code}} · {{.Title}}
 {{if .Player}}Игрок: {{.Player}}{{else}}{{if .NPC}}{{if .Enabled}}{{if .Active}}NPC, публикации включены{{else}}Публикации приостановлены{{end}}{{else}}Нейросеть за эту страну выключена.{{end}}{{else}}Страна не входит в список NPC-стран сценария.{{end}}{{end}}{{end}}
-{{define "battle_detail"}}B{{.No}} · раунд {{.Round}} · {{.Status}}
-Вводных: {{.Inputs}}. Ветка: {{.Thread}}.{{end}}
+{{define "menu_wars"}}Войны:{{end}}
+{{define "wars_empty"}}Пока ни одной войны.{{end}}
+{{define "war_detail"}}Война «{{.Title}}».
+{{if .PartyA}}Стороны: {{.PartyA}} против {{.PartyB}}. {{end}}Состояние: {{.Status}}.
+Топик: {{.Thread}}.
+«Рассчитать» готовит черновик итога в личной переписке, «Завершить войну» — запись финального итога по вашему тексту.{{end}}
+{{define "finish_war_prompt"}}Отправьте одним сообщением окончательный итог войны. Он будет записан в историю как единственный утверждённый результат; черновик расчёта можно не использовать.{{end}}
+{{define "war_finished"}}Итог войны записан в историю.{{end}}
+{{define "war_failed"}}Записать итог не удалось: война остаётся открытой. Попробуйте ещё раз.{{end}}
 {{define "secret_wizard"}}Новый секрет.
 Страны: {{if .Countries}}{{join .Countries ", "}}{{else}}не выбраны{{end}}.
 {{if eq .Step "until"}}Выберите срок действия.{{else if eq .Step "text"}}Отправьте текст секрета одним сообщением.{{end}}{{end}}
@@ -75,10 +77,10 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{define "assign_prompt"}}Введите Telegram user ID нового игрока для страны {{.Code}}.{{end}}
 {{define "npc_list_prompt"}}Отправьте список NPC-стран, по одному названию в строке. Страны из списка включаются, остальные выключаются; владельцы не меняются.{{end}}
 {{define "npc_list_done"}}Список NPC-стран заменён: включено {{.Count}}.{{end}}
-{{define "note_prompt"}}Отправьте текст уточнения для B{{.No}}. Он будет учтён только в расчёте.{{end}}
+{{define "note_prompt"}}Отправьте текст уточнения одним сообщением. Он будет учтён только в расчёте.{{end}}
 {{define "ask_prompt"}}Напишите вопрос одним сообщением.{{end}}
 {{define "secret_saved_wizard"}}Секрет сохранён. Аудитория: {{.Audience}}.{{if .Until}} Срок до {{.Until}}.{{else}} Бессрочно.{{end}}{{end}}
-{{define "note_saved_wizard"}}Уточнение сохранено для B{{.No}}, раунд {{.Round}}.{{end}}
+{{define "note_saved_wizard"}}Уточнение сохранено. Оно будет учтено в расчёте.{{end}}
 {{define "assign_ok"}}Страна {{.Code}} передана игроку {{.User}}.{{end}}
 {{define "player_ask_queued"}}Вопрос принят, ответ придёт сюда.{{end}}
 {{define "btn_main"}}Главное меню{{end}}
@@ -92,8 +94,7 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{define "btn_resolve"}}Рассчитать{{end}}
 {{define "btn_change_sides"}}Изменить стороны{{end}}
 {{define "btn_rerun"}}Повторить расчёт{{end}}
-{{define "btn_round"}}Новый раунд{{end}}
-{{define "btn_close"}}Закрыть{{end}}
+{{define "btn_finish_war"}}Завершить войну{{end}}
 {{define "btn_note"}}Уточнение{{end}}
 {{define "btn_add_secret"}}Добавить секрет{{end}}
 {{define "btn_next"}}Далее{{end}}
@@ -111,7 +112,7 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{define "btn_ask"}}Задать вопрос{{end}}
 {{define "btn_events"}}Последние события{{end}}
 {{define "btn_state_short"}}Состояние{{end}}
-{{define "btn_battles_short"}}Бои{{end}}
+{{define "btn_wars_short"}}Войны{{end}}
 {{define "btn_secrets_short"}}Секреты{{end}}
 {{define "btn_schedule_short"}}Расписание{{end}}
 {{define "btn_import_short"}}Импорт{{end}}
@@ -119,7 +120,7 @@ B{{.No}} · раунд {{.Round}} · {{.Status}} · вводных {{.Inputs}}{{
 {{define "btn_help_short"}}Как играть{{end}}
 {{define "menu_secrets_list"}}{{if .Notes}}{{range .Notes}}
 • {{.ID}} · {{if .Arbiter}}уточнение{{else}}{{if .Parties}}{{.Parties}}{{else}}личное{{end}}{{end}}{{if .Until}} · до {{.Until}}{{end}}{{end}}{{else}}Записей нет.{{end}}{{end}}
-{{define "check_running"}}Расчёт этого раунда уже выполняется.{{end}}
+{{define "check_running"}}Расчёт этой войны уже выполняется.{{end}}
 
 {{define "btn_npc_off"}}Выключить нейросеть{{end}}
 {{define "btn_npc_on"}}Включить нейросеть{{end}}

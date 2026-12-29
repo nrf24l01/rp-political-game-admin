@@ -145,8 +145,8 @@ func TestBindWarChangeSidesAndNames(t *testing.T) {
 	change = change2
 
 	// Freeze through the host button; then the «Изменить стороны» button
-	// disappears from the status and a stale press is refused: a frozen
-	// round is never re-sided.
+	// disappears from the status and a stale press is refused: a war
+	// under calculation is never re-sided.
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 111, Message: client.Message{ID: 111, Chat: 900, User: 900, Private: true}, CallbackID: "cb4", Callback: resolve}))
 	var status string
 	testkit.Must(t, db.QueryRow(ctx, `select status from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&status))
@@ -156,11 +156,11 @@ func TestBindWarChangeSidesAndNames(t *testing.T) {
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 112, Message: client.Message{ID: 112, Chat: 900, User: 900, Private: true}, CallbackID: "cb5", Callback: change}))
 	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,''),status from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&a, &b, &status))
 	if a != "SU" || b != "US" || status != "frozen" {
-		t.Fatalf("frozen round re-sided: %q/%q %s", a, b, status)
+		t.Fatalf("frozen war re-sided: %q/%q %s", a, b, status)
 	}
 	refused := false
 	for _, out := range fm.sent {
-		if out.Chat == 900 && strings.Contains(out.Text, "Стороны закрытого раунда не меняются") {
+		if out.Chat == 900 && strings.Contains(out.Text, "Стороны этой войны изменить нельзя") {
 			refused = true
 		}
 	}
@@ -333,37 +333,20 @@ func TestBindWarChangeResidesRound(t *testing.T) {
 		t.Fatalf("confirmation did not show the new sides")
 	}
 
-	// Freeze the round, open the next one: the round-1 change button is
-	// refused — the newer open round never accepts a stale button.
+	// Freeze through the host button: the war keeps its sides, and the
+	// round-1 change button is refused — a war under calculation never
+	// accepts a stale button, and no wizard is opened for it.
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 112, Message: client.Message{ID: 112, Chat: 900, User: 900, Private: true}, CallbackID: "cb4", Callback: resolve}))
-	var nextRound string
-	for i := len(fm.sent) - 1; i >= 0 && nextRound == ""; i-- {
-		out := fm.sent[i]
-		if out.Chat != 900 {
-			continue
-		}
-		for _, row := range out.Buttons {
-			for _, btn := range row {
-				if btn.Text == "Новый раунд" {
-					nextRound = btn.Data
-				}
-			}
-		}
-	}
-	if nextRound == "" {
-		t.Fatalf("no Новый раунд button after the freeze")
-	}
-	testkit.Must(t, g.Handle(ctx, client.Update{ID: 113, Message: client.Message{ID: 113, Chat: 900, User: 900, Private: true}, CallbackID: "cb5", Callback: nextRound}))
-	var round int64
 	var status string
+	var round int64
 	testkit.Must(t, db.QueryRow(ctx, `select round_no,status from battle where game_id=1 and thread_id=20 order by round_no desc limit 1`).Scan(&round, &status))
-	if round != 2 || status != "open" {
-		t.Fatalf("next round: %d %s", round, status)
+	if round != 1 || status != "frozen" {
+		t.Fatalf("after the calculation: %d %s", round, status)
 	}
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 114, Message: client.Message{ID: 114, Chat: 900, User: 900, Private: true}, CallbackID: "cb6", Callback: change}))
-	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,'') from battle where game_id=1 and thread_id=20 and round_no=2`).Scan(&a, &b))
+	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,'') from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&a, &b))
 	if a != "SU" || b != "US" {
-		t.Fatalf("stale button re-sided the new round: %q/%q", a, b)
+		t.Fatalf("stale button re-sided the war: %q/%q", a, b)
 	}
 	var wizards int
 	testkit.Must(t, db.QueryRow(ctx, `select count(*) from ui_state where user_id=900 and flow='bindwar'`).Scan(&wizards))
