@@ -3,6 +3,7 @@ package workflows
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -12,6 +13,10 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/runtime"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/worker"
 )
+
+// reviewFallbackSummary prefixes the summary of a draft whose independent
+// review failed on its own: the host is told to check the outcome by hand.
+const reviewFallbackSummary = "Черновик. Дополнительная проверка ИИ не пройдена — проверьте итог вручную.\n"
 
 // battle fixes one round: both sides, their evidence and their resource pools.
 // The checked draft is private to the host, so it travels through Deliver.
@@ -73,11 +78,14 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 	// searching for the missing commands. The read tools stay granted for
 	// the legitimate clarifications of sources and context.
 	var missing []string
+	absentSides := map[string]bool{}
 	if len(in.Round.A) == 0 {
 		missing = append(missing, "A")
+		absentSides["A"] = true
 	}
 	if len(in.Round.B) == 0 {
 		missing = append(missing, "B")
+		absentSides["B"] = true
 	}
 	reads := s.reads(reply.Scope, &allowed)
 	if s.sandbox {
@@ -136,13 +144,31 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 	if len(missing) > 0 {
 		payload["sides_without_orders"] = missing
 	}
+	// A side that submitted no orders may never receive a result: the
+	// only acceptable outcome is insufficient, and the absent side stays
+	// empty — no claims, no losses. This rides the domain check object,
+	// so it holds for the original draft, the repaired one and the
+	// review-failure fallback alike, before any review runs.
 	validate := func(raw json.RawMessage) error {
 		if domain.Validate("battle", raw) != nil {
 			return fmt.Errorf("%w: battle JSON schema mismatch: sides must be array of exactly 2 objects A/B with losses arrays; use integer min/max or both null", runtime.ErrInvalid)
 		}
-		_, err := domain.CheckBattle(raw, in.Round.Pools, allowed, assets, control, in.Entities, domain.CountrySet(in.Countries))
+		checked, err := domain.CheckBattle(raw, in.Round.Pools, allowed, assets, control, in.Entities, domain.CountrySet(in.Countries))
 		if err != nil {
 			return fmt.Errorf("%w: battle rules failed: each losses.pool must be an exact id from input.pools and belong to that side with matching unit; sum of max per pool must not exceed its max; refs must be allowed source IDs from evidence/state/inputs or tools, never pool IDs; changes.region exact region id, changes.before must equal current state control and differ from after; damage asset must exist", runtime.ErrInvalid)
+		}
+		if len(missing) > 0 {
+			if checked.Outcome != "insufficient" {
+				return fmt.Errorf("%w: a side without submitted orders may never receive a result: outcome must be insufficient", runtime.ErrInvalid)
+			}
+			for _, side := range checked.Sides {
+				if _, absent := absentSides[side.Side]; !absent {
+					continue
+				}
+				if len(side.Refs) != 0 || len(side.Achieved) != 0 || len(side.Failed) != 0 || len(side.Losses) != 0 || len(side.Breakthrough) != 0 {
+					return fmt.Errorf("%w: a side without submitted orders stays empty: no refs, achieved, failed, losses or breakthroughs", runtime.ErrInvalid)
+				}
+			}
 		}
 		return nil
 	}
@@ -158,7 +184,34 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 	reviewIn.Evidence = mergeSources(in.Evidence, toolSources)
 	fixed, err := s.reviewed(ctx, "battle", out, payload, reviewIn, map[string]any{"round": in.Round}, validate)
 	if err != nil {
-		return nil, nil, err
+		// The review stage failed on its own (a temporary provider error,
+		// an empty or invalid answer). The main stage already produced a
+		// structurally valid private draft — validate() above passed it —
+		// and that draft must not be lost: the host checks it by hand
+		// instead. Stale input, a canceled or expired context and the
+		// sandbox keep the strict behavior; the raw provider answer and
+		// its errors never reach the text.
+		if s.sandbox || ctx.Err() != nil || errors.Is(err, runtime.ErrStale) || errors.Is(err, worker.ErrStale) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, err
+		}
+		var draft map[string]any
+		if json.Unmarshal(out, &draft) != nil {
+			return nil, nil, err
+		}
+		sum, ok := draft["summary"].(string)
+		if !ok {
+			return nil, nil, err
+		}
+		draft["summary"] = reviewFallbackSummary + sum
+		fallback, jerr := json.Marshal(draft)
+		if jerr != nil {
+			return nil, nil, err
+		}
+		if verr := validate(fallback); verr != nil {
+			return nil, nil, err
+		}
+		return nil, fallback, nil
 	}
 	return nil, fixed, nil
 }
@@ -170,6 +223,20 @@ const (
 	maxToolFacts     = 40
 	maxToolFactChars = 600
 )
+
+// cutRunes shortens a string to the byte budget without splitting a rune:
+// the boundary moves back to the nearest rune start.
+func cutRunes(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	b := []byte(s)
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	return string(b[:cut]) + "…"
+}
 
 func mergeFacts(base, extra []domain.Fact) []domain.Fact {
 	if len(extra) == 0 {
@@ -186,12 +253,8 @@ func mergeFacts(base, extra []domain.Fact) []domain.Fact {
 			continue
 		}
 		seen[key(f)] = true
-		if len(f.Value) > maxToolFactChars {
-			f.Value = string([]byte(f.Value[:maxToolFactChars])) + "…"
-		}
-		if len(f.Quote) > maxToolFactChars {
-			f.Quote = string([]byte(f.Quote[:maxToolFactChars])) + "…"
-		}
+		f.Value = cutRunes(f.Value, maxToolFactChars)
+		f.Quote = cutRunes(f.Quote, maxToolFactChars)
 		out = append(out, f)
 	}
 	return out
@@ -220,9 +283,7 @@ func mergeSources(base, extra []domain.Source) []domain.Source {
 			continue
 		}
 		seen[s.ID] = true
-		if len(s.Text) > maxToolSourceChars {
-			s.Text = string([]byte(s.Text[:maxToolSourceChars])) + "…"
-		}
+		s.Text = cutRunes(s.Text, maxToolSourceChars)
 		out = append(out, s)
 	}
 	return out

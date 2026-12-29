@@ -3,6 +3,7 @@ package workflows
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -153,6 +154,10 @@ func TestBattleWithBothSidesKeepsTools(t *testing.T) {
 }
 
 // The validator is not weakened: an absent side may never be given a result.
+// The refs on the absent side are a real event (evidence), not an order —
+// the draft must be insufficient with an empty absent side, and this holds
+// before any review runs, so the review-failure fallback cannot slip it
+// through either.
 func TestBattleMissingSideCannotWin(t *testing.T) {
 	full, _ := battleReplies()
 	m := &capturing{replies: []string{full, full, full}}
@@ -236,6 +241,60 @@ func TestBattleToolStateExtendsControlCheck(t *testing.T) {
 	scope := &pb.Scope{JobId: uuid.NewString(), AttemptId: uuid.NewString(), Grant: make([]byte, 32)}
 	if _, _, err := svc.Workflow(t.Context(), bus.Battle, &pb.ContextReply{Scope: scope, InputJson: battleInput(t, true)}); err != nil {
 		t.Fatalf("tool-confirmed control must pass the check: %v", err)
+	}
+}
+
+// scriptedReview answers a fixed script of raw replies and then always
+// fails with err, without a Fatal on script exhaustion: a failed review
+// session is exactly what these tests drive.
+type scriptedReview struct {
+	replies []string
+	err     error
+}
+
+func (m *scriptedReview) Generate(_ context.Context, _ []*schema.Message, _ []*schema.ToolInfo) (*schema.Message, error) {
+	if len(m.replies) > 0 {
+		r := m.replies[0]
+		m.replies = m.replies[1:]
+		return schema.AssistantMessage(r, nil), nil
+	}
+	return nil, m.err
+}
+
+// A failed review session must not destroy a valid private draft: an empty
+// review answer after a correct battle response returns the original draft
+// with the manual-check prefix in its summary, and the raw broken answer
+// never leaks into the text.
+func TestBattleKeepsDraftWhenReviewFails(t *testing.T) {
+	full, _ := battleReplies()
+	m := &scriptedReview{replies: []string{full, ``, ``}, err: errors.New("provider down")}
+	svc := &Service{Model: m}
+	_, draft, err := svc.Workflow(t.Context(), bus.Battle, &pb.ContextReply{Scope: &pb.Scope{}, InputJson: battleInput(t, true)})
+	if err != nil {
+		t.Fatalf("valid draft lost to a failed review: %v", err)
+	}
+	var d struct {
+		Summary string `json:"summary"`
+	}
+	if json.Unmarshal(draft, &d) != nil {
+		t.Fatalf("draft not JSON: %s", draft)
+	}
+	if !strings.HasPrefix(d.Summary, "Черновик. Дополнительная проверка ИИ не пройдена — проверьте итог вручную.\n") {
+		t.Fatalf("fallback summary prefix missing: %q", d.Summary)
+	}
+	if !strings.Contains(d.Summary, "Сторона A заняла R7.") {
+		t.Fatalf("original summary lost: %q", d.Summary)
+	}
+}
+
+// The sandbox keeps the strict behavior: a failed review session is an
+// error there, never a fallback draft.
+func TestSandboxReviewFailureIsStrict(t *testing.T) {
+	full, _ := battleReplies()
+	m := &scriptedReview{replies: []string{full, ``, ``}, err: errors.New("provider down")}
+	svc := &Service{Model: m}
+	if _, _, err := svc.sandboxBattle(t.Context(), battleInput(t, true)); err == nil {
+		t.Fatal("sandbox accepted a draft with a failed review")
 	}
 }
 
