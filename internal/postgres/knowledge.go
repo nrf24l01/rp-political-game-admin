@@ -92,11 +92,14 @@ func (r *Repo) SourcesByID(ctx context.Context, tx pgx.Tx, snapshot int64, day s
 
 const battleOutcomes = `where (country||' '||body) ~* all($3::text[]) and (
 	body ~* '\m(итог[иа]? (боя|битвы|сражения)|после боя|потерял[аио]?|удержал[аио]?|захвачен[аыо]?|взят[аыо]?|занят[аыо]?|отступил[аио]?)\M'
-	or body ~* '\m(бой|битва|сражение)\M.{0,80}\m(завершил|закончил|окончен|заверш[её]н|побед|поражени)'
+	or body ~* '\m(бой|битва|сражение)\M.{0,80}\m(заверш[её]н|закончил|окончен|побед|поражени)'
 	or exists (select 1 from effect_set e cross join lateral jsonb_array_elements(e.effects) x
 		where e.game_id=1 and e.msg_id=posts.msg_id and e.rev=posts.rev and e.generation=posts.generation
 		and (x->>'key' in ('control','defense','state')
-			or x->>'key' in ('personnel','operational_aircraft') and x->>'op' in ('add','report'))))`
+			or x->>'key' in ('personnel','operational_aircraft') and x->>'op' in ('add','report')))
+	-- The approved settlement of a closed conflict: one synthetic web event
+	-- linked to its topic through war_post with a negative (synthetic) id.
+	or (posts.msg_id<0 and exists (select 1 from war_post wp where wp.msg_id=posts.msg_id)))`
 
 func (r *Repo) BattleOutcomeSources(ctx context.Context, tx pgx.Tx, snapshot int64, day string, patterns []string, limit int) ([]SourceRow, error) {
 	rows, err := tx.Query(ctx, visiblePosts+publicFields+battleOutcomes+newest+`limit $4`, snapshot, day, patterns, limit)
