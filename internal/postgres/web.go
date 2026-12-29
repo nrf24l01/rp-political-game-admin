@@ -196,7 +196,10 @@ func (r *Repo) WebEvents(ctx context.Context, tx pgx.Tx, countries []string, que
 					and j.dedup='E'||p.msg_id::text||'.'||p.rev::text
 					and j.generation=(select generation from game where id=1) and j.status='failed')
 		from pub_revision p
+		-- Only the newest revision of each message is listed: a voided newest
+		-- revision (an archived war post) hides all older revisions too.
 		where p.game_id=1 and not p.voided
+			and p.rev=(select max(rev) from pub_revision r3 where r3.game_id=p.game_id and r3.msg_id=p.msg_id)
 			and ($1::text[] is null or coalesce(p.country,'')=any($1::text[])
 				or exists (select 1 from post_country pc where pc.game_id=p.game_id
 					and pc.msg_id=p.msg_id and pc.rev=p.rev and pc.code=any($1::text[])))

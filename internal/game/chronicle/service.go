@@ -268,6 +268,12 @@ func (s *Service) Rebuild(ctx context.Context, tx pgx.Tx, head int64) error {
 	return s.rebuildFrom(ctx, tx, head, 0)
 }
 
+// Replay is the exported wrapper over replayChronicle: the war settlement
+// calls it once to fold the archived posts into a fresh projection.
+func (s *Service) Replay(ctx context.Context, tx pgx.Tx, head int64) error {
+	return s.replayChronicle(ctx, tx, head, 0)
+}
+
 // replayChronicle recomputes the chronicle after a dated late insertion, edit
 // or void. Like a rebuild it bumps the generation, supersedes the old extract
 // jobs and folds every active post into a fresh projection — but the model is
