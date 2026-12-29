@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	audit "github.com/nrf24l01/rp-political-game-admin/internal/audit"
+	"github.com/nrf24l01/rp-political-game-admin/internal/postgres"
 	telegram "github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
 	menus "github.com/nrf24l01/rp-political-game-admin/internal/telegram/views"
 )
@@ -25,7 +26,7 @@ func uiExpire() time.Time { return time.Now().Add(time.Hour) }
 // initiator picks the sides in a private wizard. The group never sees the
 // wizard or the draft; when the initiator has no DM with the bot, the
 // only group reply is the /start hint.
-func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, outs *[]telegram.Out) error {
+func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, warBuf []postgres.WarBuffered, outs *[]telegram.Out) error {
 	// The stored name is the current one: a rename arrives through the
 	// service update and is saved there. The name riding on the message
 	// is the forum_topic_created one from the reply chain — it may be
@@ -63,8 +64,11 @@ func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 		}
 		// Every bind replays the buffer and redistributes still-unknown
 		// inputs of the open round: a player assigned after the fact gets
-		// their messages counted. A bound side is never touched.
-		if err := g.moveBuffer(ctx, tx, m.Thread); err != nil {
+		// their messages counted. A bound side is never touched. The
+		// buffered messages are dated events of the chronicle now: only
+		// posts with a verified date leave the buffer, the rest stays for
+		// the next authorized bind.
+		if err := g.applyWarBuffer(ctx, tx, m.Chat, m.Thread, warBuf, outs); err != nil {
 			return err
 		}
 		if _, err := g.redistributeUnknown(ctx, tx, m.Thread); err != nil {
@@ -93,7 +97,7 @@ func (g *Game) bindWar(ctx context.Context, tx pgx.Tx, m telegram.Message, outs 
 	// The name rides on the message only as a fallback: the stored name
 	// (possibly renamed) is never overwritten by the reply-chain one.
 	_ = g.repo.PutThreadName(ctx, tx, m.Thread, title, false)
-	if err := g.moveBuffer(ctx, tx, m.Thread); err != nil {
+	if err := g.applyWarBuffer(ctx, tx, m.Chat, m.Thread, warBuf, outs); err != nil {
 		return err
 	}
 	// The binding host owns the round until the freeze: auto-determination

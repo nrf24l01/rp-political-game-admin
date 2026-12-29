@@ -28,15 +28,18 @@ func (r *Repo) State(ctx context.Context, tx pgx.Tx) (State, error) {
 }
 
 // PeekEventsPost reports, without a lock and without writing, whether one
-// group message is a public post of the events topic, is not a battle input,
-// and whether the update has already been processed. It gates the date probe
+// group message is a public post that must be dated before it is recorded:
+// a post of the events topic that is not a battle input, or an ordinary
+// post of a live (not closed) conflict topic. It gates the date probe
 // only: the probe itself must run outside the game-locked transaction, so
-// private, foreign, service, command, battle and known-duplicate texts are
-// filtered before anything leaves the process.
+// private, foreign, service, command and known-duplicate texts are
+// filtered before anything leaves the process. A closed conflict accepts
+// nothing and never reaches the probe.
 func (r *Repo) PeekEventsPost(ctx context.Context, botID, chat, thread, update int64) (candidate, seen bool, err error) {
 	err = r.pool.QueryRow(ctx, `select
-			events_thread <> 0 and $2=tg_chat and $3=events_thread
-			and not exists(select 1 from battle where game_id=1 and thread_id=$3),
+			(events_thread <> 0 and $2=tg_chat and $3=events_thread
+			and not exists(select 1 from battle where game_id=1 and thread_id=$3))
+			or exists(select 1 from battle where game_id=1 and thread_id=$3 and status<>'closed' and $2=tg_chat),
 			exists(select 1 from tg_seen where bot_id=$1 and update_id=$4)
 			from game where id=1`,
 		botID, chat, thread, update).Scan(&candidate, &seen)
@@ -133,7 +136,7 @@ func (r *Repo) ThreadTitle(ctx context.Context, tx pgx.Tx, thread int64) (string
 	return title, err
 }
 
-// BufferItem is one message held before a battle branch is registered.
+// BufferedWarItems is one message held before a battle branch is registered.
 type BufferItem struct {
 	Msg, Author, Update int64
 	Body                string

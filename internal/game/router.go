@@ -42,6 +42,11 @@ func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 	// inside the game-locked transaction. Only a candidate events post leaves
 	// the process; the verdict is applied under the transaction below.
 	probe := g.probeEventDate(ctx, u)
+	// Buffered conflict chatter is dated only when this update is an
+	// authorized /bind_war in a game-group topic: before the bind nothing
+	// is sent to the model, and the probes run outside the game-locked
+	// transaction under a bounded deadline.
+	warBuf := g.probeBufferedWarPosts(ctx, u)
 	duplicate := false
 	err := g.transaction(ctx, func(tx pgx.Tx) error {
 		outs = nil
@@ -54,7 +59,7 @@ func (g *Game) Handle(ctx context.Context, u telegram.Update) error {
 			duplicate = true
 			return nil
 		}
-		if err := g.route(ctx, tx, u, probe, imp, impErr, &outs, &edits); err != nil {
+		if err := g.route(ctx, tx, u, probe, warBuf, imp, impErr, &outs, &edits); err != nil {
 			return err
 		}
 		items := make([]postgres.Intent, 0, len(outs)+len(edits))
@@ -143,7 +148,7 @@ func validEventDay(day string) bool {
 	return err == nil && d.Format("2006-01-02") == day
 }
 
-func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, probe eventDateProbe, imp *importFile, impErr error, outs, edits *[]telegram.Out) error {
+func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, probe eventDateProbe, warBuf []postgres.WarBuffered, imp *importFile, impErr error, outs, edits *[]telegram.Out) error {
 	m := u.Message
 	if u.CallbackID != "" {
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "callback", "callback", "callback")
@@ -211,7 +216,7 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, probe ev
 	}
 	if strings.HasPrefix(strings.TrimSpace(m.Text), "/") {
 		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "group", commandName(m.Text), "command")
-		return g.groupCommand(ctx, tx, m, events, outs)
+		return g.groupCommand(ctx, tx, m, events, warBuf, outs)
 	}
 	if m.Unsupported && m.Text == "" {
 		m.Text = "[media]"
@@ -226,42 +231,47 @@ func (g *Game) route(ctx context.Context, tx pgx.Tx, u telegram.Update, probe ev
 		return battleErr
 	}
 	if battleErr == nil {
-		sent := m.Sent
-		var edited *time.Time
-		if !m.Edited.IsZero() {
-			edited = &m.Edited
-		}
-		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "battle", "", "input")
-		// The [A]/[B] markers and the /a, /b prefixes split the body the
-		// same way as the buffered replay does: a host's marking typed
-		// after the bind is parsed, not ignored.
-		admin := g.IsAdmin(m.User)
-		var editTime time.Time
-		if edited != nil {
-			editTime = *edited
-		}
-		var err error
-		for i, p := range splitSides(m.Text) {
-			if perr := g.appendPart(ctx, tx, m.Thread, m.ID, m.User, p.side, p.text, sent, editTime, u64(m), i, m.Tag, admin); perr != nil {
-				err = perr
-				break
-			}
-		}
-		switch {
-		case err == nil:
-			// A later message still resolves undecided sides: the full
-			// history of real authors decides, a conflict never guesses.
-			if perr := g.tryAutoParties(ctx, tx, m.Thread, m, outs); perr != nil {
-				return perr
-			}
+		// A closed conflict accepts nothing and writes nothing globally:
+		// no probe verdict is applied, no event, no link, no input.
+		if battle.Status == "closed" {
+			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "war", "", "closed_ignored")
 			return nil
-		case errors.Is(err, ErrRoundFrozen):
-			// A frozen round is a user-visible state, not a successful save.
-			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Text: menus.Text("round_frozen", menus.Data{"Round": battle.Round})})
+		}
+		// The probe verdict decides the fate of the post, exactly like the
+		// events branch: no record without a verified signature date, the
+		// same fixed refusal and the same repeat-by-edit request.
+		if !probe.Probed {
+			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "war", "", "date_unverified")
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Reply: m.ID, Text: eventDateMissingReply})
 			return nil
-		default:
+		}
+		if probe.Err != nil {
+			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "war", "", "date_provider")
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Reply: m.ID, Text: eventDateProviderReply})
+			return nil
+		}
+		// Durable watermark (chat, msg): the claim runs before the verdict,
+		// so an answer of an outdated attempt never wins.
+		fresh, err := g.repo.ClaimEventDate(ctx, tx, m.Chat, m.ID, u.ID, probe.Day)
+		if err != nil {
 			return err
 		}
+		if !fresh {
+			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "war", "", "stale_attempt_ignored")
+			return nil
+		}
+		if !validEventDay(probe.Day) {
+			audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "war", "", "date_missing")
+			*outs = append(*outs, telegram.Out{Chat: m.Chat, Thread: m.Thread, Reply: m.ID, Text: eventDateMissingReply})
+			return nil
+		}
+		audit.Update(u.ID, m.Chat, m.Thread, m.User, m.ID, "war", "", "public_post")
+		// One dated event, the conflict link and the author's вводная, all
+		// atomically: the host's assignment and tags count as a player's, a
+		// country outside the conflict never commands.
+		return g.appendWarPost(ctx, tx, postgres.WarPost{Chat: m.Chat, Thread: m.Thread,
+			Msg: m.ID, User: m.User, Update: u.ID, Body: m.Text, Tag: m.Tag,
+			AuthorName: m.AuthorName, Sent: m.Sent, Edited: m.Edited, Topic: m.Topic, Day: probe.Day}, outs)
 	}
 	if m.Thread == events && events != 0 {
 		// The probe verdict decides the fate of the post. A post that was
@@ -341,7 +351,7 @@ func (g *Game) reply(out *[]telegram.Out, m telegram.Message, text string) {
 	*out = append(*out, telegram.Out{Chat: m.Chat, Thread: m.Thread, Reply: m.ID, Text: text})
 }
 
-func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, events int64, outs *[]telegram.Out) error {
+func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, events int64, warBuf []postgres.WarBuffered, outs *[]telegram.Out) error {
 	fields := strings.Fields(m.Text)
 	if len(fields) == 0 {
 		return nil
@@ -488,7 +498,7 @@ func (g *Game) groupCommand(ctx context.Context, tx pgx.Tx, m telegram.Message, 
 		if m.Thread == events || m.Thread == 0 {
 			return nil
 		}
-		return g.bindWar(ctx, tx, m, outs)
+		return g.bindWar(ctx, tx, m, warBuf, outs)
 	case "/a", "/b":
 		if !isAdmin {
 			g.reply(outs, m, menus.Text("resolve_only"))
