@@ -111,7 +111,7 @@ func TestBindWarHandleToFrozen(t *testing.T) {
 	// The button freezes the round without any further command.
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 8, Message: client.Message{ID: 8, Chat: 900, User: 900, Private: true, Text: ""}, CallbackID: "cb1", Callback: dmButton}))
 	testkit.Must(t, db.QueryRow(ctx, `select status from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&status))
-	if status != "frozen" {
+	if status != "open" {
 		t.Fatalf("status after button=%s", status)
 	}
 
@@ -130,14 +130,14 @@ func TestBindWarHandleToFrozen(t *testing.T) {
 	}
 
 	// The state survives a restart: a fresh process sees the same battle,
-	// frozen, and a repeated bind stays idempotent.
+	// open, and a repeated bind stays idempotent.
 	g2, err := New(db, nil, g.Config)
 	testkit.Must(t, err)
 	testkit.Must(t, g2.Init(ctx))
 	g2.SetMessenger(&fakeMessenger{})
 	testkit.Must(t, g2.Handle(ctx, client.Update{ID: 10, Message: client.Message{ID: 10, Chat: -100, Thread: 20, User: 900, Text: "/bind_war", Sent: time.Now()}}))
 	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,''),status from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&a, &b, &status))
-	if a != "JP" || b != "CN" || status != "frozen" {
+	if a != "JP" || b != "CN" || status != "open" {
 		t.Fatalf("after restart parties=%q/%q status=%s", a, b, status)
 	}
 }
@@ -509,7 +509,7 @@ func TestBindWarSliceReplay(t *testing.T) {
 	// /resolve fallback now that the sides are decided.
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 40, Message: client.Message{ID: 40, Chat: -100, Thread: 20, User: 900, Text: "/resolve", Sent: time.Now()}}))
 	testkit.Must(t, db.QueryRow(ctx, `select status from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&status))
-	if status != "frozen" {
+	if status != "open" {
 		t.Fatalf("status after /resolve=%s", status)
 	}
 	// A stored historical tag is never overwritten by a later hint.
@@ -689,7 +689,7 @@ func TestBindWarDefectRegressions(t *testing.T) {
 	var inputsAfter int
 	testkit.Must(t, db.QueryRow(ctx, `select status,coalesce(party_a,''),coalesce(party_b,'') from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&status, &a, &b))
 	testkit.Must(t, db.QueryRow(ctx, `select count(*) from battle_input where thread_id=20`).Scan(&inputsAfter))
-	if status != "frozen" || a != "CN" || b != "JP" || inputsAfter != inputs {
-		t.Fatalf("frozen round changed: %s %q/%q inputs %d→%d", status, a, b, inputs, inputsAfter)
+	if status != "open" || a != "CN" || b != "JP" || inputsAfter != inputs {
+		t.Fatalf("open round changed: %s %q/%q inputs %d→%d", status, a, b, inputs, inputsAfter)
 	}
 }

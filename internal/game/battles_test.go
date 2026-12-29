@@ -4,6 +4,7 @@ package game
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -141,3 +142,105 @@ func TestStatusNotIndexed(t *testing.T) {
 }
 
 var _ = testkit.Must
+
+// A calculation never follows a later change: the snapshot pinned at click
+// time keeps the exact text, sides and initiator, and the next calculation
+// (no new rounds in between) sees the edit, the re-side and the head bump.
+func TestBattleSnapshotStableAcrossChanges(t *testing.T) {
+	g, _ := setup(t)
+	ctx := t.Context()
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		if _, err := g.registerThread(ctx, tx, 30, "SU", "US"); err != nil {
+			return err
+		}
+		// One message, two parts: the full text travels.
+		for i, part := range []string{"первая часть вводной", "вторая часть вводной"} {
+			if err := g.repo.InsertBattlePartFull(ctx, tx, 30, 1, 5, 1, 100, int(i), "A", part, time.Now(), nil, int64(5+i), 900, "", false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	var first *pb.Job
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		var err error
+		first, err = g.freezeRound(ctx, tx, 30, 900)
+		return err
+	}))
+	run := func(job *pb.Job) *domain.Round {
+		t.Helper()
+		var round *domain.Round
+		testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+			var err error
+			round, err = g.battleInput(ctx, tx, &Run{Job: &pb.Job{InputId: job.InputId}, Meta: Meta{Thread: 30, Round: 1, Day: "1936-06-02"}})
+			return err
+		}))
+		return round
+	}
+	texts := func(round *domain.Round) string {
+		t.Helper()
+		var joined strings.Builder
+		for _, group := range [][]domain.Source{round.A, round.B, round.Overrides, round.Unknown} {
+			for _, src := range group {
+				joined.WriteString(src.Text)
+			}
+		}
+		return joined.String()
+	}
+	// The first draft: both parts of the message, the real revs, the pinned
+	// sides and the pinned initiator.
+	snap := run(first)
+	if snap.PartyA != "SU" || snap.PartyB != "US" {
+		t.Fatalf("snapshot parties=%q/%q", snap.PartyA, snap.PartyB)
+	}
+	if texts(snap) != "первая часть вводнойвторая часть вводной" {
+		t.Fatalf("snapshot lost parts: %q", texts(snap))
+	}
+	// Both parts of the same revision share the real E<msg>.<rev> id.
+	if snap.A[0].ID != "E5.1" || snap.A[1].ID != "E5.1" {
+		t.Fatalf("snapshot revs wrong: %q %q", snap.A[0].ID, snap.A[1].ID)
+	}
+	var initiator int64
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) (e error) {
+		initiator, e = g.repo.FrozenInitiator(ctx, tx, first.InputId)
+		return e
+	}))
+	if initiator != 900 {
+		t.Fatalf("initiator lost: %d", initiator)
+	}
+	// Changes arrive while the calculation runs: an edit of the same
+	// message (a new revision), a re-side and a head bump.
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		if err := g.repo.InsertBattlePartFull(ctx, tx, 30, 1, 5, 2, 100, 0, "A", "отредактированный текст вводной", time.Now(), nil, 7, 900, "", false); err != nil {
+			return err
+		}
+		if err := g.repo.SetParties(ctx, tx, 30, 1, "US", "SU"); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `update game set head=head+1 where id=1`)
+		return err
+	}))
+	// The pinned snapshot is unchanged.
+	if again := run(first); texts(again) != "первая часть вводнойвторая часть вводной" || again.PartyA != "SU" {
+		t.Fatalf("snapshot followed a change: %q %q/%q", texts(again), again.PartyA, again.PartyB)
+	}
+	// The next calculation (no new rounds) sees the changes: the edit and
+	// the re-side.
+	testkit.Must(t, func() error { _, e := g.DB.Exec(ctx, `update job set status='done' where id=$1`, first.JobId); return e }())
+	var second *pb.Job
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		var err error
+		second, err = g.freezeRound(ctx, tx, 30, 900)
+		return err
+	}))
+	if second == nil || second.JobId == first.JobId || second.InputId == first.InputId {
+		t.Fatalf("rerun reused the job: %+v", second)
+	}
+	redone := run(second)
+	if texts(redone) != "отредактированный текст вводной" {
+		t.Fatalf("new calculation missed the edit: %q", texts(redone))
+	}
+	if redone.PartyA != "US" || redone.PartyB != "SU" {
+		t.Fatalf("new calculation missed the re-side: %q/%q", redone.PartyA, redone.PartyB)
+	}
+}

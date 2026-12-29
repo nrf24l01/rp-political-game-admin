@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -209,15 +210,79 @@ func (r *Repo) BattleInputRefs(ctx context.Context, tx pgx.Tx, thread, round int
 	})
 }
 
+// BattleSnapshotPart is one part of one stored input revision of a
+// calculation snapshot, with the real event day of that exact message: the
+// game_day of the matching pub_revision row, falling back to the arrival
+// date for legacy inputs that never published.
+type BattleSnapshotPart struct {
+	Body, Side       string
+	Msg, Rev         int64
+	Part             int
+	Day              string
+}
+
+// BattleInputSnapshot lists every part of the latest revision of every
+// stored input of one round, stable order: the full text of each message
+// travels, nothing is dropped and nothing is duplicated.
+func (r *Repo) BattleInputSnapshot(ctx context.Context, tx pgx.Tx, thread, round int64) ([]BattleSnapshotPart, error) {
+	rows, err := tx.Query(ctx, `select bi.msg_id,bi.rev,bi.part_no,bi.side,bi.body,
+			coalesce(pr.game_day::text, bi.sent_at::date::text)
+		from battle_input bi
+		left join pub_revision pr on pr.game_id=1 and pr.msg_id=bi.msg_id and pr.rev=bi.rev
+		where bi.game_id=1 and bi.thread_id=$1 and bi.round_no=$2
+		  and bi.rev=(select max(bi2.rev) from battle_input bi2
+			where bi2.game_id=1 and bi2.thread_id=$1 and bi2.round_no=$2 and bi2.msg_id=bi.msg_id)
+		order by bi.msg_id,bi.part_no`, thread, round)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BattleSnapshotPart
+	for rows.Next() {
+		var v BattleSnapshotPart
+		if err := rows.Scan(&v.Msg, &v.Rev, &v.Part, &v.Side, &v.Body, &v.Day); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// InsertFrozen stores one immutable calculation snapshot: the full round and
+// the initiator, pinned at click time.
 func (r *Repo) InsertFrozen(ctx context.Context, tx pgx.Tx, id string, thread, round int64, revisions []byte, day string) error {
 	_, err := tx.Exec(ctx, `insert into frozen values($1,$2,$3,$4,$5,'scenario')`, id, thread, round, revisions, day)
 	return err
 }
 
-func (r *Repo) FreezeBattle(ctx context.Context, tx pgx.Tx, thread, round int64) error {
-	_, err := tx.Exec(ctx, `update battle set status='frozen',cutoff=version+1,version=version+1 where game_id=1 and thread_id=$1 and round_no=$2`, thread, round)
-	return err
+// FrozenExists tells whether the snapshot a job carries is still there: the
+// check runs both at enqueue and at job start.
+func (r *Repo) FrozenExists(ctx context.Context, tx pgx.Tx, id string) (bool, error) {
+	var ok bool
+	err := tx.QueryRow(ctx, `select exists(select 1 from frozen where id=$1)`, id).Scan(&ok)
+	return ok, err
 }
+
+// FrozenInitiator returns the initiator pinned inside the snapshot object;
+// legacy array snapshots (no initiator) resolve to zero and fall back to
+// the stored battle initiator.
+func (r *Repo) FrozenInitiator(ctx context.Context, tx pgx.Tx, id string) (int64, error) {
+	var raw []byte
+	err := tx.QueryRow(ctx, `select revisions->>'initiator' from frozen where id=$1`, id).Scan(&raw)
+	if err != nil || len(raw) == 0 {
+		return 0, err
+	}
+	// ->>'initiator' is the scalar text of the pinned value; a missing key
+	// (legacy snapshot) scans as null and keeps the zero.
+	var initiator int64
+	if err := json.Unmarshal(raw, &initiator); err != nil {
+		return 0, err
+	}
+	return initiator, nil
+}
+
+// FreezeBattle retired: the calculation never freezes the round, so the
+// method is gone; the name lives on only in the service-level Freeze API.
 
 func (r *Repo) Revisions(ctx context.Context, tx pgx.Tx) (head, access, config int64, err error) {
 	err = tx.QueryRow(ctx, `select head,access_revision,config_revision from game where id=1`).Scan(&head, &access, &config)
@@ -233,8 +298,7 @@ func (r *Repo) FrozenInput(ctx context.Context, tx pgx.Tx, id string) (string, [
 }
 
 // BattleInputPart is the first part of one exact input revision.
-type BattleInputPart struct {
-	Body, Side       string
+type BattleInputPart struct {	Body, Side       string
 	Msg, Rev, Author int64
 }
 

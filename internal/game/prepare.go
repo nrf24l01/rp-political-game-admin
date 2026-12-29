@@ -259,14 +259,26 @@ func (g *Game) check(ctx context.Context, tx pgx.Tx, r *Run) error {
 			return ErrStale
 		}
 	case bus.Battle:
-		_, cutoff, status, err := g.repo.BattleVersionStatus(ctx, tx, r.Meta.Thread, r.Meta.Round)
+		// The calculation validates against the immutable snapshot the job
+		// carries (frozen revisions in the database), never against the
+		// live head: publications that arrive mid-calculation belong to the
+		// next calculation. Only the battle's lifecycle status matters —
+		// the round must still be open (or a legacy frozen one).
+		_, _, status, err := g.repo.BattleVersionStatus(ctx, tx, r.Meta.Thread, r.Meta.Round)
 		if err != nil {
 			return ErrStale
 		}
-		if ready != head {
-			return ErrPending
+		if status != "open" && status != "frozen" {
+			return ErrStale
 		}
-		if status != "frozen" || cutoff != r.Meta.Position || int64(r.Job.Expected.AccessRevision) != access || int64(r.Job.Expected.ConfigRevision) != config || int64(r.Job.Expected.Snapshot) != head {
+		if ok, err := g.repo.FrozenExists(ctx, tx, r.Job.InputId); err != nil || !ok {
+			return ErrStale
+		}
+		// The revocation and the config revisions are re-checked against the
+		// live counters: a revoked host loses the draft. The snapshot itself
+		// is never compared with the live head — the pinned snapshot survives
+		// a later edit, re-side or head change.
+		if int64(r.Job.Expected.AccessRevision) != access || int64(r.Job.Expected.ConfigRevision) != config {
 			return ErrStale
 		}
 	}
@@ -328,23 +340,31 @@ func (g *Game) reserve(ctx context.Context, tx pgx.Tx, r *Run, d *pb.Deliver) (f
 	if _, err := domain.CheckBattle(d.GetBattleJson(), round.Pools, allowed, assets, control, battleEntities, domain.CountrySet(battleCountries)); err != nil {
 		return nil, ErrInvalid
 	}
-	// Confidential result: the initiating host gets the draft; legacy rows
+	// Confidential result: the initiating host gets the draft. The
+	// initiator is pinned inside the snapshot the job carries; legacy rows
 	// (no initiator recorded) keep the shared admin_dm fallback. A revoked
 	// host (not trusted at startup) must never receive another host's draft:
 	// the attempt goes stale instead of being delivered.
-	dm, err := g.repo.BattleInitiator(ctx, tx, r.Meta.Thread, r.Meta.Round)
+	dm, err := g.repo.FrozenInitiator(ctx, tx, r.Job.InputId)
 	if err != nil {
 		return nil, ErrStale
 	}
-	if dm != 0 {
-		if !g.IsAdmin(dm) {
+	if dm == 0 {
+		// Legacy snapshot: the initiator recorded on the battle round; a
+		// round without any keeps the shared admin_dm fallback.
+		if dm, err = g.repo.BattleInitiator(ctx, tx, r.Meta.Thread, r.Meta.Round); err != nil {
 			return nil, ErrStale
 		}
-	} else {
-		dm, err = g.repo.AdminDM(ctx, tx)
-		if err != nil || dm == 0 {
+	}
+	if dm == 0 {
+		if dm, err = g.repo.AdminDM(ctx, tx); err != nil || dm == 0 {
 			return nil, ErrStale
 		}
+	}
+	// A revoked host (not trusted at startup) never receives another host's
+	// draft: the attempt goes stale instead of being delivered.
+	if !g.IsAdmin(dm) {
+		return nil, ErrStale
 	}
 	if err := g.repo.InsertPreparedDelivery(ctx, tx, r.Job.JobId, "dm"); err != nil {
 		return nil, err

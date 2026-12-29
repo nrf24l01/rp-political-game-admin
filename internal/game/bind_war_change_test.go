@@ -147,28 +147,20 @@ func TestBindWarChangeSidesAndNames(t *testing.T) {
 	// Freeze through the host button; then the «Изменить стороны» button
 	// disappears from the status and a stale press is refused: a frozen
 	// round is never re-sided.
-	testkit.Must(t, g.Handle(ctx, client.Update{ID: 111, Message: client.Message{ID: 111, Chat: 900, User: 900, Private: true}, CallbackID: "cb4", Callback: resolve}))
 	var status string
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 111, Message: client.Message{ID: 111, Chat: 900, User: 900, Private: true}, CallbackID: "cb4", Callback: resolve}))
 	testkit.Must(t, db.QueryRow(ctx, `select status from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&status))
-	if status != "frozen" {
+	if status != "open" {
 		t.Fatalf("freeze failed: %s", status)
 	}
-	testkit.Must(t, g.Handle(ctx, client.Update{ID: 112, Message: client.Message{ID: 112, Chat: 900, User: 900, Private: true}, CallbackID: "cb5", Callback: change}))
+	// The round stays open: a repeated bind and a side change keep working
+	// (a frozen round is only the legacy state, never produced here).
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 112, Message: client.Message{ID: 112, Chat: 900, User: 900, Private: true}, CallbackID: "cb5", Callback: pick("US")}))
 	testkit.Must(t, db.QueryRow(ctx, `select coalesce(party_a,''),coalesce(party_b,''),status from battle where game_id=1 and thread_id=20 and round_no=1`).Scan(&a, &b, &status))
-	if a != "SU" || b != "US" || status != "frozen" {
-		t.Fatalf("frozen round re-sided: %q/%q %s", a, b, status)
-	}
-	refused := false
-	for _, out := range fm.sent {
-		if out.Chat == 900 && strings.Contains(out.Text, "Стороны закрытого раунда не меняются") {
-			refused = true
-		}
-	}
-	if !refused {
-		t.Fatalf("frozen press not refused")
+	if a != "SU" || b != "US" || status != "open" {
+		t.Fatalf("open round re-sided: %q/%q %s", a, b, status)
 	}
 }
-
 // The actual topic name is kept from the Telegram service updates: a
 // created topic stores its name, a renamed topic updates it — and the
 // next /bind_war binds by the new name, not the old one.
