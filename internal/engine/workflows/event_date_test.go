@@ -263,6 +263,18 @@ func TestEventDateQuoteDigitAfterYear(t *testing.T) {
 	}
 }
 
+// The signature date glued to the end of a line (after a topic word like
+// R7) is still a signature: the preceding digit of the word must not void
+// the match, while a digit glued to the date itself must.
+func TestEventDateSignatureGluedLine(t *testing.T) {
+	if !verifyEventDateSignature("Сводка группы A1: GB наступает на участке R7\n1936-06-02", "1936-06-02", "1936-06-02") {
+		t.Fatal("signature date on its own line after R7 must verify")
+	}
+	if verifyEventDateSignature("Сводка группы A1: GB наступает на участке R71936-06-02", "R71936-06-02", "1936-06-02") {
+		t.Fatal("date glued to the R7 token must not verify")
+	}
+}
+
 // Only the tail of a long text is sent to the model, so a date buried in the
 // narrative cannot reach the prompt as a signature candidate.
 func TestEventDateTailLimited(t *testing.T) {

@@ -189,14 +189,18 @@ func eventDatePattern(year, month, day int) *regexp.Regexp {
 // eventDateMatches returns the pattern matches that neither start in the
 // middle of a number (a day like 3 must not be read out of «13», a year not
 // out of «11936») nor end in the middle of one (the year must not swallow a
-// following digit).
+// following digit). The neighbor digit only voids a match whose own edge
+// character is a digit: a match that begins with whitespace or decoration
+// (the pattern's leading \s*, quotes) may legally follow a digit like the
+// 7 of R7, and symmetrically for the trailing side.
 func eventDateMatches(re *regexp.Regexp, s string) [][]int {
+	isDigit := func(b byte) bool { return b >= '0' && b <= '9' }
 	var out [][]int
 	for _, loc := range re.FindAllStringIndex(s, -1) {
-		if loc[0] > 0 && s[loc[0]-1] >= '0' && s[loc[0]-1] <= '9' {
+		if isDigit(s[loc[0]]) && loc[0] > 0 && isDigit(s[loc[0]-1]) {
 			continue
 		}
-		if loc[1] < len(s) && s[loc[1]] >= '0' && s[loc[1]] <= '9' {
+		if loc[1] > 0 && isDigit(s[loc[1]-1]) && loc[1] < len(s) && isDigit(s[loc[1]]) {
 			continue
 		}
 		out = append(out, loc)
