@@ -269,3 +269,85 @@ func TestKnowledgePrivateChoice(t *testing.T) {
 		t.Fatal("accepted an expired grant")
 	}
 }
+
+// The battle digest serves the two bound sides only: their facts and
+// reports (with the report status kept), the objects they hold, the
+// party-related public posts. Foreign subjects, the training scenario's
+// SC.* demo entries and unrelated newest posts never enter.
+func TestKnowledgeBattleParticipantDigest(t *testing.T) {
+	k := knowledgeDB(t, bus.Battle, "")
+	ctx := t.Context()
+	row, err := k.registerThread(ctx, k.tx, 30, "GB", "DE")
+	testkit.Must(t, err)
+	k.r.Meta.Thread = row.Thread
+	k.r.Meta.Round = 1
+	// The parties come from the frozen round input (s.Battles.Input), never
+	// from the mutable battle row: append both sides' вводная, freeze the
+	// round and bind the run to the frozen input.
+	sent := time.Now()
+	testkit.Must(t, k.appendBattleInput(ctx, k.tx, row.Thread, 10, 99234568, "A",
+		"Группа A выдвигается к R7 и занимает её.", sent, nil, 0, true, ""))
+	testkit.Must(t, k.appendBattleInput(ctx, k.tx, row.Thread, 11, 99234568, "B",
+		"Группа B удерживает фронт.", sent, nil, 0, true, ""))
+	raw, err := json.Marshal([]map[string]any{
+		{"Msg": 10, "Rev": 1, "Side": "A"},
+		{"Msg": 11, "Rev": 1, "Side": "B"}})
+	testkit.Must(t, err)
+	frozen := uuid.NewString()
+	_, err = k.tx.Exec(ctx, `insert into frozen values($1,$2,1,$3,'1936-06-02','scenario')`,
+		frozen, row.Thread, raw)
+	testkit.Must(t, err)
+	k.r.Job.InputId = frozen
+	_, err = k.tx.Exec(ctx, `update job set input_id=$1 where id=$2`, frozen, k.r.Job.JobId)
+	testkit.Must(t, err)
+	_, err = k.tx.Exec(ctx, `insert into pub_revision(game_id,msg_id,rev,seq,posted_at,game_day,origin,country,body)
+		values (1,2,1,2,now(),'1936-06-01','admin','GB','GB продвинулась к R7'),
+		       (1,3,1,3,now(),'1936-06-01','admin','DE','DE удерживает фронт'),
+		       (1,4,1,4,now(),'1936-06-01','admin','SU','СУ ведёт манёвры в глубине'),
+		       (1,5,1,5,now(),'1936-06-02','admin','GB','GB: заявление о победе не подтверждено')`)
+	testkit.Must(t, err)
+	w := k.Scenario.Initial()
+	w.Facts = append(w.Facts,
+		domain.Fact{Subject: "R7", Key: "control", Value: "GB", Ref: "E2.1", Since: "1936-06-01"},
+		domain.Fact{Subject: "SC.GB", Key: "policy", Value: "demo", Ref: "SC.GB", Since: "1936-06-01"},
+		domain.Fact{Subject: "GB.cabinet", Key: "policy", Value: "demo", Ref: "SC.GB", Since: "1936-06-01"},
+		domain.Fact{Subject: "SU.army", Key: "policy", Value: "чужая политика", Ref: "E4.1", Since: "1936-06-01"})
+	w.Reports = append(w.Reports,
+		domain.Fact{Subject: "GB.plan", Key: "policy", Value: "заявленный план", Ref: "E5.1", Since: "1936-06-02", Status: "report"})
+	k.snapshot(t, w)
+	c, err := k.public(ctx, k.tx, k.r, "")
+	testkit.Must(t, err)
+	for _, f := range c.State {
+		if strings.HasPrefix(f.Subject, "SC.") || strings.HasPrefix(f.Ref, "SC.") || strings.HasPrefix(f.Subject, "SU.") {
+			t.Fatalf("demo or foreign fact in battle state: %+v", f)
+		}
+	}
+	var report *domain.Fact
+	for i := range c.State {
+		if c.State[i].Subject == "GB.plan" {
+			report = &c.State[i]
+		}
+	}
+	if report == nil || report.Status != "report" {
+		t.Fatalf("participant report missing or its status lost: %+v", c.State)
+	}
+	var control *domain.Fact
+	for i := range c.State {
+		if c.State[i].Subject == "R7" {
+			control = &c.State[i]
+		}
+	}
+	if control == nil || control.Value != "GB" {
+		t.Fatalf("held object of a party lost: %+v", c.State)
+	}
+	seen := domain.Allowed{}
+	for _, s := range c.Evidence {
+		seen[s.ID] = true
+	}
+	if !seen.Check([]string{"E2.1", "E3.1"}) {
+		t.Fatalf("party posts missing from the digest: %v", seen)
+	}
+	if seen["E4.1"] {
+		t.Fatal("unrelated foreign post entered the battle digest")
+	}
+}

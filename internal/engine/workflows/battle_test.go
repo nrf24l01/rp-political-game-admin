@@ -172,3 +172,45 @@ func TestBattleInputBudget(t *testing.T) {
 		t.Fatalf("battle stage USD cap = %v, expected 0.10", cfg.Pricing.MaxStageUSD)
 	}
 }
+
+// A long chronicle digest is shortened per source while every ID, date and
+// tag survives, and the marker names the ID so the model can read the
+// original through get_sources. The sides' own orders are shortened too,
+// with their IDs kept, but the marker never offers get_sources for them.
+func TestBattleTruncatesLongHistoryKeepingIDs(t *testing.T) {
+	full, _ := battleReplies()
+	long := strings.Repeat("Сводка о боях за район. ", 700) // 8400 runes per source: over the digest cap
+	in := battleInput(t, true)
+	var d domain.Input
+	if json.Unmarshal(in, &d) != nil {
+		t.Fatal("bad input")
+	}
+	for i := range d.Evidence {
+		d.Evidence[i].Text = long
+	}
+	d.Evidence[0].Date = "1936-06-02"
+	for i := range d.Round.A {
+		d.Round.A[i].Text = long
+	}
+	payload, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &capturing{replies: []string{full, `{"issues":[]}`}}
+	if _, _, err := (&Service{Model: m}).Workflow(t.Context(), bus.Battle, &pb.ContextReply{Scope: &pb.Scope{}, InputJson: payload}); err != nil {
+		t.Fatalf("battle failed: %v", err)
+	}
+	user := m.calls[0].user
+	if strings.Count(user, "get_sources ") < 2 {
+		t.Fatalf("shortened history lost the get_sources markers: %.400s", user)
+	}
+	if strings.Count(user, "полный текст по ID") < 3 {
+		t.Fatalf("shortened side orders lost their ID markers: %.600s", user)
+	}
+	if strings.Contains(user, strings.Repeat("Сводка о боях за район. ", 700)) {
+		t.Fatal("history was not shortened")
+	}
+	if !strings.Contains(user, `"date":"1936-06-02"`) {
+		t.Fatal("dates must travel in sideInput and sourceList")
+	}
+}

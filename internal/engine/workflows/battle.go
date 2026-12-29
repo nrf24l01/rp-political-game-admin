@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
@@ -19,6 +20,14 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 		return nil, nil, worker.ErrInvalid
 	}
 	allowed := in.Allowed()
+	// A long chronicle history is shortened once, before both stages: the
+	// battle packet and the fresh review session share the digest. IDs stay
+	// in every shortened entry, so the original remains readable through
+	// get_sources; the sides' own orders never shrink.
+	in.Evidence = truncateSources(in.Evidence, true)
+	in.Round = &domain.Round{A: truncateSources(in.Round.A, false), B: truncateSources(in.Round.B, false),
+		Unknown: truncateSources(in.Round.Unknown, false), Overrides: truncateSources(in.Round.Overrides, false),
+		Pools: in.Round.Pools, PartyA: in.Round.PartyA, PartyB: in.Round.PartyB}
 	// Human-readable party names from the entity registry: the model names
 	// sides by them instead of bare country codes. Absent entries stay empty.
 	partyName := func(code string) string {
@@ -108,6 +117,7 @@ func sideInput(items []domain.Source) map[string]any {
 	}
 	var b strings.Builder
 	ids := make([]string, 0, len(items))
+	date := items[0].Date
 	for i, s := range items {
 		if i > 0 {
 			b.WriteString("\n\n")
@@ -119,13 +129,69 @@ func sideInput(items []domain.Source) map[string]any {
 		}
 		ids = append(ids, s.ID)
 	}
-	return map[string]any{"id": strings.Join(ids, ","), "refs": ids, "text": b.String()}
+	side := map[string]any{"id": strings.Join(ids, ","), "refs": ids, "text": b.String()}
+	if date != "" {
+		side["date"] = date
+	}
+	return side
 }
 
 func sourceList(items []domain.Source) []map[string]string {
 	out := make([]map[string]string, 0, len(items))
 	for _, s := range items {
-		out = append(out, map[string]string{"id": s.ID, "text": s.Text})
+		e := map[string]string{"id": s.ID, "text": s.Text}
+		if s.Date != "" {
+			e["date"] = s.Date
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// maxDigestChars caps the shared-chronicle digest inside the battle packet,
+// in bytes: the digest rides both the battle and the review payload, so it
+// must fit the smaller review input budget even when Cyrillic text costs two
+// bytes per rune. Every long entry — the history and the sides' own orders —
+// is shortened per source with its ID kept, so the original stays readable
+// through get_sources.
+const maxDigestChars = 12000
+
+// truncateSources shortens a long history to the digest budget: the per-source
+// cap keeps at least a meaningful lead, and every shortened item names its ID
+// so the model knows where to read the full original. IDs, dates, countries
+// and tags are never dropped. The marker never suggests get_sources for the
+// sides' own orders: they are private to the two parties.
+func truncateSources(items []domain.Source, suggest bool) []domain.Source {
+	total := 0
+	for _, s := range items {
+		total += len(s.Text)
+	}
+	if total <= maxDigestChars || len(items) == 0 {
+		return items
+	}
+	per := maxDigestChars / len(items)
+	if per < 480 {
+		per = 480
+	}
+	if per > 3600 {
+		per = 3600
+	}
+	out := make([]domain.Source, len(items))
+	for i, s := range items {
+		out[i] = s
+		b := []byte(s.Text)
+		if len(b) <= per {
+			continue
+		}
+		cut := per
+		for cut > 0 && !utf8.RuneStart(b[cut]) {
+			cut--
+		}
+		marker := fmt.Sprintf("… [сокращено, полный текст по ID: %s]", s.ID)
+		if suggest {
+			marker = fmt.Sprintf("… [сокращено, полный текст по ID: get_sources %s]", s.ID)
+		}
+		out[i].Text = string(b[:cut]) + marker
 	}
 	return out
 }
