@@ -88,6 +88,8 @@ deleteCountryTitle: (code: string) => request('DELETE', `/api/country-titles/${e
     return request<KnowledgePage>('GET', `/api/knowledge?${q}`)
   },
   sandboxBattle: (req: SandboxRequest) => request<SandboxResult>('POST', '/api/battle/sandbox', req),
+  wars: () => request<{ wars: WarRow[] }>('GET', '/api/wars'),
+  war: (thread: number) => request<WarDetail>('GET', `/api/wars/${thread}`),
   importUpload: async (file: File, boundaries: string, selected: number[]) => {
     const form = new FormData()
     form.append('file', file)
@@ -211,6 +213,35 @@ export interface SandboxRequest {
   use_current_day: boolean
 }
 export interface SandboxResult { result: unknown; cost: number | null; error?: string }
+
+// Read-only wars view types (mirror the Go DTOs).
+export interface WarRow {
+  thread: number
+  title: string
+  no: number
+  round: number
+  party_a: string
+  party_b: string
+  status: string
+  calc_day?: string
+  calc_status?: string
+  result?: string
+}
+export interface WarInput {
+  side: string
+  body: string
+  day: string
+  msg: number
+  rev: number
+  part: number
+}
+export interface WarDetail extends WarRow {
+  game_day: string
+  inputs: WarInput[]
+  frozen: WarInput[]
+  calc?: Record<string, unknown>
+  raw_calc?: string
+}
 export interface ImportPreview {
   batch_id: string
   parsed: number

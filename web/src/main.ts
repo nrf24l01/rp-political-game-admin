@@ -9,6 +9,7 @@ const router = createRouter({
   routes: [
     { path: '/', name: 'overview', component: () => import('./views/Overview.vue') },
     { path: '/chronicle', name: 'chronicle', component: () => import('./views/Chronicle.vue') },
+    { path: '/wars', name: 'wars', component: () => import('./views/Wars.vue') },
     { path: '/players', name: 'players', component: () => import('./views/Players.vue') },
     { path: '/battle', name: 'battle', component: () => import('./views/Sandbox.vue') },
     { path: '/import', name: 'import', component: () => import('./views/Import.vue') },

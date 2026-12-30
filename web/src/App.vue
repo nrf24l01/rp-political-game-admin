@@ -82,6 +82,7 @@ async function logout() {
       <div class="brand">1936<span> · штаб</span></div>
       <router-link class="nav-item" to="/">Обзор</router-link>
       <router-link class="nav-item" to="/chronicle">Хроника</router-link>
+      <router-link class="nav-item" to="/wars">Войны</router-link>
       <router-link class="nav-item" to="/players">Игроки и теги</router-link>
       <router-link class="nav-item" to="/battle">Тестовый бой</router-link>
       <router-link class="nav-item" to="/import">Импорт</router-link>

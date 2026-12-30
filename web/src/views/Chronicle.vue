@@ -250,7 +250,7 @@ const countryTitle = (code: string) =>
       <!-- The parse result is always visible: effects, then unresolved quotes. -->
       <div class="chron-parse">
         <span class="chron-parse-title">Разбор</span>
-        <template v-if="e.effects.length || e.unresolved.length">
+        <template v-if="e.effects?.length || e.unresolved?.length">
           <p v-for="(f, i) in e.effects" :key="i" class="chron-effect">
             {{ countryTitle(f.subject) || f.subject }} · {{ effectKeyLabel(f.key) }} ·
             <span class="mono">{{ f.value }}</span>
