@@ -6,7 +6,7 @@ import {
   type FieldNode, type RequestView, type ResponseView,
 } from '../lib/llmlog'
 import {
-  buildTimeline, runTools, runTitle, needsBody,
+  buildTimeline, runTools, runTitle, needsBody, runJobStatusText,
   type TimelineRun, type TimelineStep, type ToolStep,
 } from '../lib/agentTimeline'
 import FieldList from '../components/llmlog/FieldList.vue'
@@ -424,6 +424,7 @@ function toolDot(t: ToolStep) {
             · {{ runMeta(currentRun).tin }}/{{ runMeta(currentRun).tout }} токенов
             · {{ fmtDur(runMeta(currentRun).dur) }}
             · {{ fmtCost(runMeta(currentRun).cost) }}
+            <template v-if="runJobStatusText(currentRun)"> · {{ runJobStatusText(currentRun) }}</template>
           </p>
         </div>
         <div class="altl-feed-actions">
@@ -489,7 +490,7 @@ function toolDot(t: ToolStep) {
                 <FieldList v-if="answerNodes(step).length" :nodes="answerNodes(step)" />
                 <p v-else class="altl-plain">{{ stepParsed(step)!.resp.content }}</p>
               </section>
-              <p v-else-if="!stepTools(step).length && step.row.status !== 'running'" class="dim altl-hint">Нет текстового ответа.</p>
+              <p v-else-if="!stepTools(step).length && step.row.status !== 'running' && step.row.status !== 'incomplete'" class="dim altl-hint">Нет текстового ответа.</p>
 
               <details class="altl-fold altl-tech">
                 <summary>Технические детали</summary>
