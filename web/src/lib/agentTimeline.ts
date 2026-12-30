@@ -68,15 +68,15 @@ function attemptFinal(status: string): boolean {
 }
 
 /**
- * Нужна ли догрузка/обновление тела записи. Не кэшированное — да; активная
- * запись — да; кэш неполный, а запись уже финальная — да (переход
- * incomplete→ok); зависшая неполная без изменения — нет (не спамить аудит).
+ * Нужна ли догрузка/обновление тела записи. Без кэша — да. Законченный кэш
+ * (finished_at и терминальный статус) не перекачивается никогда, даже пока
+ * родительская задача активна. Неполный кэш догружается только при переходе
+ * записи в финальный статус; постоянно неполные записи не перекачиваются.
  */
 export function needsBody(rec: LLMCallRow, cached: LLMCallFull | null | undefined): boolean {
   if (!cached) return true
-  if (rec.status === 'running' || JOB_ACTIVE.has(rec.job_status ?? '')) return true
-  if (attemptFinal(rec.status) && bodyIncomplete(cached)) return true
-  return false
+  if (!bodyIncomplete(cached)) return false
+  return attemptFinal(rec.status)
 }
 
 /** Активна ли задача по состоянию записи (job_status игры / статус попытки). */
@@ -85,15 +85,14 @@ function attemptUnfinished(r: LLMCallFull | null, row: LLMCallRow): boolean {
 }
 
 /**
- * Статус вызова инструмента — только по его собственной HTTP-попытке.
- * job_status задачи влияет на общий статус запуска (см. buildTimeline),
- * но не на уже завершённые шаги: успешный вызов не становится «ошибкой»
- * или «выполняется» из-за состояния задачи.
+ * Статус вызова инструмента — по его собственной HTTP-попытке. Незавершённая
+ * запись при активной задаче — «Выполняется», иначе «Результат не записан».
+ * Состояние задачи не меняет завершённые шаги.
  */
 export function statusOfRecord(r: LLMCallRow): ToolStatus {
   if (r.status === 'error' || r.status === 'timeout') return 'error'
-  if (r.status === 'incomplete') return 'missing'
   if (r.status === 'running') return 'running'
+  if (r.status === 'incomplete') return JOB_ACTIVE.has(r.job_status ?? '') ? 'running' : 'missing'
   return 'ok'
 }
 
@@ -174,17 +173,26 @@ export function buildTimeline(rows: LLMCallRow[]): TimelineRun[] {
       steps.push({ kind: 'tool', row: t, toolRecords: [t] })
     }
     steps.sort((a, b) => a.row.started_at.localeCompare(b.row.started_at))
-    // Итог: активное — вперёд; попытка error→успех даёт итог успешно;
-    // состояние задачи (job_status) влияет, только если успеха ещё нет.
+    // Итог: активное — вперёд. Окончательное состояние задачи (failed, stale,
+    // missed, superseded, unknown) важнее отдельной удавшейся попытки — итог
+    // красный. done/accepted — завершено. Без job_status итог определяет
+    // последняя модельная попытка: ok→error = ошибка, error→ok = успех.
     let status: RunStatus
     const running = grp.some((r) => r.status === 'running' || JOB_ACTIVE.has(r.job_status ?? ''))
-    const success = grp.some((r) => (!isToolRecord(r) && r.status === 'ok') || r.job_status === 'done' || r.job_status === 'accepted')
+    const jobFailed = grp.some((r) =>
+      r.job_status === 'failed' || r.job_status === 'stale' || r.job_status === 'missed'
+      || r.job_status === 'superseded' || r.job_status === 'unknown')
+    const jobDone = grp.some((r) => r.job_status === 'done' || r.job_status === 'accepted')
     if (running) status = 'running'
-    else if (success) status = 'ok'
-    else if (grp.some((r) => r.job_status === 'failed' || r.job_status === 'stale' || r.job_status === 'missed')) status = 'error'
-    else if (grp.some((r) => r.status === 'error' || r.status === 'timeout')) status = 'error'
-    else if (grp.some((r) => r.status === 'incomplete')) status = 'incomplete'
-    else status = 'ok'
+    else if (jobFailed) status = 'error'
+    else if (jobDone) status = 'ok'
+    else {
+      const lastModel = modelRows.length ? modelRows[modelRows.length - 1] : null
+      status = !lastModel ? 'ok'
+        : lastModel.status === 'error' || lastModel.status === 'timeout' ? 'error'
+        : lastModel.status === 'incomplete' ? 'incomplete'
+        : 'ok'
+    }
     runs.push({
       key,
       traceId: grp.find((r) => r.trace_id)?.trace_id ?? null,
