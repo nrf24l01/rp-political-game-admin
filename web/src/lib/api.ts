@@ -57,6 +57,8 @@ export const api = {
   addEvent: (e: AddEventRequest) => request('POST', '/api/events', e),
   retryExtract: (e: { msg_id: number; rev: number }) =>
     request<{ ok: boolean }>('POST', '/api/events/retry-extract', e),
+  eventAction: (e: EventActionRequest) =>
+    request<{ ok: boolean }>('POST', '/api/events/action', e),
   countries: () => request<{ countries: Country[] }>('GET', '/api/countries'),
   countryTitles: () => request<{ titles: CountryTitle[] }>('GET', '/api/countries/titles'),
   addCountryTitle: (title: string) => request<{ code: string }>('POST', '/api/countries/titles', { title }),
@@ -139,6 +141,18 @@ export interface EventRow {
   sender_tag: string
   affected: string
   extract_failed: boolean
+  version: number
+  processing: boolean
+  extract_error?: string
+}
+// One of the three actions on a stored event; day/body optional per action.
+export interface EventActionRequest {
+  action: 'edit' | 'delete' | 'reprocess'
+  msg_id: number
+  rev: number
+  version: number
+  day?: string
+  body?: string
 }
 export interface ParseStatus {
   posts: Record<string, string>
