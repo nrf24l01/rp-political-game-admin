@@ -252,23 +252,44 @@ test('статусы вызова: job_status задачи не меняет з�
   expect(statusOfRecord(run.steps[0].toolRecords[0])).toBe('ok')
 })
 
-test('итог запуска: попытка error→успех даёт успешно, job failed без успеха — ошибка', () => {
+test('итог запуска: финальное состояние задачи важнее отдельной попытки', () => {
+  // Без job_status итог определяет последняя модельная попытка.
   const retry = buildTimeline([
     row({ attempt_id: 'a1', status: 'error', trace_id: 't1', started_at: '2026-12-30T10:00:00Z' }),
     row({ attempt_id: 'a2', status: 'ok', trace_id: 't1', started_at: '2026-12-30T10:00:10Z' }),
   ])[0]
-  expect(retry.status).toBe('ok')
+  expect(retry.status).toBe('ok') // error→ok = успех
+  const regression = buildTimeline([
+    row({ attempt_id: 'a1', status: 'ok', trace_id: 't1', started_at: '2026-12-30T10:00:00Z' }),
+    row({ attempt_id: 'a2', status: 'error', trace_id: 't1', started_at: '2026-12-30T10:00:10Z' }),
+  ])[0]
+  expect(regression.status).toBe('error') // ok→error = ошибка
+  // job failed — красный, даже если одна HTTP-попытка удалась.
   const failedJob = buildTimeline([
     row({ attempt_id: 'a1', status: 'ok', trace_id: 't1' }),
     row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', parent_attempt_id: 'a1', trace_id: 't1', status: 'ok', job_status: 'failed' }),
   ])[0]
-  // Успех HTTP есть — итог успешный, состояние задачи видно отдельно.
-  expect(failedJob.status).toBe('ok')
-  const onlyFailed = buildTimeline([
+  expect(failedJob.status).toBe('error')
+  // superseded / missed / unknown успеха не показывают.
+  for (const js of ['superseded', 'missed', 'unknown']) {
+    const run = buildTimeline([
+      row({ attempt_id: 'a1', status: 'ok', trace_id: 't1' }),
+      row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', parent_attempt_id: 'a1', trace_id: 't1', status: 'ok', job_status: js }),
+    ])[0]
+    expect(run.status).toBe('error')
+  }
+  // done — завершено даже при ошибочной попытке.
+  const doneJob = buildTimeline([
     row({ attempt_id: 'a1', status: 'error', trace_id: 't1' }),
-    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', parent_attempt_id: 'a1', trace_id: 't1', status: 'ok', job_status: 'failed' }),
+    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', parent_attempt_id: 'a1', trace_id: 't1', status: 'ok', job_status: 'done' }),
   ])[0]
-  expect(onlyFailed.status).toBe('error')
+  expect(doneJob.status).toBe('ok')
+})
+
+test('статус незавершённой записи зависит от активности задачи', () => {
+  expect(statusOfRecord(row({ attempt_id: 'x', tool_call_id: 'c1', status: 'incomplete', job_status: 'active' }))).toBe('running')
+  expect(statusOfRecord(row({ attempt_id: 'x', tool_call_id: 'c1', status: 'incomplete', job_status: 'pending' }))).toBe('running')
+  expect(statusOfRecord(row({ attempt_id: 'x', tool_call_id: 'c1', status: 'incomplete' }))).toBe('missing')
 })
 
 test('статус запуска: незавершённая попытка — не успех', () => {
@@ -357,15 +378,21 @@ test('runTools: неоднозначный результат trace не под�
   expect((tools.get('a1') as ToolStep[])[0].status).toBe('missing')
 })
 
-test('needsBody: догрузка при переходе incomplete→финал, без спама зависших', () => {
+test('needsBody: финализированный кэш не перекачивается, неполный — только при переходе в финал', () => {
   const recOk = row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', status: 'ok', job_status: 'done' })
   const incompleteFull = full({ attempt_id: 'a1#tc0', finished_at: undefined, status: 'incomplete' })
   const doneFull = full({ attempt_id: 'a1#tc0', status: 'ok' })
+  const runningFull = full({ attempt_id: 'a1#tc0', finished_at: undefined, status: 'running' })
   expect(needsBody(recOk, undefined)).toBe(true)
   expect(needsBody(recOk, incompleteFull)).toBe(true) // кэш неполный, запись финальная
   expect(needsBody(recOk, doneFull)).toBe(false) // финал не перекачивается
   const recIncomplete = row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', status: 'incomplete' })
   expect(needsBody(recIncomplete, incompleteFull)).toBe(false) // без изменения — не спамить
+  // Активная задача не перекачивает завершённые тела предыдущих попыток.
   const recActive = row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', status: 'ok', job_status: 'sending' })
-  expect(needsBody(recActive, doneFull)).toBe(true) // активная — обновляется
+  expect(needsBody(recActive, doneFull)).toBe(false)
+  // Неполный кэш обновляется при переходе записи в финал, но не постоянно.
+  expect(needsBody(recOk, runningFull)).toBe(true)
+  const recRunning = row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', status: 'running' })
+  expect(needsBody(recRunning, runningFull)).toBe(false)
 })
