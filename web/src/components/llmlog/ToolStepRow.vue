@@ -84,7 +84,7 @@ function toggle() {
 <style>
 .altl-tool { border-left: 1px solid var(--border); }
 .altl-tool-head {
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap;
   width: 100%; text-align: left;
   background: none; border: none; color: var(--text);
   padding: 7px 8px; cursor: pointer; font-size: 13px;
@@ -103,9 +103,9 @@ function toggle() {
 .altl-tool-preview {
   color: var(--text-dim); font-size: 12px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  min-width: 0; flex: 1 1 auto;
+  min-width: 0; flex: 1 1 160px;
 }
-.altl-tool-status { flex: none; font-size: 12px; color: var(--text-dim); }
+.altl-tool-status { flex: none; font-size: 12px; color: var(--text-dim); overflow-wrap: anywhere; }
 .altl-tool-time { flex: none; font-size: 12px; color: var(--text-dim); }
 .altl-tool-status.altl-st-ok { color: var(--ok); }
 .altl-tool-status.altl-st-err { color: var(--danger); }
@@ -114,21 +114,20 @@ function toggle() {
 .altl-dot-run { background: var(--accent); }
 .altl-dot-miss { background: var(--text-dim); opacity: 0.5; }
 .altl-dot-err { background: var(--danger); }
-.altl-tool-body { padding: 4px 8px 10px 24px; display: grid; gap: 10px; }
+.altl-tool-body { padding: 4px 8px 10px 24px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
+.altl-tool-body > * { min-width: 0; overflow-wrap: anywhere; }
 .altl-tool-error { color: var(--danger); font-size: 13px; }
 .altl-io {
   border: 1px solid var(--border); border-radius: var(--radius);
-  background: var(--bg); padding: 8px 10px;
+  background: var(--bg); padding: 8px 10px; min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
 }
-.altl-io-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+.altl-io-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
 .altl-io-title {
   font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
   color: var(--text-dim);
 }
-.altl-plain { margin: 0; white-space: pre-wrap; word-break: break-word; }
-.altl-dim { color: var(--text-dim); font-size: 13px; margin: 2px 0; }
+.altl-plain { margin: 0; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; min-width: 0; }
+.altl-dim { color: var(--text-dim); font-size: 13px; margin: 2px 0; overflow-wrap: anywhere; min-width: 0; }
 .altl-missing { font-style: italic; }
-@media (max-width: 720px) {
-  .altl-tool-preview { display: none; }
-}
 </style>

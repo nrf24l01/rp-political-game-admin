@@ -6,7 +6,7 @@ import {
   type FieldNode, type RequestView, type ResponseView,
 } from '../lib/llmlog'
 import {
-  buildTimeline, runTools, runTitle, needsBody, runJobStatusText,
+  buildTimeline, runTools, runTitle, needsBody,
   type TimelineRun, type TimelineStep, type ToolStep,
 } from '../lib/agentTimeline'
 import FieldList from '../components/llmlog/FieldList.vue'
@@ -405,7 +405,7 @@ function toolDot(t: ToolStep) {
           <span class="altl-run-title">{{ runTitle(run) }} · {{ runStatusText(run) }}</span>
           <span class="altl-run-sub">
             {{ new Date(run.startedAt).toLocaleString('ru') }}
-            <template v-if="run.steps.length > 1"> · {{ run.steps.length }} попытки</template>
+            <template v-if="run.steps.length > 1"> · Попыток: {{ run.steps.length }}</template>
           </span>
         </span>
         <span class="altl-run-cost">{{ fmtCost(runMeta(run).cost) }}</span>
@@ -424,7 +424,6 @@ function toolDot(t: ToolStep) {
             · {{ runMeta(currentRun).tin }}/{{ runMeta(currentRun).tout }} токенов
             · {{ fmtDur(runMeta(currentRun).dur) }}
             · {{ fmtCost(runMeta(currentRun).cost) }}
-            <template v-if="runJobStatusText(currentRun)"> · игрой: {{ runJobStatusText(currentRun) }}</template>
           </p>
         </div>
         <div class="altl-feed-actions">
@@ -490,20 +489,25 @@ function toolDot(t: ToolStep) {
                 <FieldList v-if="answerNodes(step).length" :nodes="answerNodes(step)" />
                 <p v-else class="altl-plain">{{ stepParsed(step)!.resp.content }}</p>
               </section>
-              <p v-else-if="step.row.status !== 'running'" class="dim altl-hint">Нет текстового ответа.</p>
+              <p v-else-if="!stepTools(step).length && step.row.status !== 'running'" class="dim altl-hint">Нет текстового ответа.</p>
 
-              <details v-if="stepParsed(step)?.req.system" class="altl-fold">
-                <summary>Системные инструкции{{ stepParsed(step)!.req.tools.length ? ' и ' + stepParsed(step)!.req.tools.length + ' инструментов' : '' }}</summary>
-                <pre class="altl-plain altl-fold-pre mono">{{ stepParsed(step)!.req.system }}</pre>
-                <ul v-if="stepParsed(step)!.req.tools.length" class="altl-fold-list">
-                  <li v-for="t in stepParsed(step)!.req.tools" :key="t.name">
-                    <span class="mono">{{ t.name }}</span>
-                    <span v-if="t.description" class="dim"> — {{ t.description }}</span>
-                  </li>
-                </ul>
+              <details class="altl-fold altl-tech">
+                <summary>Технические детали</summary>
+                <div class="altl-tech-body">
+                  <details v-if="stepParsed(step)?.req.system" class="altl-fold">
+                    <summary>Системные инструкции{{ stepParsed(step)!.req.tools.length ? ' и ' + stepParsed(step)!.req.tools.length + ' инструментов' : '' }}</summary>
+                    <pre class="altl-plain altl-fold-pre mono">{{ stepParsed(step)!.req.system }}</pre>
+                    <ul v-if="stepParsed(step)!.req.tools.length" class="altl-fold-list">
+                      <li v-for="t in stepParsed(step)!.req.tools" :key="t.name">
+                        <span class="mono">{{ t.name }}</span>
+                        <span v-if="t.description" class="dim"> — {{ t.description }}</span>
+                      </li>
+                    </ul>
+                  </details>
+                  <RawJson title="Полный JSON запроса (сырой)" :json="stepFull(step)!.request_body" />
+                  <RawJson title="Полный JSON ответа (сырой)" :json="stepFull(step)!.response_body" />
+                </div>
               </details>
-              <RawJson title="Полный JSON запроса (сырой)" :json="stepFull(step)!.request_body" />
-              <RawJson title="Полный JSON ответа (сырой)" :json="stepFull(step)!.response_body" />
             </template>
             <div v-else class="altl-loadfail">
               <p v-if="fullErrors[step.row.attempt_id]" class="altl-error">
@@ -528,7 +532,11 @@ function toolDot(t: ToolStep) {
 .altl-error { color: var(--danger); font-size: 13px; margin: 6px 0; }
 .altl-hint { font-size: 13px; margin: 4px 0; }
 .altl-layout { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 14px; align-items: start; margin-top: 14px; }
-.altl-runs { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.altl-runs {
+  display: flex; flex-direction: column; gap: 2px; min-width: 0;
+  position: sticky; top: 10px;
+  max-height: calc(100vh - 90px); overflow-y: auto; padding-right: 2px;
+}
 .altl-run {
   display: flex; align-items: center; gap: 10px;
   width: 100%; max-width: 100%; text-align: left;
@@ -564,6 +572,8 @@ function toolDot(t: ToolStep) {
 .altl-fold-body { padding: 4px 12px 10px; border-top: 1px solid var(--border); }
 .altl-fold-pre { margin: 0; padding: 10px 12px; border-top: 1px solid var(--border); white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto; }
 .altl-fold-list { margin: 8px 12px 10px; padding-left: 20px; font-size: 13px; }
+.altl-tech-body { padding: 6px 10px 10px; border-top: 1px solid var(--border); display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
+.altl-tech-body > * { min-width: 0; overflow-wrap: anywhere; }
 .altl-reasoning-text {
   margin: 0; padding: 10px 12px; border-top: 1px solid var(--border);
   white-space: pre-wrap; word-break: break-word;
@@ -582,12 +592,12 @@ function toolDot(t: ToolStep) {
 .altl-step-status { font-size: 12px; }
 .altl-step-status.altl-st-run { color: var(--accent); }
 .altl-step-status.altl-st-err { color: var(--danger); }
-.altl-tools { margin: 6px 0; display: grid; gap: 2px; }
+.altl-tools { margin: 6px 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
 .altl-answer {
   border: 1px solid var(--border); border-radius: var(--radius);
   background: var(--bg); padding: 8px 10px; margin: 8px 0;
 }
-.altl-plain { margin: 0; white-space: pre-wrap; word-break: break-word; }
+.altl-plain { margin: 0; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; min-width: 0; }
 .altl-loadfail { margin: 4px 0; }
 .altl-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
 .altl-dot-ok { background: var(--ok); }
@@ -596,13 +606,14 @@ function toolDot(t: ToolStep) {
 .altl-dot-err { background: var(--danger); }
 .altl-empty { margin: 0; }
 
-@media (max-width: 860px) {
-  .altl-layout { grid-template-columns: 1fr; }
-  .altl-runs { max-height: 30vh; overflow-y: auto; padding-right: 2px; }
+@media (max-width: 1024px) {
+  .altl-layout { grid-template-columns: minmax(0, 1fr); }
+  .altl-runs { position: static; max-height: 30vh; overflow-y: auto; padding-right: 2px; }
   .altl-run-cost { display: none; }
 }
 @media (max-width: 720px) {
   .altl-step { padding-left: 12px; }
   .altl-feed-actions { width: 100%; }
+  .altl-step-meta { overflow-wrap: anywhere; min-width: 0; }
 }
 </style>
