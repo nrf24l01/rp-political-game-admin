@@ -17,6 +17,7 @@ const error = ref('')
 const notice = ref('')
 const loading = ref(false)
 // msg_id filter: when set, only this message's latest revision is shown.
+// Negative ids are valid (imported posts), so only zero is rejected.
 const onlyMsg = ref<number | null>(null)
 const countries = ref<Country[]>([])
 
@@ -25,50 +26,73 @@ const busy = ref<number[]>([])
 const rowBusy = (e: EventRow) => busy.value.includes(e.msg_id)
 const anyBusy = computed(() => busy.value.length > 0)
 
+// Stale-response guard: only the latest request may touch the list.
+let loadSeq = 0
+// One-shot parse-status timer, rescheduled after each completed load.
 let pollTimer: number | undefined
+let disposed = false
+
 onMounted(async () => {
   try {
     countries.value = (await api.countries()).countries
   } catch { /* filter stays empty if the request fails */ }
-  // Deep link from the AI journal: /chronicle?msg_id=N
+  // Deep link from the AI journal: /chronicle?msg_id=N (N may be negative).
   const m = Number(route.query.msg_id)
-  if (Number.isFinite(m) && m > 0) onlyMsg.value = m
+  if (Number.isSafeInteger(m) && m !== 0) onlyMsg.value = m
   await load()
 })
-onBeforeUnmount(() => window.clearInterval(pollTimer))
+onBeforeUnmount(() => {
+  disposed = true
+  window.clearTimeout(pollTimer)
+})
 
-async function load(keepQuiet = false) {
-  if (!keepQuiet) loading.value = true
+async function load(silent = false) {
+  const seq = ++loadSeq
+  if (!silent) loading.value = true
   try {
     const out = await api.events({
       country: country.value, from: from.value, to: to.value,
-      limit: 500, ...(onlyMsg.value ? { msg_id: onlyMsg.value } : {}),
+      limit: 500, ...(onlyMsg.value !== null ? { msg_id: onlyMsg.value } : {}),
     })
+    if (seq !== loadSeq || disposed) return
     events.value = out.events.slice().reverse()
-    error.value = ''
+    if (!silent) error.value = ''
+    // The "разбор запущен" note is shown until the reparse actually finishes.
+    if (pendingParse && !events.value.some((e) => e.processing)) {
+      notice.value = ''
+      pendingParse = false
+    }
   } catch (e) {
-    error.value = e instanceof ApiError ? e.message : 'Не удалось загрузить хронику'
+    if (seq !== loadSeq || disposed) return
+    // A silent poll failure must not erase an action error already shown.
+    if (!silent || !error.value) {
+      error.value = e instanceof ApiError ? e.message : 'Не удалось загрузить хронику'
+    }
   } finally {
-    loading.value = false
+    if (seq === loadSeq && !disposed) loading.value = false
   }
   schedulePoll()
 }
 
-// While any row is parsing, refresh statuses periodically; stop when done.
+// One-shot status refresh while any row is parsing; no overlap with loads.
 function schedulePoll() {
-  window.clearInterval(pollTimer)
+  window.clearTimeout(pollTimer)
+  if (disposed) return
   if (events.value.some((e) => e.processing) || anyBusy.value) {
-    pollTimer = window.setInterval(() => { if (anyBusy.value) return; load(true) }, 3000)
+    pollTimer = window.setTimeout(() => { void load(true) }, 3000)
   }
 }
 
 function clearMsg() {
   onlyMsg.value = null
   router.replace({ query: {} })
-  load()
+  void load()
 }
 
 // --- reprocess ---
+
+// Set when a reparse was started; its notice stays until the parse finishes.
+let pendingParse = false
 
 // Available always, including after a successful or empty parse: the current
 // revision is re-extracted with the saved game day and war binding.
@@ -78,6 +102,7 @@ async function reprocess(e: EventRow) {
   error.value = ''; notice.value = ''
   try {
     await api.eventAction({ action: 'reprocess', msg_id: e.msg_id, rev: e.rev, version: e.version })
+    pendingParse = true
     notice.value = 'Разбор запущен. Статус обновится автоматически.'
     await load()
   } catch (err) {
@@ -102,6 +127,8 @@ function startEdit(e: EventRow) {
   editBody.value = e.body
   editError.value = ''
 }
+
+function closeEdit() { if (!saving.value) editRow.value = null }
 
 async function saveEdit() {
   const e = editRow.value
@@ -136,6 +163,8 @@ function startDelete(e: EventRow) {
   delError.value = ''
 }
 
+function closeDelete() { if (!deleting.value) delRow.value = null }
+
 async function confirmDelete() {
   const e = delRow.value
   if (!e || deleting.value) return
@@ -164,15 +193,15 @@ const statusText = (e: EventRow) =>
   <p class="page-sub">История событий по датам, с источниками и видимостью для стран.</p>
   <div class="card chron-card">
     <div class="filters">
-      <select v-model="country" @change="load">
+      <select v-model="country" @change="load()">
         <option value="">Все страны</option>
         <option v-for="c in countries" :key="c.code" :value="c.code">
           {{ c.title || c.code }}
         </option>
       </select>
-      <input type="date" v-model="from" @change="load" />
-      <input type="date" v-model="to" @change="load" />
-      <button class="btn small" :disabled="loading" @click="load">Обновить</button>
+      <input type="date" v-model="from" @change="load()" />
+      <input type="date" v-model="to" @change="load()" />
+      <button class="btn small" :disabled="loading" @click="load()">Обновить</button>
     </div>
 
     <div v-if="onlyMsg !== null" class="chron-msgfilter">
@@ -191,6 +220,7 @@ const statusText = (e: EventRow) =>
         <span class="mono chron-day">{{ e.day }}</span>
         <span class="chron-country">{{ e.country || '—' }}</span>
         <span class="dim chron-author">{{ e.sender_tag || e.author_id }}</span>
+        <span class="mono chron-msg">сообщение {{ e.msg_id }}</span>
         <span class="dim mono chron-posted">{{ new Date(e.posted_at).toLocaleDateString('ru') }}</span>
         <span class="badge" :class="statusBadge(e)">{{ statusText(e) }}</span>
       </div>
@@ -199,26 +229,26 @@ const statusText = (e: EventRow) =>
       <p class="chron-body">{{ e.body }}</p>
 
       <div class="row chron-actions">
-        <button class="btn small" :disabled="rowBusy(e) || anyBusy" @click="startEdit(e)">Редактировать</button>
+        <button class="btn small" :disabled="rowBusy(e) || anyBusy || e.processing" @click="startEdit(e)">Редактировать</button>
         <button class="btn small" :disabled="rowBusy(e) || anyBusy || e.processing" @click="reprocess(e)">
-          {{ e.processing || (rowBusy(e) && busy[busy.length - 1] === e.msg_id) ? 'Обработка…' : 'Обработать заново' }}
+          {{ rowBusy(e) ? 'Обработка…' : 'Обработать заново' }}
         </button>
-        <button class="btn small danger" :disabled="rowBusy(e) || anyBusy" @click="startDelete(e)">Удалить</button>
+        <button class="btn small danger" :disabled="rowBusy(e) || anyBusy || e.processing" @click="startDelete(e)">Удалить</button>
       </div>
     </div>
   </div>
 
   <!-- Edit dialog: text and game day of the current revision -->
-  <div v-if="editRow" class="chron-modal-bg" @click.self="editRow = null">
-    <div class="card chron-modal">
-      <h3>Редактировать событие</h3>
+  <div v-if="editRow" class="chron-modal-bg" @click.self="closeEdit" @keydown.esc="closeEdit">
+    <div class="card chron-modal" role="dialog" aria-labelledby="chron-edit-title" aria-modal="true">
+      <h3 id="chron-edit-title">Редактировать событие</h3>
       <p class="dim mono chron-modal-meta">
         сообщение {{ editRow.msg_id }} · редакция {{ editRow.rev }} · {{ editRow.country || '—' }}
       </p>
-      <label class="chron-label">Игровая дата</label>
-      <input type="date" v-model="editDay" />
-      <label class="chron-label">Текст</label>
-      <textarea v-model="editBody" rows="6"></textarea>
+      <label class="chron-label" for="chron-edit-day">Игровая дата</label>
+      <input id="chron-edit-day" type="date" v-model="editDay" />
+      <label class="chron-label" for="chron-edit-body">Текст</label>
+      <textarea id="chron-edit-body" v-model="editBody" rows="6"></textarea>
       <p class="chron-warn">
         Правка создаёт новую редакцию; сообщения в Telegram не изменяются и не публикуются.
       </p>
@@ -233,9 +263,9 @@ const statusText = (e: EventRow) =>
   </div>
 
   <!-- Delete confirmation -->
-  <div v-if="delRow" class="chron-modal-bg" @click.self="delRow = null">
-    <div class="card chron-modal">
-      <h3>Удалить событие?</h3>
+  <div v-if="delRow" class="chron-modal-bg" @click.self="closeDelete" @keydown.esc="closeDelete">
+    <div class="card chron-modal" role="dialog" aria-labelledby="chron-del-title" aria-modal="true">
+      <h3 id="chron-del-title">Удалить событие?</h3>
       <p class="mono chron-modal-meta">
         сообщение {{ delRow.msg_id }} · {{ delRow.day }} · {{ delRow.country || '—' }}
       </p>
@@ -280,6 +310,7 @@ const statusText = (e: EventRow) =>
 .chron-day { font-weight: 600; }
 .chron-country { font-weight: 600; }
 .chron-author { font-size: 13px; }
+.chron-msg { font-size: 12px; }
 .chron-posted { font-size: 12px; margin-left: auto; }
 .chron-body { margin: 0; white-space: pre-wrap; word-break: break-word; }
 .chron-actions { margin-top: 8px; }

@@ -45,7 +45,7 @@ export const api = {
     return out
   },
   overview: () => request<Overview>('GET', '/api/overview'),
-  events: (f: { countries?: string[]; country?: string; query?: string; from?: string; to?: string; limit?: number }) => {
+  events: (f: { countries?: string[]; country?: string; query?: string; from?: string; to?: string; limit?: number; msg_id?: number }) => {
     const q = new URLSearchParams()
     if (f.countries?.length) q.set('countries', f.countries.join(','))
     for (const [k, v] of Object.entries(f)) if (v && k !== 'countries') q.set(k, String(v))
