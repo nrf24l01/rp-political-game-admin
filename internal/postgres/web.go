@@ -208,7 +208,18 @@ func (r *Repo) WebEvents(ctx context.Context, tx pgx.Tx, countries []string, que
 			coalesce((select j.error_code from job j where j.kind='extract'
 				and j.dedup='E'||p.msg_id::text||'.'||p.rev::text
 				and j.generation=(select generation from game where id=1) and j.status='failed'
-				order by j.updated_at desc limit 1),'')
+				order by j.updated_at desc limit 1),''),
+			-- The parse result travels with the row under the same binding as
+			-- the knowledge page: the latest non-voided revision at the
+			-- current generation only, so a superseded row never shows up.
+			coalesce((select e.effects from effect_set e where e.game_id=p.game_id
+				and e.msg_id=p.msg_id and e.rev=p.rev
+				and e.generation=(select generation from game where id=1)
+				order by e.generation desc limit 1),'[]'::jsonb),
+			coalesce((select e.unresolved from effect_set e where e.game_id=p.game_id
+				and e.msg_id=p.msg_id and e.rev=p.rev
+				and e.generation=(select generation from game where id=1)
+				order by e.generation desc limit 1),'[]'::jsonb)
 		from pub_revision p
 		-- Only the newest revision of each message is listed: a voided newest
 		-- revision (an archived war post) hides all older revisions too.
@@ -230,7 +241,7 @@ func (r *Repo) WebEvents(ctx context.Context, tx pgx.Tx, countries []string, que
 	out := []WebEventRow{}
 	for rows.Next() {
 		var e WebEventRow
-		if err := rows.Scan(&e.MsgID, &e.Rev, &e.Day, &e.PostedAt, &e.Country, &e.Origin, &e.Body, &e.AuthorID, &e.SenderTag, &e.Affected, &e.ExtractFailed, &e.Version, &e.Processing, &e.ExtractError); err != nil {
+		if err := rows.Scan(&e.MsgID, &e.Rev, &e.Day, &e.PostedAt, &e.Country, &e.Origin, &e.Body, &e.AuthorID, &e.SenderTag, &e.Affected, &e.ExtractFailed, &e.Version, &e.Processing, &e.ExtractError, &e.Effects, &e.Unresolved); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -272,6 +283,11 @@ type WebEventRow struct {
 	Version      int64
 	Processing   bool
 	ExtractError string
+	// The parse result of the latest revision at the current generation,
+	// bound exactly like the knowledge page. Effects are the accepted
+	// extractions, Unresolved the quotes the model refused to decide.
+	Effects    []byte
+	Unresolved []byte
 }
 
 func nullableDay(t time.Time) any {

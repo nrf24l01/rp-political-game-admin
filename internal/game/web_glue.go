@@ -54,7 +54,33 @@ func toWebEvents(rows []postgres.WebEventRow) []web.EventRow {
 			Country: r.Country, Origin: r.Origin, Body: r.Body, AuthorID: r.AuthorID,
 			SenderTag: r.SenderTag, Affected: r.Affected, ExtractFailed: r.ExtractFailed,
 			Version: r.Version, Processing: r.Processing, ExtractError: extractErrorHint(r.ExtractError),
+			Effects: decodeEffects(r.Effects), Unresolved: decodeUnresolved(r.Unresolved),
 		})
+	}
+	return out
+}
+
+// decodeEffects unpacks the stored effect_set JSON; a malformed row degrades
+// to an empty list, never to a panel error.
+func decodeEffects(raw []byte) []web.Effect {
+	var out []web.Effect
+	if len(raw) > 0 && json.Unmarshal(raw, &out) != nil {
+		return []web.Effect{}
+	}
+	if out == nil {
+		return []web.Effect{}
+	}
+	return out
+}
+
+// decodeUnresolved unpacks the stored unresolved quotes the same way.
+func decodeUnresolved(raw []byte) []string {
+	var out []string
+	if len(raw) > 0 && json.Unmarshal(raw, &out) != nil {
+		return []string{}
+	}
+	if out == nil {
+		return []string{}
 	}
 	return out
 }

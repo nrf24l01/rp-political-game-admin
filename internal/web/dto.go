@@ -27,6 +27,18 @@ type EventRow struct {
 	Processing bool `json:"processing"`
 	// ExtractError is the stored provider error of the failed extract.
 	ExtractError string `json:"extract_error,omitempty"`
+	// Effects is the parse result: one accepted extraction per entry,
+	// Unresolved lists the quotes the model refused to decide.
+	Effects    []Effect `json:"effects"`
+	Unresolved []string `json:"unresolved"`
+}
+
+// Effect is one accepted extraction of the event's parse.
+type Effect struct {
+	Subject string `json:"subject"`
+	Key     string `json:"key"`
+	Op      string `json:"op"`
+	Value   string `json:"value"`
 }
 
 // EventActionRequest is one chronicle action from the panel: edit (a new
