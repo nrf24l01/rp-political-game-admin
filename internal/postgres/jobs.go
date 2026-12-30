@@ -51,6 +51,24 @@ func (r *Repo) RequeueFailedExtract(ctx context.Context, tx pgx.Tx, jobID string
 	return err
 }
 
+// RequeueFailedExtractSilent requeues one failed extract like
+// RequeueFailedExtract and additionally clears meta.Notify: a web reprocess
+// never arms a Telegram reaction. Everything else — the wire payload, the
+// stored position, the meta refs of the cached tail — is preserved.
+func (r *Repo) RequeueFailedExtractSilent(ctx context.Context, tx pgx.Tx, jobID string) error {
+	tag, err := tx.Exec(ctx, `update job set status='pending',current_attempt=null,failures=0,error_code=null,updated_at=now(),
+		meta=jsonb_set(meta,'{Notify}','false'::jsonb)
+		where id=$1 and kind='extract' and status='failed'`, jobID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	_, err = tx.Exec(ctx, `update bus_outbox set event_id=gen_random_uuid(),published_at=null,retry_at=now(),attempts=0,created_at=now() where job_id=$1`, jobID)
+	return err
+}
+
 func (r *Repo) EnqueueOutbox(ctx context.Context, tx pgx.Tx, eventID, jobID, subject string) error {
 	_, err := tx.Exec(ctx, `insert into bus_outbox(event_id,job_id,subject) values($1,$2,$3)`, eventID, jobID, subject)
 	return err

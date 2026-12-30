@@ -174,8 +174,18 @@ func (s *Service) AppendPost(ctx context.Context, tx pgx.Tx, p Post) error {
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	if rev > 0 && !p.Void && (void || p.Origin == "import" || old == p.Body || p.Edited.IsZero() || edited != nil && (p.Edited.Before(*edited) || p.Edited.Equal(*edited) && p.Update <= lastUpdate)) {
-		return nil
+	if rev > 0 && !p.Void {
+		if p.Silent {
+			// A silent web correction creates a revision on any real change
+			// of the body or the day, whatever the edited timestamps say: a
+			// date-only fix must not answer with a false success.
+			if old == p.Body && (inDay == "" || inDay == p.Day) {
+				return nil
+			}
+		} else if void || p.Origin == "import" || old == p.Body || p.Edited.IsZero() ||
+			edited != nil && (p.Edited.Before(*edited) || p.Edited.Equal(*edited) && p.Update <= lastUpdate) {
+			return nil
+		}
 	}
 	if p.Void && (rev == 0 || void) {
 		return nil
@@ -235,8 +245,9 @@ func (s *Service) AppendPost(ctx context.Context, tx pgx.Tx, p Post) error {
 	// possible on a message that does not exist in the chat. A silent web
 	// correction never arms a reaction either.
 	notify := p.ID > 0 && p.Origin != "import" && !p.Void && !p.Silent
-	if p.Dated {
-		// Late insertion or edit of a dated post never re-asks the model for
+	if p.Dated || p.Silent {
+		// Late insertion, edit or void of a dated post — and every silent
+		// web correction, whatever the post is — never re-asks the model for
 		// accepted revisions: cached extractions are replayed, only missing
 		// parses are queued.
 		if outOfOrder || rev > 0 || p.Void {
@@ -629,10 +640,11 @@ func (s *Service) Apply(ctx context.Context, tx pgx.Tx, r *jobs.Run, v *pb.Publi
 			affected[c] = "effect"
 		}
 	}
-	if len(affected) > 0 {
-		if err := s.Repo.SetPostCountries(ctx, tx, m.Msg, m.Rev, affected); err != nil {
-			return nil, err
-		}
+	// The binding is recomputed on every application: with an empty parse
+	// the stale effect and author rows are cleared, while the manual host
+	// rows survive (SetPostCountries keeps source='host').
+	if err := s.Repo.SetPostCountries(ctx, tx, m.Msg, m.Rev, affected); err != nil {
+		return nil, err
 	}
 	partial := len(x.Unresolved) > 0
 	if partial {
