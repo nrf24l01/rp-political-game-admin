@@ -465,13 +465,14 @@ func parseIDList(s string) []int64 {
 
 // LLMCallFilter is the journal list query.
 type LLMCallFilter struct {
-	From   string `json:"from"`
-	To     string `json:"to"`
-	Stage  string `json:"stage"`
-	Task   string `json:"task"`
-	Status string `json:"status"`
-	Limit  int    `json:"limit"`
-	Offset int    `json:"offset"`
+	From    string `json:"from"`
+	To      string `json:"to"`
+	Stage   string `json:"stage"`
+	Task    string `json:"task"`
+	Status  string `json:"status"`
+	TraceID string `json:"trace_id"`
+	Limit   int    `json:"limit"`
+	Offset  int    `json:"offset"`
 }
 
 // UnknownTagRequest asks the model to recognize a country behind a tag that
@@ -698,7 +699,8 @@ func (s *Server) llmCalls(w http.ResponseWriter, r *http.Request) {
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	out, err := s.opt.Provider.LLMCalls(r.Context(), LLMCallFilter{
 		From: q.Get("from"), To: q.Get("to"), Stage: q.Get("stage"),
-		Task: q.Get("task"), Status: q.Get("status"), Limit: limit, Offset: offset,
+		Task: q.Get("task"), Status: q.Get("status"), TraceID: q.Get("trace_id"),
+		Limit: limit, Offset: offset,
 	})
 	if err != nil {
 		s.fail(w, http.StatusBadRequest, safeMessage(err))

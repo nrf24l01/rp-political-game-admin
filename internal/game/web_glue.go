@@ -53,10 +53,28 @@ func toWebEvents(rows []postgres.WebEventRow) []web.EventRow {
 			MsgID: r.MsgID, Rev: r.Rev, Day: r.Day, PostedAt: r.PostedAt,
 			Country: r.Country, Origin: r.Origin, Body: r.Body, AuthorID: r.AuthorID,
 			SenderTag: r.SenderTag, Affected: r.Affected, ExtractFailed: r.ExtractFailed,
-			Version: r.Version, Processing: r.Processing, ExtractError: r.ExtractError,
+			Version: r.Version, Processing: r.Processing, ExtractError: extractErrorHint(r.ExtractError),
 		})
 	}
 	return out
+}
+
+// extractErrorHint turns the stored provider error code into a short Russian
+// hint: what happened and what the host should do next. The raw code never
+// reaches the panel.
+func extractErrorHint(code string) string {
+	switch code {
+	case "":
+		return ""
+	case "invalid":
+		return "разбор не принят: проверьте текст события и нажмите «Обработать заново»"
+	case "provider":
+		return "модель недоступна: повторите обработку позже"
+	case "stale":
+		return "разбор устарел: нажмите «Обработать заново»"
+	default:
+		return "разбор не удался: нажмите «Обработать заново»"
+	}
 }
 
 func (g *Game) Overview(ctx context.Context) (any, error) {
@@ -144,6 +162,18 @@ func (g *Game) AddEvent(ctx context.Context, req web.AddEventRequest) (any, erro
 		body += "\n\nИсточник: " + req.Source
 	}
 	host := g.webHost(ctx)
+	// An explicit day makes the event dated: it owns its calendar day, so a
+	// late manual entry lands where the host placed it, replaying the
+	// chronicle from cached parses. An empty day keeps the compatibility
+	// path: the event is queued at the current game day.
+	day := strings.TrimSpace(req.Day)
+	dated := false
+	if day != "" {
+		if _, err := time.Parse("2006-01-02", day); err != nil {
+			return nil, errUser("неверная дата: нужен формат ГГГГ-ММ-ДД")
+		}
+		dated = true
+	}
 	// A host event may affect several countries at once; the single-country
 	// form merges in for compatibility.
 	codes := make([]string, 0, len(req.Countries)+1)
@@ -163,6 +193,7 @@ func (g *Game) AddEvent(ctx context.Context, req web.AddEventRequest) (any, erro
 		}
 		if err := g.appendPost(ctx, tx, Post{
 			ID: id, User: host, Body: body, Origin: "admin", Sent: g.Now(),
+			Day: day, Dated: dated, Silent: true,
 		}); err != nil {
 			return err
 		}
@@ -259,23 +290,40 @@ func (g *Game) EventAction(ctx context.Context, req web.EventActionRequest) (any
 		if last.Voided {
 			return errUser("событие уже удалено")
 		}
+		c, err := g.repo.Counters(ctx, tx)
+		if err != nil {
+			return err
+		}
+		// The failed extract of the selected revision can be requeued while
+		// the queue is blocked; every other action waits for it.
+		failedJob := ""
+		if req.Action == "reprocess" {
+			failedJob, err = g.repo.FailedExtractJob(ctx, tx, req.MsgID, last.Rev)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+		if c.Ready != c.Head && failedJob == "" {
+			return errUser("дождитесь завершения текущей очереди разбора")
+		}
 		switch req.Action {
 		case "edit":
 			body := strings.TrimSpace(req.Body)
 			if body == "" {
 				return errUser("текст события пуст")
 			}
-			day := last.Day
-			if strings.TrimSpace(req.Day) != "" {
-				if _, err := time.Parse("2006-01-02", req.Day); err != nil {
+			// The client always sends the day for imported and web posts; an
+			// explicit change of it turns the revision into a dated one.
+			day := strings.TrimSpace(req.Day)
+			if day != "" {
+				if _, err := time.Parse("2006-01-02", day); err != nil {
 					return errUser("неверная дата: нужен формат ГГГГ-ММ-ДД")
 				}
-				if !last.Dated {
-					return errUser("у события нет распознанной даты: дату менять нельзя")
-				}
-				day = req.Day
+			} else {
+				day = last.Day
 			}
-			if body == last.Body && day == last.Day {
+			dayChanged := day != last.Day
+			if body == last.Body && !dayChanged {
 				return errUser("изменений нет: текст и дата совпадают с текущей редакцией")
 			}
 			// The next revision keeps the original author, tag and country
@@ -283,7 +331,7 @@ func (g *Game) EventAction(ctx context.Context, req web.EventActionRequest) (any
 			if err := g.appendPost(ctx, tx, Post{
 				ID: req.MsgID, User: last.AuthorID, Body: body, Origin: "admin",
 				Sent: last.Sent, Edited: g.Now(), Country: last.Country,
-				SenderTag: last.SenderTag, Dated: last.Dated, Day: day, Silent: true,
+				SenderTag: last.SenderTag, Dated: last.Dated || dayChanged, Day: day, Silent: true,
 			}); err != nil {
 				return err
 			}
@@ -302,24 +350,24 @@ func (g *Game) EventAction(ctx context.Context, req web.EventActionRequest) (any
 				return err
 			}
 		case "reprocess":
-			// No unfinished extract of the live generation may be in flight:
-			// the replay basis must be complete before the generation moves.
-			c, err := g.repo.Counters(ctx, tx)
-			if err != nil {
-				return err
-			}
-			if c.Ready != c.Head {
-				return errUser("дождитесь завершения текущей очереди разбора")
-			}
-			// The head moves one step so the new snapshot is published under
-			// a fresh sequence number; the previous one stays readable until
-			// the job succeeds.
-			head, _, err := g.repo.AdvanceHead(ctx, tx)
-			if err != nil {
-				return err
-			}
-			if err := g.chronicle.ReExtract(ctx, tx, head, req.MsgID, last.Rev); err != nil {
-				return err
+			if failedJob != "" {
+				// The failed parse goes back to the queue in its stored
+				// position; the same job, the cached tail refs kept, the
+				// reaction flag cleared: a web action never reacts.
+				if err := g.repo.RequeueFailedExtractSilent(ctx, tx, failedJob); err != nil {
+					return err
+				}
+			} else {
+				// No unfinished extract of the live generation may be in
+				// flight: the replay basis must be complete before the
+				// generation moves.
+				head, _, err := g.repo.AdvanceHead(ctx, tx)
+				if err != nil {
+					return err
+				}
+				if err := g.chronicle.ReExtract(ctx, tx, head, req.MsgID, last.Rev); err != nil {
+					return err
+				}
 			}
 		}
 		// Заявки открытой войны следуют за событием: новая ревизия вводной
@@ -1068,7 +1116,8 @@ func (g *Game) ServeLLMLog(ctx context.Context) {
 				rec.Model, rec.Stage, rec.Task, rec.Status, rec.HTTPStatus,
 				llmlog.Redact(rec.RequestBody), llmlog.Redact(rec.ResponseBody), rec.Error,
 				rec.TokensIn, rec.TokensOut, rec.CostUSD, rec.DurationMS,
-				rec.RequestParts, rec.ResponseParts)
+				rec.RequestParts, rec.ResponseParts,
+				rec.TraceID, rec.ToolCallID, rec.ToolName, rec.ParentAttemptID)
 		})
 		if err != nil {
 			// Diagnose without echoing bodies.
@@ -1121,7 +1170,7 @@ func (g *Game) LLMCalls(ctx context.Context, f web.LLMCallFilter) (any, error) {
 	}
 	var rows []postgres.LLMCallRow
 	err = g.transaction(ctx, func(tx pgx.Tx) (e error) {
-		rows, e = g.repo.ListLLMCalls(ctx, tx, from, to, f.Stage, f.Task, f.Status, f.Limit, f.Offset)
+		rows, e = g.repo.ListLLMCalls(ctx, tx, from, to, f.Stage, f.Task, f.Status, f.TraceID, f.Limit, f.Offset)
 		return e
 	})
 	if err != nil {

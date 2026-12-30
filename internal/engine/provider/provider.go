@@ -65,11 +65,7 @@ func NewConfigured(base, key, name string, timeout time.Duration, effortName str
 	}
 	var rec *llmlog.Recorder
 	if len(journal) > 0 && journal[0] != nil {
-		rec = &llmlog.Recorder{Model: name, Sink: journal[0]}
-		// The literal key value is a secret even without a JSON label.
-		if key != "" {
-			rec.Secrets = []string{key}
-		}
+		rec = llmlog.NewRecorder(name, key, journal[0])
 	}
 	c := &client{inputCost: inputPer1M, outputCost: outputPer1M, recorder: rec, timeout: timeout, config: openai.ChatModelConfig{
 		APIKey: key, BaseURL: strings.TrimRight(base, "/"), Model: name, ReasoningEffort: effort,
@@ -93,6 +89,16 @@ func Healthy(m runtime.ChatModel) bool {
 		return h.Healthy()
 	}
 	return true
+}
+
+// JournalOf returns the journal recorder embedded in the model, or nil for
+// models (and test doubles) without one. The engine passes it to the
+// workflow so tool-call records share the same sink, model and secrets.
+func JournalOf(m runtime.ChatModel) *llmlog.Recorder {
+	if c, ok := m.(*client); ok {
+		return c.recorder
+	}
+	return nil
 }
 
 func (c *client) Healthy() bool { return c.healthy.Load() }
@@ -159,6 +165,9 @@ func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	attempt := ""
 	if t.recorder != nil {
 		attempt = t.recorder.Begin(req.Context(), recStage, reqBody)
+		// The stage loop links its tool-call records to exactly this HTTP
+		// attempt through the holder installed in the call context.
+		llmlog.NoteParent(req.Context(), attempt)
 	}
 	resp, err := http.DefaultTransport.RoundTrip(req)
 	finish := func(status string, httpStatus int, body, errMsg string) {

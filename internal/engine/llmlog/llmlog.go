@@ -31,6 +31,13 @@ type Record struct {
 	TokensOut    int        `json:"tokens_out,omitempty"`
 	CostUSD      *float64   `json:"cost_usd,omitempty"`
 	DurationMS   int        `json:"duration_ms"`
+	// Agent-timeline linkage. TraceID groups one task (the job id from the
+	// scope, or a fresh UUID when a run carries no scope). ParentAttemptID
+	// pins a tool call to the HTTP attempt whose response contained it.
+	TraceID         string `json:"trace_id,omitempty"`
+	ToolCallID      string `json:"tool_call_id,omitempty"`
+	ToolName        string `json:"tool_name,omitempty"`
+	ParentAttemptID string `json:"parent_attempt_id,omitempty"`
 	// Expected part counts for oversized bodies, carried by the metadata
 	// head. Zero means the body travels whole inside the record (or the
 	// body is empty); the consumer stores both counts so a lost part is
