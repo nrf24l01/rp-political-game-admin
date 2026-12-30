@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	client "github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
 	"github.com/nrf24l01/rp-political-game-admin/internal/postgres"
+	client "github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
 	"github.com/nrf24l01/rp-political-game-admin/internal/testkit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/web"
 )
