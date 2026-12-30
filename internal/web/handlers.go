@@ -204,6 +204,21 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, out)
 }
 
+// warDetail serves the read-only detail of one conflict topic.
+func (s *Server) warDetail(w http.ResponseWriter, r *http.Request) {
+	thread, err := strconv.ParseInt(r.PathValue("thread"), 10, 64)
+	if err != nil || thread == 0 {
+		s.fail(w, http.StatusBadRequest, "неверный топик")
+		return
+	}
+	out, err := s.opt.Provider.War(r.Context(), thread)
+	if err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
 // parseStatus serves post parse statuses for the overview.
 func (s *Server) parseStatus(w http.ResponseWriter, r *http.Request) {
 	out, err := s.opt.Provider.ParseStatus(r.Context())

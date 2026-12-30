@@ -1494,3 +1494,71 @@ func suffixReason(reason string) string {
 	}
 	return ": " + reason
 }
+
+// toWars maps the repo rows to the panel DTO; the status text and the
+// calculation state stay server-resolved so the frontend stays dumb.
+func toWars(rows []postgres.WarListRow) []web.WarRow {
+	out := make([]web.WarRow, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, web.WarRow{
+			Thread: r.Thread, Title: r.Title, No: r.No, Round: r.Round,
+			PartyA: r.PartyA, PartyB: r.PartyB, Status: r.Status,
+			CalcDay: r.CalcDay, CalcStatus: r.CalcStatus, Result: r.ResultBody,
+		})
+	}
+	return out
+}
+
+func toWarDetail(d *postgres.WarDetail) web.WarDetail {
+	return web.WarDetail{
+		Thread: d.Thread, Title: d.Title, No: d.No, Round: d.Round,
+		PartyA: d.PartyA, PartyB: d.PartyB, Status: d.Status,
+		GameDay: d.GameDay, CalcDay: d.CalcDay, CalcStatus: d.CalcStatus,
+		Inputs: toWarInputs(d.Inputs), Frozen: toWarInputs(d.Frozen),
+		Calc: d.Calc, RawCalc: d.RawCalc, Result: d.ResultBody,
+	}
+}
+
+func toWarInputs(rows []postgres.WarInput) []web.WarInput {
+	out := make([]web.WarInput, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, web.WarInput{Side: r.Side, Body: r.Body, Day: r.Day,
+			Msg: r.Msg, Rev: r.Rev, Part: r.Part})
+	}
+	return out
+}
+
+// Wars lists every conflict for the read-only wars screen.
+func (g *Game) Wars(ctx context.Context) (any, error) {
+	var out []web.WarRow
+	err := g.transaction(ctx, func(tx pgx.Tx) (e error) {
+		rows, e := g.repo.WarsList(ctx, tx)
+		if e != nil {
+			return e
+		}
+		out = toWars(rows)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"wars": out}, nil
+}
+
+// War returns the read-only detail of one conflict topic.
+func (g *Game) War(ctx context.Context, thread int64) (any, error) {
+	var out *web.WarDetail
+	err := g.transaction(ctx, func(tx pgx.Tx) (e error) {
+		d, e := g.repo.WarDetail(ctx, tx, thread)
+		if e != nil {
+			return e
+		}
+		w := toWarDetail(d)
+		out = &w
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}

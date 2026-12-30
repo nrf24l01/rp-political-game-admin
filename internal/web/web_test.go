@@ -31,6 +31,12 @@ type stubProvider struct {
 func (p *stubProvider) Overview(context.Context) (any, error) {
 	return map[string]string{"day": "1936-03-01"}, nil
 }
+func (p *stubProvider) Wars(context.Context) (any, error) {
+	return map[string]any{"wars": []any{}}, nil
+}
+func (p *stubProvider) War(context.Context, int64) (any, error) {
+	return map[string]any{}, nil
+}
 func (p *stubProvider) Events(context.Context, EventFilter) (any, error) {
 	return map[string]any{"events": []any{}}, nil
 }

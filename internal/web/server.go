@@ -23,6 +23,8 @@ var dist embed.FS
 // internal/game implements it; tests stub it.
 type Provider interface {
 	Overview(ctx context.Context) (any, error)
+	Wars(ctx context.Context) (any, error)
+	War(ctx context.Context, thread int64) (any, error)
 	Events(ctx context.Context, f EventFilter) (any, error)
 	AddEvent(ctx context.Context, req AddEventRequest) (any, error)
 	RetryExtract(ctx context.Context, req RetryExtractRequest) (any, error)
@@ -111,6 +113,8 @@ func New(opt Options) *Server {
 	// Protected API: session + CSRF on every mutating call.
 	auth := s.requireAuth
 	mux.HandleFunc("GET /api/overview", auth(s.data(s.opt.Provider.Overview)))
+	mux.HandleFunc("GET /api/wars", auth(s.data(s.opt.Provider.Wars)))
+	mux.HandleFunc("GET /api/wars/{thread}", auth(s.warDetail))
 	mux.HandleFunc("GET /api/parse-status", auth(s.parseStatus))
 	mux.HandleFunc("GET /api/events", auth(s.events))
 	mux.HandleFunc("POST /api/events", auth(s.mutate(s.opt.Provider.AddEvent)))

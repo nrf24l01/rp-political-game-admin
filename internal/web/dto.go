@@ -69,6 +69,51 @@ type KnowledgeReextractRequest struct {
 	Country string `json:"country"`
 }
 
+// WarRow is one conflict of the read-only wars screen: the newest round with
+// its parties, the state of the last calculation and the final result of a
+// closed war.
+type WarRow struct {
+	Thread     int64  `json:"thread"`
+	Title      string `json:"title"`
+	No         int64  `json:"no"`
+	Round      int64  `json:"round"`
+	PartyA     string `json:"party_a"`
+	PartyB     string `json:"party_b"`
+	Status     string `json:"status"`
+	CalcDay    string `json:"calc_day,omitempty"`
+	CalcStatus string `json:"calc_status,omitempty"`
+	Result     string `json:"result,omitempty"`
+}
+
+// WarInput is one заявка shown in the war detail.
+type WarInput struct {
+	Side string `json:"side"`
+	Body string `json:"body"`
+	Day  string `json:"day"`
+	Msg  int64  `json:"msg"`
+	Rev  int64  `json:"rev"`
+	Part int    `json:"part"`
+}
+
+// WarDetail is the expanded view of one conflict.
+type WarDetail struct {
+	Thread     int64          `json:"thread"`
+	Title      string         `json:"title"`
+	No         int64          `json:"no"`
+	Round      int64          `json:"round"`
+	PartyA     string         `json:"party_a"`
+	PartyB     string         `json:"party_b"`
+	Status     string         `json:"status"`
+	GameDay    string         `json:"game_day"`
+	CalcDay    string         `json:"calc_day,omitempty"`
+	CalcStatus string         `json:"calc_status,omitempty"`
+	Inputs     []WarInput     `json:"inputs"`
+	Frozen     []WarInput     `json:"frozen"`
+	Calc       map[string]any `json:"calc,omitempty"`
+	RawCalc    string         `json:"raw_calc,omitempty"`
+	Result     string         `json:"result,omitempty"`
+}
+
 // Player is one author seen in public posts, with the historical tag known at
 // their latest message and the current binding state.
 type Player struct {
