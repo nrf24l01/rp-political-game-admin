@@ -180,17 +180,34 @@ if live:
 	check("excluded samples stay anonymized",
 		  all("Участник" in s or len(s) >= 40 for s in exp.get("excluded_samples", [])))
 
-# 6. Model interaction journal in the database: every attempt carries full
-# request and response bodies, an extract and a battle stage, and a terminal
-# outcome — not only the first five rows.
-db_llm = rows("db_llm.json")  # attempt_id, stage, status, http_status, finished, tokens, req/resp bodies
+# 6. Model interaction journal in the database: every model HTTP attempt
+# carries full request and response bodies, an extract and a battle stage, and
+# a terminal outcome — not only the first five rows. Tool rows are separate
+# journal entries (arguments/output, no tokens/HTTP status, parent attempt and
+# trace): they stay in the journal privacy and API checks but never count as
+# provider HTTP calls.
+db_llm = rows("db_llm.json")  # attempt_id, stage, status, http_status, finished, tokens, tool fields, req/resp bodies
+model_rows = [r for r in db_llm if not r.get("tool_call_id")]
+tool_rows = [r for r in db_llm if r.get("tool_call_id")]
 check("llm journal non-empty", len(db_llm) > 0, "rows=%d" % len(db_llm))
 check("every journal row has request and response",
-	  all(r["req_len"] > 0 and r["resp_len"] > 0 for r in db_llm))
+	  all(r["req_len"] > 0 and r["resp_len"] > 0 for r in model_rows))
 check("journal lengths match the stored bodies",
 	  all(r["req_len"] == len(r["request_body"]) and r["resp_len"] == len(r["response_body"])
 		  for r in db_llm))
-stages_db = sorted({r["stage"] for r in db_llm})
+check("tool rows carry call metadata", all(
+	r.get("tool_name") and r.get("parent_attempt_id") and r.get("trace_id")
+	for r in tool_rows))
+model_by_id = {r["attempt_id"]: r for r in model_rows}
+check("every tool has a parent attempt with the same trace", all(
+	r.get("parent_attempt_id") in model_by_id
+	and bool(r.get("trace_id"))
+	and model_by_id[r["parent_attempt_id"]].get("trace_id") == r.get("trace_id")
+	for r in tool_rows))
+check("tool rows carry no http status or tokens", all(
+	not r.get("http_status") and not r.get("tokens_in") and not r.get("tokens_out")
+	for r in tool_rows))
+stages_db = sorted({r["stage"] for r in model_rows})
 check("journal covers the battle stage", "battle" in stages_db, str(stages_db))
 # Extract attempts are enqueued per accepted event post; with no event texts
 # there must be none (live keeps only the orders).
@@ -198,21 +215,21 @@ if exp["events"]:
 	check("journal covers extract when events exist", "extract" in stages_db, str(stages_db))
 else:
 	check("no extract attempts without event texts", not any(
-		r["stage"] == "extract" for r in db_llm), str(stages_db))
-check("every attempt finished", all(r["finished"] for r in db_llm))
+		r["stage"] == "extract" for r in model_rows), str(stages_db))
+check("every attempt finished", all(r["finished"] for r in model_rows))
 check("every attempt status terminal",
-	  all(r["status"] in ("ok", "error", "timeout", "incomplete") for r in db_llm),
-	  str(sorted({r["status"] for r in db_llm})))
+	  all(r["status"] in ("ok", "error", "timeout", "incomplete") for r in model_rows),
+	  str(sorted({r["status"] for r in model_rows})))
 check("battle text passed to every battle attempt",
 	  all(any(any(t[:50] if len(t) > 50 else t in c for c in request_texts(r["request_body"]))
 			  for t in (e["text"] for e in exp["battle"]))
-		  for r in db_llm if r["stage"] == "battle"))
+		  for r in model_rows if r["stage"] == "battle"))
 check("event text passed to every extract attempt",
 	  all(any(any(t[:50] if len(t) > 50 else t in c for c in request_texts(r["request_body"]))
 			  for t in (e["text"] for e in exp["events"]))
-		  for r in db_llm if r["stage"] == "extract"))
+		  for r in model_rows if r["stage"] == "extract"))
 check("excluded branch texts never reach the model", not any(
-	s in c for r in db_llm for c in request_texts(r["request_body"])
+	s in c for r in db_llm for c in request_texts(r["request_body"]) + request_texts(r["response_body"])
 	for s in exp.get("excluded_samples", [])
 	# A repeated order may sit in an excluded tree while its first author is
 	# selected: the sample is then a substring of a selected text and proves
@@ -223,14 +240,14 @@ if live:
 		"replay-mock" in c for r in db_llm for c in request_texts(r["request_body"] + r["response_body"])))
 if live:
 	check("real model answered every attempt",
-		  all(r["status"] == "ok" and r["http_status"] == 200 for r in db_llm),
-		  str(sorted({r["status"] for r in db_llm})))
+		  all(r["status"] == "ok" and r["http_status"] == 200 for r in model_rows),
+		  str(sorted({r["status"] for r in model_rows})))
 	check("token accounting present",
-		  all(r["tokens_in"] > 0 and r["tokens_out"] > 0 for r in db_llm))
+		  all(r["tokens_in"] > 0 and r["tokens_out"] > 0 for r in model_rows))
 else:
 	mock_llm = load("mock_llm.json")["llm"]
-	check("llm journal matches provider calls", len(db_llm) == len(mock_llm),
-		  "db=%d mock=%d" % (len(db_llm), len(mock_llm)))
+	check("llm journal matches provider calls", len(model_rows) == len(mock_llm),
+		  "model=%d mock=%d" % (len(model_rows), len(mock_llm)))
 	stages_mock = sorted({c["stage"] for c in mock_llm})
 	check("journal stages match provider", stages_db == stages_mock, "%s vs %s" % (stages_db, stages_mock))
 

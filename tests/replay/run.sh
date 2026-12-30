@@ -179,7 +179,7 @@ diag() {
 		from job group by 1, 2, 3")" >&2
 	echo "llm: $(pg "select stage, status, sum(coalesce(tokens_in,0)),
 		sum(coalesce(tokens_out,0)), count(*) filter (where finished_at is not null),
-		count(*) from llm_call group by 1, 2")" >&2
+		count(*) from llm_call where coalesce(tool_call_id::text,'')='' group by 1, 2")" >&2
 	echo "delivery: $(pg "select mode, status, count(*) from delivery group by 1, 2")" >&2
 }
 
@@ -308,6 +308,10 @@ pg "select coalesce(json_agg(row_to_json(t)),'[]'::json) from (
 	select attempt_id, stage, status, coalesce(http_status,0) as http_status,
 		coalesce(tokens_in,0) as tokens_in, coalesce(tokens_out,0) as tokens_out,
 		coalesce(error,'') as error, finished_at is not null as finished,
+		coalesce(tool_call_id::text,'') as tool_call_id,
+		coalesce(tool_name::text,'') as tool_name,
+		coalesce(parent_attempt_id::text,'') as parent_attempt_id,
+		coalesce(trace_id::text,'') as trace_id,
 		length(request_body) as req_len, length(response_body) as resp_len,
 		request_body, response_body
 	from llm_call order by started_at) t" >"$work/db_llm.json"
@@ -355,6 +359,6 @@ done <"$work/attempt_ids.txt"
 
 mode=offline
 [ "$live" = "1" ] && mode=live
-llm_count=$(pg "select count(*) from llm_call")
+llm_count=$(pg "select count(*) from llm_call where coalesce(tool_call_id::text,'')=''")
 echo "replay mode=$mode updates=$n events=$exp_events battle=$exp_battle llm_calls=$llm_count bind_war=$bind_war"
 python3 tests/replay/verify.py "$work"
