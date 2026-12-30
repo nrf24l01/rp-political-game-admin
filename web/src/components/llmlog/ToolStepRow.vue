@@ -26,8 +26,6 @@ const resultNodes = computed(() => {
   const j = props.step.resultJson
   return j && typeof j === 'object' ? buildToolNodes(j) : []
 })
-const resultEmpty = computed(() =>
-  props.step.loaded && !props.step.resultText.trim() && props.step.status === 'ok')
 
 function toggle() {
   emit('toggle')
@@ -46,36 +44,48 @@ function toggle() {
     </button>
 
     <div v-if="open" class="altl-tool-body">
-      <div v-if="step.error" class="altl-tool-error">Ошибка: {{ step.error }}</div>
-
       <section class="altl-io">
         <div class="altl-io-head">
           <span class="altl-io-title">Вход</span>
-          <CopyBtn v-if="step.argsText" :text="step.argsText" />
+          <CopyBtn v-if="step.argsText || step.loaded" :text="step.argsText" />
         </div>
         <FieldList v-if="argsNodes.length" :nodes="argsNodes" />
         <p v-else-if="step.argsText" class="altl-plain mono">{{ step.argsText }}</p>
         <p v-else-if="step.loaded" class="altl-dim">Без аргументов.</p>
         <p v-else class="altl-dim">Тело запроса ещё не загружено.</p>
-        <RawJson v-if="step.argsText" title="Вход — сырые данные" :json="step.argsText" />
+        <RawJson v-if="step.argsText || step.loaded" title="Вход — сырые данные" :json="step.argsText" />
       </section>
 
       <section class="altl-io">
         <div class="altl-io-head">
           <span class="altl-io-title">Выход</span>
-          <CopyBtn v-if="step.resultText" :text="step.resultText" />
+          <CopyBtn
+            v-if="step.resultText || step.error || (step.loaded && step.status === 'ok')"
+            :text="step.resultText || step.error"
+          />
         </div>
         <p v-if="step.status === 'missing'" class="altl-dim altl-missing">Результат не записан.</p>
         <p v-else-if="step.status === 'running' && !bodyError" class="altl-dim">Выполняется…</p>
-        <p v-else-if="resultEmpty" class="altl-dim">Пустой ответ.</p>
         <p v-else-if="bodyError && !step.loaded" class="altl-error">
           Не удалось загрузить тело: {{ bodyError }}
           <button class="btn small" type="button" @click="emit('retry')">Повторить</button>
         </p>
+        <p v-else-if="step.error && !step.resultText.trim()" class="altl-plain mono altl-tool-error">
+          Ошибка: {{ step.error }}
+        </p>
         <FieldList v-else-if="resultNodes.length" :nodes="resultNodes" />
         <p v-else-if="step.resultText" class="altl-plain mono">{{ step.resultText }}</p>
+        <p v-else-if="step.loaded && step.status === 'ok'" class="altl-dim">Пустой ответ.</p>
         <p v-else-if="!step.loaded" class="altl-dim">Тело ответа ещё не загружено.</p>
-        <RawJson v-if="step.resultText" title="Выход — сырые данные" :json="step.resultText" />
+        <RawJson
+          v-if="step.resultText"
+          title="Выход — сырые данные" :json="step.resultText"
+        />
+        <RawJson v-else-if="step.error" title="Ошибка — значение" :json="step.error" />
+        <RawJson
+          v-else-if="step.loaded && step.status === 'ok'"
+          title="Выход — сырые данные" :json="step.resultText"
+        />
       </section>
     </div>
   </div>

@@ -188,8 +188,14 @@ export function buildTimeline(rows: LLMCallRow[]): TimelineRun[] {
     else if (jobDone) status = 'ok'
     else {
       const lastModel = modelRows.length ? modelRows[modelRows.length - 1] : null
-      status = !lastModel ? 'ok'
-        : lastModel.status === 'error' || lastModel.status === 'timeout' ? 'error'
+      if (!lastModel) {
+        // Только записи инструментов (осиротевшие вызовы): итог — по статусу
+        // последней записи, а не безусловный успех.
+        const last = sorted[sorted.length - 1]
+        status = last.status === 'error' || last.status === 'timeout' ? 'error'
+          : last.status === 'incomplete' ? 'incomplete'
+          : 'ok'
+      } else status = lastModel.status === 'error' || lastModel.status === 'timeout' ? 'error'
         : lastModel.status === 'incomplete' ? 'incomplete'
         : 'ok'
     }
@@ -298,7 +304,12 @@ export function runTools(
           t.argsJson = call.argsJson
         }
       }
-      if (t.id) covered.add(t.id)
+      if (t.id) {
+        covered.add(t.id)
+        // Реальная запись подавляет выведенный повтор контекста в следующих
+        // попытках; сами реальные записи не скрываются никогда.
+        seen.add(t.id)
+      }
       tools.push(t)
     }
     const full = fulls[step.row.attempt_id] ?? null

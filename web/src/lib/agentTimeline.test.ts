@@ -231,6 +231,17 @@ test('runTools: одна попытка — повторённый контек�
   expect(tools.get('a1')).toHaveLength(1)
 })
 
+test('buildTimeline: осиротевший tool без job_status и без модели — итог по последней записи', () => {
+  const orphan = buildTimeline([
+    row({ attempt_id: 'x1', tool_call_id: 'c1', tool_name: 't', parent_attempt_id: '', trace_id: '', status: 'error' }),
+  ])[0]
+  expect(orphan.status).toBe('error')
+  const inc = buildTimeline([
+    row({ attempt_id: 'x1', tool_call_id: 'c1', tool_name: 't', trace_id: '', status: 'incomplete' }),
+  ])[0]
+  expect(inc.status).toBe('incomplete')
+})
+
 test('статусы вызова: job_status задачи не меняет завершённые шаги', () => {
   const mk = (over: Partial<LLMCallRow>) =>
     statusOfRecord(row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', parent_attempt_id: 'a1', ...over }))
@@ -308,6 +319,34 @@ test('runTools: реальные записи с одним id из разных
   const tools = runTools(run, {})
   expect((tools.get('a1') as ToolStep[]).map((t) => t.id)).toEqual(['c1'])
   expect((tools.get('a2') as ToolStep[]).map((t) => t.id)).toEqual(['c1'])
+})
+
+test('runTools: реальная запись + повтор истории c1 в двух следующих попытках не дублируется', () => {
+  // Попытка A имеет РЕАЛЬНУЮ запись c1; попытки B и C повторяют историю
+  // (assistant.tool_calls + tool) c1 и добавляют новые вызовы.
+  const hist = (newId: string) => JSON.stringify({
+    messages: [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '{"n":1}' },
+      { role: 'assistant', content: null, tool_calls: [{ id: newId, type: 'function', function: { name: 'read_map', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: newId, content: `{"id":"${newId}"}` },
+    ],
+  })
+  const run = buildTimeline([
+    row({ attempt_id: 'a1', trace_id: 't1', started_at: '2026-12-30T10:00:00Z' }),
+    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', tool_name: 'read_state', parent_attempt_id: 'a1', trace_id: 't1', status: 'ok', job_status: 'done', started_at: '2026-12-30T10:00:01Z' }),
+    row({ attempt_id: 'a2', trace_id: 't1', started_at: '2026-12-30T10:00:10Z' }),
+    row({ attempt_id: 'a3', trace_id: 't1', started_at: '2026-12-30T10:00:20Z' }),
+  ])[0]
+  const tools = runTools(run, {
+    a2: full({ attempt_id: 'a2', request_body: hist('c2'), response_body: '{}' }),
+    a3: full({ attempt_id: 'a3', request_body: hist('c3'), response_body: '{}' }),
+  })
+  // A: только реальная запись c1.
+  expect((tools.get('a1') as ToolStep[]).map((t) => t.id)).toEqual(['c1'])
+  // B/C: повторённый контекст c1 подавлен — только новые вызовы.
+  expect((tools.get('a2') as ToolStep[]).map((t) => t.id)).toEqual(['c2'])
+  expect((tools.get('a3') as ToolStep[]).map((t) => t.id)).toEqual(['c3'])
 })
 
 test('runTools: preview аргументов записи из ответа попытки до открытия тела', () => {
