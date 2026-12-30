@@ -39,49 +39,85 @@ func (r *Recorder) redact(body string) string {
 	return body
 }
 
+// NewRecorder builds a recorder for one model. The literal API key is a
+// secret even without a JSON label, so it is redacted from every body.
+func NewRecorder(model, key string, sink Sink) *Recorder {
+	rec := &Recorder{Model: model, Sink: sink}
+	if key != "" {
+		rec.Secrets = []string{key}
+	}
+	return rec
+}
+
 // Begin marks a starting attempt: an unpaired record stays incomplete until
 // Finish records the outcome.
 func (r *Recorder) Begin(ctx context.Context, stage, requestBody string) string {
+	return r.begin(ctx, stage, requestBody, Record{})
+}
+
+func (r *Recorder) begin(ctx context.Context, stage, requestBody string, extra Record) string {
 	if r == nil || r.Sink == nil {
 		return ""
 	}
 	id := NewID()
 	start := time.Now()
-	r.Sink(ctx, Record{
-		AttemptID:   id,
-		StartedAt:   start,
-		Model:       r.Model,
-		Stage:       StageOf(Record{Stage: stage}),
-		Task:        TaskOf(stage),
-		Status:      "incomplete",
-		RequestBody: r.redact(requestBody),
-	})
+	extra.AttemptID = id
+	extra.StartedAt = start
+	extra.Model = r.Model
+	extra.Stage = StageOf(Record{Stage: stage})
+	extra.Task = TaskOf(stage)
+	extra.Status = "incomplete"
+	extra.RequestBody = r.redact(requestBody)
+	extra.TraceID = TraceOf(ctx)
+	r.Sink(ctx, extra)
 	return id
 }
 
 // Finish closes an attempt. Redaction is applied before the record leaves the
 // engine process; a sink failure is diagnosed without touching the model.
 func (r *Recorder) Finish(ctx context.Context, id, stage, status string, httpStatus int, responseBody, errMsg string, tokensIn, tokensOut int, cost *float64, started time.Time, requestBody string) {
+	r.finish(ctx, id, stage, status, httpStatus, responseBody, errMsg, tokensIn, tokensOut, cost, started, requestBody, Record{})
+}
+
+func (r *Recorder) finish(ctx context.Context, id, stage, status string, httpStatus int, responseBody, errMsg string, tokensIn, tokensOut int, cost *float64, started time.Time, requestBody string, extra Record) {
 	if r == nil || r.Sink == nil || id == "" {
 		return
 	}
 	now := time.Now()
-	r.Sink(ctx, Record{
-		AttemptID:    id,
-		StartedAt:    started,
-		FinishedAt:   &now,
-		Model:        r.Model,
-		Stage:        StageOf(Record{Stage: stage}),
-		Task:         TaskOf(stage),
-		Status:       status,
-		HTTPStatus:   httpStatus,
-		RequestBody:  r.redact(requestBody),
-		ResponseBody: r.redact(responseBody),
-		Error:        Limit(errMsg, 4096),
-		TokensIn:     tokensIn,
-		TokensOut:    tokensOut,
-		CostUSD:      cost,
-		DurationMS:   int(now.Sub(started) / time.Millisecond),
+	extra.AttemptID = id
+	extra.StartedAt = started
+	extra.FinishedAt = &now
+	extra.Model = r.Model
+	extra.Stage = StageOf(Record{Stage: stage})
+	extra.Task = TaskOf(stage)
+	extra.Status = status
+	extra.HTTPStatus = httpStatus
+	extra.RequestBody = r.redact(requestBody)
+	extra.ResponseBody = r.redact(responseBody)
+	extra.Error = Limit(r.redact(errMsg), 4096)
+	extra.TokensIn = tokensIn
+	extra.TokensOut = tokensOut
+	extra.CostUSD = cost
+	extra.DurationMS = int(now.Sub(started) / time.Millisecond)
+	extra.TraceID = TraceOf(ctx)
+	r.Sink(ctx, extra)
+}
+
+// BeginTool opens a tool-call record: its own attempt id, the native stage of
+// the run, the tool identity and the HTTP attempt whose response carried the
+// tool call. A missing recorder returns "" and never blocks the stage.
+func (r *Recorder) BeginTool(ctx context.Context, stage, toolName, toolCallID, parentAttempt, args string) string {
+	return r.begin(ctx, stage, args, Record{
+		ToolName: toolName, ToolCallID: toolCallID, ParentAttemptID: parentAttempt,
+	})
+}
+
+// FinishTool closes a tool-call record with the actual result or error. The
+// status is the journal vocabulary: ok, error or timeout.
+func (r *Recorder) FinishTool(ctx context.Context, id, stage, toolName, toolCallID, parentAttempt, status, result, errMsg string, dur time.Duration) {
+	now := time.Now()
+	r.finish(ctx, id, stage, status, 0, result, errMsg, 0, 0, nil, now.Add(-dur), "", Record{
+		ToolName: toolName, ToolCallID: toolCallID, ParentAttemptID: parentAttempt,
 	})
 }
 

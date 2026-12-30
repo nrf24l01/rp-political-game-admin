@@ -950,7 +950,8 @@ func (g *Game) ServeLLMLog(ctx context.Context) {
 				rec.Model, rec.Stage, rec.Task, rec.Status, rec.HTTPStatus,
 				llmlog.Redact(rec.RequestBody), llmlog.Redact(rec.ResponseBody), rec.Error,
 				rec.TokensIn, rec.TokensOut, rec.CostUSD, rec.DurationMS,
-				rec.RequestParts, rec.ResponseParts)
+				rec.RequestParts, rec.ResponseParts,
+				rec.TraceID, rec.ToolCallID, rec.ToolName, rec.ParentAttemptID)
 		})
 		if err != nil {
 			// Diagnose without echoing bodies.
@@ -1003,7 +1004,7 @@ func (g *Game) LLMCalls(ctx context.Context, f web.LLMCallFilter) (any, error) {
 	}
 	var rows []postgres.LLMCallRow
 	err = g.transaction(ctx, func(tx pgx.Tx) (e error) {
-		rows, e = g.repo.ListLLMCalls(ctx, tx, from, to, f.Stage, f.Task, f.Status, f.Limit, f.Offset)
+		rows, e = g.repo.ListLLMCalls(ctx, tx, from, to, f.Stage, f.Task, f.Status, f.TraceID, f.Limit, f.Offset)
 		return e
 	})
 	if err != nil {

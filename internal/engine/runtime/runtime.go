@@ -13,6 +13,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/nrf24l01/rp-political-game-admin/internal/audit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/bundle"
+	"github.com/nrf24l01/rp-political-game-admin/internal/engine/llmlog"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
 )
 
@@ -177,8 +178,29 @@ func (s chatSession) Generate(ctx context.Context, r Request) (json.RawMessage, 
 		left -= len(out.ToolCalls)
 		// Strip auxiliary text, reasoning, logprobs and vendor metadata.
 		msgs = append(msgs, schema.AssistantMessage("", out.ToolCalls))
+		// The parent HTTP attempt of these tool calls is the response they
+		// arrived in; the recorder is optional and never blocks the stage.
+		journal := llmlog.RecorderOf(ctx)
+		parent := llmlog.ParentOf(ctx)
 		for _, call := range out.ToolCalls {
-			page, err := allowed[call.Function.Name].Call(ctx, json.RawMessage(call.Function.Arguments))
+			args := json.RawMessage(call.Function.Arguments)
+			var toolAttempt string
+			if journal != nil {
+				toolAttempt = journal.BeginTool(ctx, r.Stage, call.Function.Name, call.ID, parent, string(args))
+			}
+			toolStart := time.Now()
+			page, err := allowed[call.Function.Name].Call(ctx, args)
+			if journal != nil && toolAttempt != "" {
+				status, errMsg := "ok", ""
+				switch {
+				case errors.Is(err, context.DeadlineExceeded):
+					status, errMsg = "timeout", err.Error()
+				case err != nil:
+					status, errMsg = "error", err.Error()
+				}
+				journal.FinishTool(ctx, toolAttempt, r.Stage, call.Function.Name, call.ID, parent,
+					status, string(page), errMsg, time.Since(toolStart))
+			}
 			if err != nil {
 				return nil, err
 			}

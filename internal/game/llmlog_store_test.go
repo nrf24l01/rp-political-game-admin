@@ -95,7 +95,8 @@ func TestLLMLogStoreAndList(t *testing.T) {
 		return g.repo.StoreLLMCall(ctx, tx, begin.AttemptID, begin.StartedAt, begin.FinishedAt,
 			begin.Model, begin.Stage, begin.Task, begin.Status, begin.HTTPStatus,
 			llmlog.Redact(begin.RequestBody), llmlog.Redact(begin.ResponseBody), begin.Error,
-			begin.TokensIn, begin.TokensOut, begin.CostUSD, begin.DurationMS, 0, 0)
+			begin.TokensIn, begin.TokensOut, begin.CostUSD, begin.DurationMS, 0, 0,
+			"", "", "", "")
 	}))
 	var st string
 	testkit.Must(t, db.QueryRow(ctx, `select status from llm_call where attempt_id=$1`, rec.AttemptID).Scan(&st))
@@ -140,7 +141,8 @@ func TestLLMLogStoreAndList(t *testing.T) {
 			lost.Model, lost.Stage, lost.Task, lost.Status, lost.HTTPStatus,
 			llmlog.Redact(lost.RequestBody), llmlog.Redact(lost.ResponseBody), lost.Error,
 			lost.TokensIn, lost.TokensOut, lost.CostUSD, lost.DurationMS,
-			lost.RequestParts, lost.ResponseParts)
+			lost.RequestParts, lost.ResponseParts,
+			"", "", "", "")
 	}))
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
 		return g.repo.StoreLLMCallPart(ctx, tx, lost.AttemptID, llmlog.FieldRequest, 1, "часть-1-")

@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/google/uuid"
 	pb "github.com/nrf24l01/rp-political-game-admin/contracts/v1"
 	"github.com/nrf24l01/rp-political-game-admin/internal/bus"
 	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
+	"github.com/nrf24l01/rp-political-game-admin/internal/engine/llmlog"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/runtime"
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/worker"
 	"github.com/nrf24l01/rp-political-game-admin/internal/metrics"
@@ -18,17 +20,29 @@ import (
 
 // Service runs workflows against one model transport and broker connection.
 // Model and Bus are required; a zero Config selects the built-in stage limits.
+// Journal, when present, receives the tool-call records of every stage.
 // Sandbox marks a per-request copy serving the isolated sandbox battle: its
 // grant is empty by construction, so no stage may run with tools.
 type Service struct {
 	Model   runtime.ChatModel
 	Bus     *bus.Bus
 	Config  runtime.Config
+	Journal *llmlog.Recorder
 	sandbox bool
 }
 
-// Workflow dispatches one job to exactly one stage sequence.
+// Workflow dispatches one job to exactly one stage sequence. The whole run —
+// stages, tools and retries of one job — shares one trace id: the scope job
+// id, or a fresh UUID when the run carries no scope (sandbox).
 func (s *Service) Workflow(ctx context.Context, kind pb.Kind, reply *pb.ContextReply) (*pb.PublicResult, []byte, error) {
+	trace := ""
+	if reply.Scope != nil {
+		trace = reply.Scope.GetJobId()
+	}
+	if trace == "" {
+		trace = uuid.NewString()
+	}
+	ctx = llmlog.WithTrace(ctx, trace)
 	var in domain.Input
 	if json.Unmarshal(reply.InputJson, &in) != nil {
 		return nil, nil, worker.ErrInvalid
@@ -49,6 +63,7 @@ func (s *Service) Workflow(ctx context.Context, kind pb.Kind, reply *pb.ContextR
 // run executes one stage with the configured limits and records its failure
 // once. Everything below goes through here so metrics cannot be duplicated.
 func (s *Service) run(ctx context.Context, stage string, input any, tools runtime.Tools, validate func(json.RawMessage) error) (json.RawMessage, error) {
+	ctx = llmlog.WithRecorder(ctx, s.Journal)
 	out, err := runtime.Run(ctx, runtime.FromChat(s.Model), s.Config, stage, input, tools, validate)
 	if err != nil {
 		failMetric(stage, err)
