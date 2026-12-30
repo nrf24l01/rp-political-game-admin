@@ -19,6 +19,27 @@ type EventRow struct {
 	// ExtractFailed marks the latest revision whose extraction failed at the
 	// current generation; the host can requeue it.
 	ExtractFailed bool `json:"extract_failed"`
+	// Version is the optimistic action token: the game generation the row
+	// was read at. Every action request must carry it back.
+	Version int64 `json:"version"`
+	// Processing marks a revision whose extract job is pending or active at
+	// the current generation.
+	Processing bool `json:"processing"`
+	// ExtractError is the stored provider error of the failed extract.
+	ExtractError string `json:"extract_error,omitempty"`
+}
+
+// EventActionRequest is one chronicle action from the panel: edit (a new
+// revision), delete (a void revision) or reprocess (the current revision goes
+// back to the model). Version is the optimistic token: the game generation
+// the host saw; Rev must be the latest revision of the event.
+type EventActionRequest struct {
+	Action  string `json:"action"`
+	MsgID   int64  `json:"msg_id"`
+	Rev     int    `json:"rev"`
+	Version int64  `json:"version"`
+	Day     string `json:"day"`
+	Body    string `json:"body"`
 }
 
 // RetryExtractRequest names one event revision whose failed extraction the

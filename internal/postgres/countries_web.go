@@ -570,6 +570,17 @@ func (r *Repo) SetPostCountries(ctx context.Context, tx pgx.Tx, msg, rev int64, 
 	return err
 }
 
+// CopyPostCountries carries the country bindings of one revision onto the
+// next one, so a web edit keeps the manual host bindings until the new
+// revision's own extraction recomputes the author and effect bindings.
+func (r *Repo) CopyPostCountries(ctx context.Context, tx pgx.Tx, msg, fromRev, toRev int64) error {
+	_, err := tx.Exec(ctx, `insert into post_country(game_id,msg_id,rev,code,source)
+		select game_id,msg_id,$3,code,source from post_country
+		where game_id=1 and msg_id=$1 and rev=$2
+		on conflict (msg_id,rev,code) do nothing`, msg, fromRev, toRev)
+	return err
+}
+
 // PostCountries lists the affected countries of one revision.
 func (r *Repo) PostCountries(ctx context.Context, tx pgx.Tx, msg, rev int64) ([]string, error) {
 	rows, err := tx.Query(ctx, `select code from post_country where game_id=1 and msg_id=$1 and rev=$2 order by code`, msg, rev)

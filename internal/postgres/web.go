@@ -182,7 +182,10 @@ func (r *Repo) PendingImportBatch(ctx context.Context, tx pgx.Tx) (string, []byt
 
 // WebEvents is the read model for the overview screen: real stored revisions,
 // no model calls. Filters compose; visibility restricts to one country view.
-func (r *Repo) WebEvents(ctx context.Context, tx pgx.Tx, countries []string, query string, from, to time.Time, limit int) ([]WebEventRow, error) {
+// Every row carries the action contract: the optimistic version (the game
+// generation), the processing flag of the current extract job and the stored
+// extraction error.
+func (r *Repo) WebEvents(ctx context.Context, tx pgx.Tx, countries []string, query string, from, to time.Time, msgID int64, limit int) ([]WebEventRow, error) {
 	// A post matches when its author country or any affected-country binding
 	// is in the filter set; an empty set shows everything.
 	rows, err := tx.Query(ctx, `select p.msg_id, p.rev, p.game_day::text, p.posted_at, coalesce(p.country,''), p.origin, p.body,
@@ -194,7 +197,18 @@ func (r *Repo) WebEvents(ctx context.Context, tx pgx.Tx, countries []string, que
 			p.rev=(select max(rev) from pub_revision r2 where r2.game_id=p.game_id and r2.msg_id=p.msg_id and not r2.voided)
 				and exists (select 1 from job j where j.kind='extract'
 					and j.dedup='E'||p.msg_id::text||'.'||p.rev::text
-					and j.generation=(select generation from game where id=1) and j.status='failed')
+					and j.generation=(select generation from game where id=1) and j.status='failed'),
+			-- Action contract: the optimistic version, the in-flight flag and
+			-- the stored error of the current extract job of this revision.
+			(select generation from game where id=1),
+			exists (select 1 from job j where j.kind='extract'
+				and j.dedup='E'||p.msg_id::text||'.'||p.rev::text
+				and j.generation=(select generation from game where id=1)
+				and j.status in ('pending','active')),
+			coalesce((select j.error_code from job j where j.kind='extract'
+				and j.dedup='E'||p.msg_id::text||'.'||p.rev::text
+				and j.generation=(select generation from game where id=1) and j.status='failed'
+				order by j.updated_at desc limit 1),'')
 		from pub_revision p
 		-- Only the newest revision of each message is listed: a voided newest
 		-- revision (an archived war post) hides all older revisions too.
@@ -206,8 +220,9 @@ func (r *Repo) WebEvents(ctx context.Context, tx pgx.Tx, countries []string, que
 			and ($2='' or p.body ilike '%'||$2||'%' or to_tsvector('russian',p.body) @@ plainto_tsquery('russian',$2))
 			and ($3::date is null or p.game_day>=$3::date)
 			and ($4::date is null or p.game_day<=$4::date)
-		order by p.posted_at desc limit $5`,
-		nullableTextArray(countries), query, nullableDay(from), nullableDay(to), limit)
+			and ($5::bigint is null or p.msg_id=$5)
+		order by p.posted_at desc limit $6`,
+		nullableTextArray(countries), query, nullableDay(from), nullableDay(to), nullableID(msgID), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -215,12 +230,19 @@ func (r *Repo) WebEvents(ctx context.Context, tx pgx.Tx, countries []string, que
 	out := []WebEventRow{}
 	for rows.Next() {
 		var e WebEventRow
-		if err := rows.Scan(&e.MsgID, &e.Rev, &e.Day, &e.PostedAt, &e.Country, &e.Origin, &e.Body, &e.AuthorID, &e.SenderTag, &e.Affected, &e.ExtractFailed); err != nil {
+		if err := rows.Scan(&e.MsgID, &e.Rev, &e.Day, &e.PostedAt, &e.Country, &e.Origin, &e.Body, &e.AuthorID, &e.SenderTag, &e.Affected, &e.ExtractFailed, &e.Version, &e.Processing, &e.ExtractError); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+func nullableID(v int64) any {
+	if v == 0 {
+		return nil
+	}
+	return v
 }
 
 func nullableTextArray(v []string) any {
@@ -244,6 +266,12 @@ type WebEventRow struct {
 	// ExtractFailed marks the latest revision whose extraction failed at the
 	// current generation and can be requeued by the host.
 	ExtractFailed bool
+	// Version is the optimistic action token: the game generation at read
+	// time. Processing marks an extract job in flight at that generation,
+	// ExtractError the stored provider error of a failed one.
+	Version      int64
+	Processing   bool
+	ExtractError string
 }
 
 func nullableDay(t time.Time) any {

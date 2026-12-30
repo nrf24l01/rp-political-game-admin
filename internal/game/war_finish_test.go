@@ -205,7 +205,7 @@ func warWebEvents(t *testing.T, g *Game, ctx context.Context, codes []string) []
 	t.Helper()
 	var out []webEventShim
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
-		rows, err := g.repo.WebEvents(ctx, tx, codes, "", time.Time{}, time.Time{}, 100)
+		rows, err := g.repo.WebEvents(ctx, tx, codes, "", time.Time{}, time.Time{}, 0, 100)
 		if err != nil {
 			return err
 		}

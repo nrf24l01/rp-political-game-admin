@@ -78,6 +78,9 @@ func (p *stubProvider) AddEvent(_ context.Context, req AddEventRequest) (any, er
 func (p *stubProvider) RetryExtract(context.Context, RetryExtractRequest) (any, error) {
 	return map[string]bool{"ok": true}, nil
 }
+func (p *stubProvider) EventAction(context.Context, EventActionRequest) (any, error) {
+	return map[string]bool{"ok": true}, nil
+}
 func (p *stubProvider) AssignCountry(_ context.Context, code string, _ int64) error {
 	p.mu.Lock()
 	p.assigned = append(p.assigned, code)

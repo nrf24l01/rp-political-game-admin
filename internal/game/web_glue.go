@@ -53,6 +53,7 @@ func toWebEvents(rows []postgres.WebEventRow) []web.EventRow {
 			MsgID: r.MsgID, Rev: r.Rev, Day: r.Day, PostedAt: r.PostedAt,
 			Country: r.Country, Origin: r.Origin, Body: r.Body, AuthorID: r.AuthorID,
 			SenderTag: r.SenderTag, Affected: r.Affected, ExtractFailed: r.ExtractFailed,
+			Version: r.Version, Processing: r.Processing, ExtractError: r.ExtractError,
 		})
 	}
 	return out
@@ -75,7 +76,7 @@ func (g *Game) Overview(ctx context.Context) (any, error) {
 			return err
 		}
 		out.Countries = toWebCountries(cs)
-		events, err := g.repo.WebEvents(ctx, tx, nil, "", time.Time{}, time.Time{}, 200)
+		events, err := g.repo.WebEvents(ctx, tx, nil, "", time.Time{}, time.Time{}, 0, 200)
 		if err != nil {
 			return err
 		}
@@ -115,7 +116,7 @@ func (g *Game) Events(ctx context.Context, f web.EventFilter) (any, error) {
 	}
 	var events []web.EventRow
 	err = g.transaction(ctx, func(tx pgx.Tx) error {
-		rows, err := g.repo.WebEvents(ctx, tx, codes, f.Query, from, to, limit)
+		rows, err := g.repo.WebEvents(ctx, tx, codes, f.Query, from, to, f.MsgID, limit)
 		if err != nil {
 			return err
 		}
@@ -212,6 +213,117 @@ func (g *Game) RetryExtract(ctx context.Context, req web.RetryExtractRequest) (a
 			return err
 		}
 		audit.Command(0, 0, 0, 0, req.MsgID, "retry_extract", "ok", map[string]any{"rev": req.Rev})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+// EventAction applies one chronicle action from the panel: edit, delete or
+// reprocess. Every action requires the latest revision and the optimistic
+// version (the game generation), so a stale button or a double click is
+// refused, never applied twice. Nothing here sends anything to Telegram: the
+// web revisions are silent, the re-queued extract carries Notify off.
+func (g *Game) EventAction(ctx context.Context, req web.EventActionRequest) (any, error) {
+	switch req.Action {
+	case "edit", "delete", "reprocess":
+	default:
+		return nil, errUser("неизвестное действие")
+	}
+	if req.MsgID == 0 || req.Rev <= 0 {
+		return nil, errUser("неверное событие")
+	}
+	if req.Version <= 0 {
+		return nil, errUser("укажите текущую версию")
+	}
+	err := g.transaction(ctx, func(tx pgx.Tx) error {
+		gen, err := g.repo.GameGeneration(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if gen != req.Version {
+			return errUser("версия изменилась: хроника уже пересчитана, обновите страницу")
+		}
+		last, err := g.repo.LastRevisionState(ctx, tx, req.MsgID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errUser("событие не найдено")
+		}
+		if err != nil {
+			return err
+		}
+		if last.Rev != int64(req.Rev) {
+			return errUser("событие уже изменилось: обновите страницу")
+		}
+		if last.Voided {
+			return errUser("событие уже удалено")
+		}
+		switch req.Action {
+		case "edit":
+			body := strings.TrimSpace(req.Body)
+			if body == "" {
+				return errUser("текст события пуст")
+			}
+			day := last.Day
+			if strings.TrimSpace(req.Day) != "" {
+				if _, err := time.Parse("2006-01-02", req.Day); err != nil {
+					return errUser("неверная дата: нужен формат ГГГГ-ММ-ДД")
+				}
+				if !last.Dated {
+					return errUser("у события нет распознанной даты: дату менять нельзя")
+				}
+				day = req.Day
+			}
+			if body == last.Body && day == last.Day {
+				return errUser("изменений нет: текст и дата совпадают с текущей редакцией")
+			}
+			// The next revision keeps the original author, tag and country
+			// attribution; the origin marks the host correction.
+			if err := g.appendPost(ctx, tx, Post{
+				ID: req.MsgID, User: last.AuthorID, Body: body, Origin: "admin",
+				Sent: last.Sent, Edited: g.Now(), Country: last.Country,
+				SenderTag: last.SenderTag, Dated: last.Dated, Day: day, Silent: true,
+			}); err != nil {
+				return err
+			}
+			// Manual host bindings follow the new revision until its own
+			// extraction recomputes the author and effect bindings.
+			if err := g.repo.CopyPostCountries(ctx, tx, req.MsgID, last.Rev, last.Rev+1); err != nil {
+				return err
+			}
+		case "delete":
+			// A void revision: the event leaves the active chronicle, the
+			// history stays, the consequences are recalculated.
+			if err := g.appendPost(ctx, tx, Post{
+				ID: req.MsgID, User: last.AuthorID, Origin: last.Origin,
+				Sent: last.Sent, Void: true, Silent: true,
+			}); err != nil {
+				return err
+			}
+		case "reprocess":
+			// No unfinished extract of the live generation may be in flight:
+			// the replay basis must be complete before the generation moves.
+			c, err := g.repo.Counters(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if c.Ready != c.Head {
+				return errUser("дождитесь завершения текущей очереди разбора")
+			}
+			// The head moves one step so the new snapshot is published under
+			// a fresh sequence number; the previous one stays readable until
+			// the job succeeds.
+			head, _, err := g.repo.AdvanceHead(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if err := g.chronicle.ReExtract(ctx, tx, head, req.MsgID, last.Rev); err != nil {
+				return err
+			}
+		}
+		audit.Command(0, 0, 0, g.webHost(ctx), req.MsgID, "event_"+req.Action, "ok",
+			map[string]any{"rev": req.Rev, "version": req.Version})
 		return nil
 	})
 	if err != nil {
@@ -786,7 +898,7 @@ func (g *Game) Stats(ctx context.Context) (any, error) {
 func (g *Game) Journal(ctx context.Context) (any, error) {
 	var events []web.EventRow
 	err := g.transaction(ctx, func(tx pgx.Tx) error {
-		rows, err := g.repo.WebEvents(ctx, tx, nil, "", time.Time{}, time.Time{}, 100)
+		rows, err := g.repo.WebEvents(ctx, tx, nil, "", time.Time{}, time.Time{}, 0, 100)
 		if err != nil {
 			return err
 		}
