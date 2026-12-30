@@ -240,6 +240,8 @@ export interface LLMCallFilter {
   stage?: string
   task?: string
   status?: string
+  /** Все попытки и вызовы инструментов одной задачи. */
+  trace_id?: string
   limit?: number
   offset?: number
 }
@@ -256,6 +258,17 @@ export interface LLMCallRow {
   cost_usd: number | null
   duration_ms: number
   error?: string
+  /** Идентификатор задачи (хода модели), связывающей вызовы. */
+  trace_id?: string
+  /** Задан только у записей реальных вызовов инструментов. */
+  tool_call_id?: string
+  tool_name?: string
+  /** HTTP-попытка модели, к которой относится вызов инструмента. */
+  parent_attempt_id?: string
+  /** Состояние вызова инструмента: running / done / error. */
+  job_status?: string
+  /** Связанное событие хроники, если известно. */
+  msg_id?: number
 }
 export interface LLMCallFull extends LLMCallRow {
   request_body: string
