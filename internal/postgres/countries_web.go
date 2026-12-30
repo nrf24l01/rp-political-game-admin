@@ -556,27 +556,30 @@ func (r *Repo) LatestRevision(ctx context.Context, tx pgx.Tx, msg int64) (int64,
 }
 
 // SetPostCountries replaces the affected-country binding of one revision.
+// Manual host rows (source='host') survive every recompute: a re-run of an
+// empty parse clears the stale effect and author rows but never the host
+// binding, and a recomputed row never overwrites an existing host one.
 func (r *Repo) SetPostCountries(ctx context.Context, tx pgx.Tx, msg, rev int64, codes map[string]string) error {
-	_, err := tx.Exec(ctx, `delete from post_country where game_id=1 and msg_id=$1 and rev=$2`, msg, rev)
+	_, err := tx.Exec(ctx, `delete from post_country where game_id=1 and msg_id=$1 and rev=$2 and source <> 'host'`, msg, rev)
 	if err != nil {
 		return err
 	}
 	for code, source := range codes {
 		if _, err := tx.Exec(ctx, `insert into post_country(game_id,msg_id,rev,code,source) values(1,$1,$2,$3,$4)
-			on conflict (msg_id,rev,code) do update set source=excluded.source`, msg, rev, code, source); err != nil {
+			on conflict (msg_id,rev,code) do update set source=case when post_country.source='host' then 'host' else excluded.source end`, msg, rev, code, source); err != nil {
 			return err
 		}
 	}
 	return err
 }
 
-// CopyPostCountries carries the country bindings of one revision onto the
-// next one, so a web edit keeps the manual host bindings until the new
-// revision's own extraction recomputes the author and effect bindings.
+// CopyPostCountries carries the manual host bindings of one revision onto
+// the next one; author and effect rows are recomputed by the new revision's
+// own extraction.
 func (r *Repo) CopyPostCountries(ctx context.Context, tx pgx.Tx, msg, fromRev, toRev int64) error {
 	_, err := tx.Exec(ctx, `insert into post_country(game_id,msg_id,rev,code,source)
 		select game_id,msg_id,$3,code,source from post_country
-		where game_id=1 and msg_id=$1 and rev=$2
+		where game_id=1 and msg_id=$1 and rev=$2 and source='host'
 		on conflict (msg_id,rev,code) do nothing`, msg, fromRev, toRev)
 	return err
 }
