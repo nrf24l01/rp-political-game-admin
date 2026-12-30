@@ -80,8 +80,8 @@ func TestWebAgentActions(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated action: got %d, want 401", rec.Code)
 	}
-	if n := len(p.snapshot(t).actionReqs); n != 0 {
-		t.Fatalf("action executed without cookie: %d calls", n)
+	if reqs, _ := p.actionSnapshot(t); len(reqs) != 0 {
+		t.Fatalf("action executed without cookie: %d calls", len(reqs))
 	}
 
 	// 2. Session cookie without CSRF token: still forbidden.
@@ -94,8 +94,8 @@ func TestWebAgentActions(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("action without CSRF: got %d, want 403", rec.Code)
 	}
-	if n := len(p.snapshot(t).actionReqs); n != 0 {
-		t.Fatalf("action executed without CSRF: %d calls", n)
+	if reqs, _ := p.actionSnapshot(t); len(reqs) != 0 {
+		t.Fatalf("action executed without CSRF: %d calls", len(reqs))
 	}
 
 	// 3. Authenticated + CSRF: the router must deliver the acting host id
@@ -112,14 +112,14 @@ func TestWebAgentActions(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("valid action: got %d: %s", rec.Code, rec.Body.String())
 	}
-	snap := p.snapshot(t)
-	if len(snap.actionReqs) != 1 {
-		t.Fatalf("want exactly one action call, got %d", len(snap.actionReqs))
+	reqs, hosts := p.actionSnapshot(t)
+	if len(reqs) != 1 {
+		t.Fatalf("want exactly one action call, got %d", len(reqs))
 	}
-	if got := snap.actionReqs[0]; got != want {
+	if got := reqs[0]; got != want {
 		t.Fatalf("handler received %+v, want %+v", got, want)
 	}
-	if host := snap.actionHosts[0]; host != 777 {
+	if host := hosts[0]; host != 777 {
 		t.Fatalf("acting host id: got %d, want 777", host)
 	}
 
@@ -159,11 +159,13 @@ func TestWebAgentActions(t *testing.T) {
 	}
 }
 
-func (p *capturingProvider) snapshot(t *testing.T) capturingProvider {
+// actionSnapshot returns the recorded action calls under the lock; the
+// provider itself is never copied (it owns a mutex).
+func (p *capturingProvider) actionSnapshot(t *testing.T) ([]EventActionRequest, []int64) {
 	t.Helper()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return *p
+	return p.actionReqs, p.actionHosts
 }
 
 func (p *capturingProvider) eventSnapshot(t *testing.T) *EventFilter {
