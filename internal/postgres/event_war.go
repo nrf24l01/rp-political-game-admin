@@ -25,13 +25,16 @@ func (r *Repo) WarPostThread(ctx context.Context, tx pgx.Tx, msg int64) (int64, 
 	return thread, true, nil
 }
 
-// HasBattleInput сообщает, есть ли у сообщения вводная в текущем раунде
-// открытой войны. Заявка, не попавшая в расчёт (например, отказанная на
-// время заморозки), синхронизации не подлежит: создавать её задним числом
-// веб-действие не должно.
-func (r *Repo) HasBattleInput(ctx context.Context, tx pgx.Tx, thread, round, msg int64) (bool, error) {
-	var has bool
-	err := tx.QueryRow(ctx, `select exists(select 1 from battle_input
-		where game_id=1 and thread_id=$1 and round_no=$2 and msg_id=$3)`, thread, round, msg).Scan(&has)
-	return has, err
+// BattleInputMaxRev возвращает последнюю ревизию вводной сообщения в
+// раунде и признак её существования. Заявки, не попавшей в расчёт
+// (например, отказанной на время заморозки), веб-действие не касается:
+// создавать её задним числом нельзя.
+func (r *Repo) BattleInputMaxRev(ctx context.Context, tx pgx.Tx, thread, round, msg int64) (int64, bool, error) {
+	var rev int64
+	err := tx.QueryRow(ctx, `select coalesce(max(rev),0) from battle_input
+		where game_id=1 and thread_id=$1 and round_no=$2 and msg_id=$3`, thread, round, msg).Scan(&rev)
+	if err != nil {
+		return 0, false, err
+	}
+	return rev, rev > 0, nil
 }

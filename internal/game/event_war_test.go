@@ -3,6 +3,8 @@
 package game
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -32,19 +34,53 @@ func snapshotSides(t *testing.T, g *Game, day string) map[int64]postgres.BattleS
 	return out
 }
 
+// acceptAllExtracts принимает все необработанные extract текущего поколения
+// в порядке позиций: только чистая очередь даёт веб-действию право на правку.
+func acceptAllExtracts(t *testing.T, g *Game, refs ...string) {
+	t.Helper()
+	for _, ref := range refs {
+		acceptExtract(t, g, ref, nil)
+	}
+}
+
+// pendingExtracts возвращает число необработанных extract и их dedup'ы.
+func pendingExtracts(t *testing.T, g *Game, gen int64) (int, []string) {
+	t.Helper()
+	rows, err := g.DB.Query(t.Context(), `select dedup from job where kind='extract' and status='pending' and generation=$1 order by created_at,dedup`, gen)
+	testkit.Must(t, err)
+	defer rows.Close()
+	var refs []string
+	for rows.Next() {
+		var d string
+		testkit.Must(t, rows.Scan(&d))
+		refs = append(refs, d)
+	}
+	testkit.Must(t, rows.Err())
+	return len(refs), refs
+}
+
 // TestEventWarEditDeleteSnapshot доказывает: веб-редактирование и удаление
 // заявки войны меняют вводные только для следующего расчёта открытой войны —
 // новая ревизия вводной с сохранённым авторством, тегом и стороной, свежая
 // дата в снимке; удалённая (voided) вводная в снимок не попадает; готовые
-// строки и ревизии не трогаются; итог войны заявкой не считается; во время
-// расчёта ведущий получает осмысленный отказ.
+// строки и ревизии не трогаются; правка порождает ровно один extract новой
+// ревизии без реакций; итог войны заявкой не считается; во время расчёта и
+// при отставшей ревизии ведущий получает осмысленный отказ.
 func TestEventWarEditDeleteSnapshot(t *testing.T) {
-	g, fm, _, ctx := warFixture(t, "1936-06-02")
+	g, _ := setup(t)
+	ctx := t.Context()
+	fm := g.Messenger.(*fakeMessenger)
+	g.dateProbe = func(ctx context.Context, text string) (string, error) { return "1936-06-02", nil }
 	db := g.DB
+	// Буфер конфликта до bind: заявки обеих сторон.
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 5, Message: client.Message{ID: 5, Chat: -100, Thread: 20, Topic: "Японо-китайский конфликт", User: 701, Tag: "@япония", AuthorName: "Япония", Text: "Готовим наступление: 200 человек у границы", Sent: time.Now()}}))
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 6, Message: client.Message{ID: 6, Chat: -100, Thread: 20, Topic: "Японо-китайский конфликт", User: 702, Tag: "@китай", AuthorName: "Китай", Text: "Оборона готова: 100 человек в городе", Sent: time.Now()}}))
 	// Bind: buffered заявки обеих сторон — 5 (Япония, A), 6 (Китай, B).
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 7, Message: client.Message{ID: 7, Chat: -100, Thread: 20, Topic: "Японо-китайский конфликт", User: 900, Text: "/bind_war", Sent: time.Now()}}))
 	// Живая заявка ведущего с явной пометкой стороны.
 	testkit.Must(t, g.Handle(ctx, client.Update{ID: 8, Message: client.Message{ID: 11, Chat: -100, Thread: 20, User: 900, Text: "[A] Резерв введён: 150 человек.", Sent: time.Now()}}))
+	// Очередь чиста до первой правки: позиции 5, 6, 11 в порядке seq.
+	acceptAllExtracts(t, g, "E5.1", "E6.1", "E11.1")
 
 	before := snapshotSides(t, g, "1936-06-02")
 	if len(before) != 3 || before[5].Side != "A" || before[6].Side != "B" || before[11].Side != "A" {
@@ -64,11 +100,30 @@ func TestEventWarEditDeleteSnapshot(t *testing.T) {
 		Body: "Наступление отложено: 120 человек у границы.", Day: "1936-06-04"}); err != nil {
 		t.Fatal(err)
 	}
+	// Ровно один extract новой ревизии, без реакций в Telegram.
+	n, refs := pendingExtracts(t, g, gen+1)
+	if n != 1 || refs[0] != "E5.2" {
+		t.Fatalf("edit must queue exactly E5.2, got %v", refs)
+	}
+	if len(fm.sent) != sent0 {
+		t.Fatalf("edit reacted in Telegram: %+v", fm.sent[sent0:])
+	}
+	var meta Meta
+	var metaRaw []byte
+	testkit.Must(t, db.QueryRow(ctx, `select meta from job where kind='extract' and dedup='E5.2' and generation=$1`, gen+1).Scan(&metaRaw))
+	testkit.Must(t, json.Unmarshal(metaRaw, &meta))
+	if meta.Msg != 5 || meta.Rev != 2 || meta.Notify {
+		t.Fatalf("extract meta wrong: %+v", meta)
+	}
+	// Очередь чиста до следующей правки.
+	acceptAllExtracts(t, g, "E5.2")
+
 	// Редактирование заявки ведущего с переменой помеченной стороны.
 	if _, err := g.EventAction(ctx, web.EventActionRequest{Action: "edit", MsgID: 11, Rev: 1, Version: gameGeneration(t, g),
 		Body: "[B] Резерв брошен на помощь Китаю: 150 человек."}); err != nil {
 		t.Fatal(err)
 	}
+	acceptAllExtracts(t, g, "E11.2")
 	afterEdit := snapshotSides(t, g, "1936-06-02")
 	if p := afterEdit[5]; p.Side != "A" || p.Day != "1936-06-04" || p.Body != "Наступление отложено: 120 человек у границы." {
 		t.Fatalf("edited player input wrong: %+v", p)
@@ -101,13 +156,13 @@ func TestEventWarEditDeleteSnapshot(t *testing.T) {
 	if _, err := g.EventAction(ctx, web.EventActionRequest{Action: "delete", MsgID: 6, Rev: 1, Version: gen}); err != nil {
 		t.Fatal(err)
 	}
-	var n int64
-	testkit.Must(t, db.QueryRow(ctx, `select count(*) from pub_revision where msg_id=6 and rev=2 and voided`).Scan(&n))
-	if n != 1 {
+	var cnt int64
+	testkit.Must(t, db.QueryRow(ctx, `select count(*) from pub_revision where msg_id=6 and rev=2 and voided`).Scan(&cnt))
+	if cnt != 1 {
 		t.Fatalf("delete did not void the publication")
 	}
-	testkit.Must(t, db.QueryRow(ctx, `select count(*) from battle_input where msg_id=6 and body=$1 and side='B'`, body6).Scan(&n))
-	if n != 1 {
+	testkit.Must(t, db.QueryRow(ctx, `select count(*) from battle_input where msg_id=6 and body=$1 and side='B'`, body6).Scan(&cnt))
+	if cnt != 1 {
 		t.Fatalf("old input row was touched")
 	}
 	afterDelete := snapshotSides(t, g, "1936-06-02")
@@ -117,25 +172,53 @@ func TestEventWarEditDeleteSnapshot(t *testing.T) {
 	if p := afterDelete[5]; p.Side != "A" || p.Day != "1936-06-04" {
 		t.Fatalf("delete touched a live input: %+v", p)
 	}
-
 	// Готовые снимки: прошлые ревизии вводных остались прежними.
 	testkit.Must(t, db.QueryRow(ctx, `select count(*) from battle_input where msg_id=5 and rev=1
-		and body=$1 and side='A'`, body5).Scan(&n))
-	if n != 1 {
+		and body=$1 and side='A'`, body5).Scan(&cnt))
+	if cnt != 1 {
 		t.Fatalf("old input revision was rewritten")
 	}
 
-	// Замороженный раунд: осмысленный отказ, ничего не меняется.
+	// Замороженный раунд: осмысленный отказ без понятия раунда.
 	if _, err := db.Exec(ctx, `update battle set status='frozen' where thread_id=20 and round_no=1`); err != nil {
 		t.Fatal(err)
 	}
 	_, err := g.EventAction(ctx, web.EventActionRequest{Action: "edit", MsgID: 5, Rev: 2, Version: gameGeneration(t, g),
 		Body: "Ещё правка."})
-	if err == nil || err.Error() != "идёт расчёт войны: заявки этого раунда менять нельзя, дождитесь завершения расчёта" {
+	if err == nil || err.Error() != "идёт расчёт войны: дождитесь его завершения и повторите правку" {
 		t.Fatalf("frozen round must refuse with a meaningful error, got %v", err)
 	}
 	if _, err := db.Exec(ctx, `update battle set status='open' where thread_id=20 and round_no=1`); err != nil {
 		t.Fatal(err)
+	}
+
+	// Отставшая ревизия: заморозка пропускает вводную телеграм-редакции
+	// (событие стоит, вводная нет), pub_revision уходит вперёд; после
+	// расчёта веб-правка даты заявки стала бы неверной — отказ.
+	if _, err := db.Exec(ctx, `update battle set status='frozen' where thread_id=20 and round_no=1`); err != nil {
+		t.Fatal(err)
+	}
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 9, Message: client.Message{ID: 5, Chat: -100, Thread: 20, User: 701, Tag: "@япония", Text: "Наступление отменено совсем. 6 июня 1936 г.", Sent: time.Now(), Edited: time.Now()}}))
+	acceptAllExtracts(t, g, "E5.3")
+	if _, err := db.Exec(ctx, `update battle set status='open' where thread_id=20 and round_no=1`); err != nil {
+		t.Fatal(err)
+	}
+	var lag, hasIn3 bool
+	var inMax int64
+	testkit.Must(t, db.QueryRow(ctx, `select exists(select 1 from pub_revision where msg_id=5 and rev=3),
+		exists(select 1 from battle_input where msg_id=5 and rev=3),
+		coalesce((select max(rev) from battle_input where msg_id=5),0)`).Scan(&lag, &hasIn3, &inMax))
+	if !lag || hasIn3 || inMax != 2 {
+		t.Fatalf("fixture broken: frozen edit must skip the вводная (pub3=%v in3=%v inmax=%d)", lag, hasIn3, inMax)
+	}
+	sent1 := len(fm.sent)
+	_, err = g.EventAction(ctx, web.EventActionRequest{Action: "edit", MsgID: 5, Rev: 3, Version: gameGeneration(t, g),
+		Body: "Наступление отменено совсем."})
+	if err == nil || err.Error() != "вводная отстала от события при прошлом расчёте: правка заявки небезопасна, используйте переприём события" {
+		t.Fatalf("lagging input must refuse with a meaningful error, got %v", err)
+	}
+	if len(fm.sent) != sent1 {
+		t.Fatalf("refused edit reacted in Telegram")
 	}
 
 	// Итог войны — не заявка: syncEventWar не создаёт вводную.
@@ -145,12 +228,12 @@ func TestEventWarEditDeleteSnapshot(t *testing.T) {
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
 		return g.syncEventWar(ctx, tx, "edit", -1)
 	}))
-	testkit.Must(t, db.QueryRow(ctx, `select count(*) from battle_input where msg_id=-1`).Scan(&n))
-	if n != 0 {
+	testkit.Must(t, db.QueryRow(ctx, `select count(*) from battle_input where msg_id=-1`).Scan(&cnt))
+	if cnt != 0 {
 		t.Fatalf("war result became an input")
 	}
-	// Панель молчит: ни одного нового сообщения в Telegram.
-	if len(fm.sent) != sent0 {
-		t.Fatalf("web actions sent Telegram output: %+v", fm.sent[sent0:])
+	// Панель молчит: ни одного нового сообщения в Telegram от действий.
+	if len(fm.sent) != sent1 {
+		t.Fatalf("web actions sent Telegram output: %+v", fm.sent[sent1:])
 	}
 }
