@@ -233,6 +233,8 @@ func (r *Repo) BattleInputSnapshot(ctx context.Context, tx pgx.Tx, thread, round
 		where bi.game_id=1 and bi.thread_id=$1 and bi.round_no=$2
 		  and bi.rev=(select max(bi2.rev) from battle_input bi2
 			where bi2.game_id=1 and bi2.thread_id=$1 and bi2.round_no=$2 and bi2.msg_id=bi.msg_id)
+		  and not exists (select 1 from pub_revision pv where pv.game_id=bi.game_id
+			and pv.msg_id=bi.msg_id and pv.rev>=bi.rev and pv.voided)
 		order by bi.msg_id,bi.part_no`, thread, round, day)
 	if err != nil {
 		return nil, err
