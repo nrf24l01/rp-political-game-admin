@@ -214,7 +214,7 @@ func TestEventWarEditDeleteSnapshot(t *testing.T) {
 	sent1 := len(fm.sent)
 	_, err = g.EventAction(ctx, web.EventActionRequest{Action: "edit", MsgID: 5, Rev: 3, Version: gameGeneration(t, g),
 		Body: "Наступление отменено совсем."})
-	if err == nil || err.Error() != "вводная отстала от события при прошлом расчёте: правка заявки небезопасна, используйте переприём события" {
+	if err == nil || err.Error() != "во время прошлого расчёта пост изменился, а заявка осталась прежней. Удалите событие из хроники и попросите автора отправить исправленный пост с игровой датой в тот же топик" {
 		t.Fatalf("lagging input must refuse with a meaningful error, got %v", err)
 	}
 	if len(fm.sent) != sent1 {
