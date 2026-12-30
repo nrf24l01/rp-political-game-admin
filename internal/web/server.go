@@ -78,7 +78,7 @@ type Options struct {
 // Server owns the loopback HTTP listener of the admin panel.
 type Server struct {
 	opt  Options
-	sess *sessions
+	deny *denylist
 	lim  *limiter
 	Hub  *Hub
 	srv  *http.Server
@@ -89,7 +89,7 @@ func New(opt Options) *Server {
 	if opt.Now == nil {
 		opt.Now = time.Now
 	}
-	s := &Server{opt: opt, sess: newSessions(opt.Cfg.WebSessionTTL), lim: newLimiter(5, 5*time.Minute), Hub: newHub()}
+	s := &Server{opt: opt, deny: newDenylist(), lim: newLimiter(5, 5*time.Minute), Hub: newHub()}
 	mux := http.NewServeMux()
 
 	// Static frontend: the built Vue app; / serves index.html, assets by
@@ -212,19 +212,90 @@ func (s *Server) index(files http.Handler) http.HandlerFunc {
 
 var sub2, _ = fs.Sub(dist, "static/dist")
 
-// current returns the live session for the request cookie.
+// current returns the account view for the request cookie token, rebuilt from
+// the signed claims: nothing is stored server-side, so a session survives a
+// restart of the process. An invalid, expired or logged-out token clears the
+// cookie and answers 401 through the caller.
 func (s *Server) current(w http.ResponseWriter, r *http.Request) (*session, bool) {
 	c, err := r.Cookie(sessionCookie)
-	if err != nil {
+	if err != nil || c.Value == "" {
 		return nil, false
 	}
-	sess, ok := s.sess.get(c.Value)
+	return s.authToken(w, r, c.Value)
+}
+
+// authToken validates one cookie token: the signature under the matched
+// account's derived key, the lifetime, the account still configured and the
+// logout denylist. A token past half its TTL is reissued with the same CSRF
+// secret, so active work slides the expiry forward exactly like the sliding
+// sessions it replaces. The Telegram id of the audit always comes from the
+// configured account, never from the token.
+func (s *Server) authToken(w http.ResponseWriter, r *http.Request, token string) (*session, bool) {
+	claims, password, tgID, ok := s.verify(token)
 	if !ok {
 		clearSessionCookie(w)
 		return nil, false
 	}
-	return sess, true
+	if s.deny.has(claims.JTI) {
+		clearSessionCookie(w)
+		return nil, false
+	}
+	// Sliding lifetime: a remaining time below half the TTL reissues the
+	// token; the cookie failure keeps the old one and the next request
+	// retries.
+	ttl := s.opt.Cfg.WebSessionTTL
+	if ttl > 0 && (time.Duration(claims.Expires-s.now().Unix())*time.Second)*2 < ttl {
+		s.issue(w, r, claims.Login, password, claims.CSRF)
+	}
+	return &session{Login: claims.Login, CSRF: claims.CSRF,
+		TelegramID: tgID, JTI: claims.JTI, Expires: time.Unix(claims.Expires, 0)}, true
 }
+
+// verify checks the token against every configured account's derived key and
+// returns the claims with the matched account's credentials: a removed
+// account's tokens fail here before anything else runs.
+func (s *Server) verify(token string) (tokenClaims, string, int64, bool) {
+	now := s.now()
+	for _, a := range s.accounts() {
+		if c, err := jwtParse(jwtKey(a.Login, string(a.Password)), token, now); err == nil && c.Login == a.Login {
+			return c, string(a.Password), a.TelegramID, true
+		}
+	}
+	return tokenClaims{}, "", 0, false
+}
+
+// accounts lists every panel account: the primary one plus web.users.
+func (s *Server) accounts() []config.WebAccount {
+	accounts := make([]config.WebAccount, 0, 1+len(s.opt.Cfg.WebUsers))
+	accounts = append(accounts, config.WebAccount{Login: s.opt.Cfg.WebLogin,
+		Password: s.opt.Cfg.WebPassword, TelegramID: s.opt.Cfg.Admin})
+	accounts = append(accounts, s.opt.Cfg.WebUsers...)
+	return accounts
+}
+
+// issue signs and sets one fresh token for the account: a new jti, the given
+// CSRF secret and the configured lifetime. The secret is returned for the
+// login response.
+func (s *Server) issue(w http.ResponseWriter, r *http.Request, login, password, csrf string) error {
+	now := s.now()
+	ttl := s.opt.Cfg.WebSessionTTL
+	c := tokenClaims{Login: login, CSRF: csrf}
+	jti, err := randomID()
+	if err != nil {
+		return err
+	}
+	c.JTI = jti
+	c.Issued, c.Expires = now.Unix(), now.Add(ttl).Unix()
+	tok, err := jwtIssue(jwtKey(login, password), c)
+	if err != nil {
+		return err
+	}
+	setSessionCookie(w, tok, ttl, r.TLS != nil)
+	return nil
+}
+
+// now is the configured clock.
+func (s *Server) now() time.Time { return s.opt.Now() }
 
 // hostKey carries the acting web account's Telegram id through the context
 // so game operations audit the real initiator.

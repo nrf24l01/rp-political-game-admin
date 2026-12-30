@@ -107,20 +107,24 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, http.StatusBadRequest, "неверный запрос")
 		return
 	}
-	tgID, ok := s.account(req.Login, req.Password)
-	if !ok {
+	if _, ok := s.account(req.Login, req.Password); !ok {
 		s.lim.fail(key)
 		s.fail(w, http.StatusUnauthorized, "неверный логин или пароль")
 		return
 	}
 	s.lim.reset(key)
-	id, sess, err := s.sess.new(req.Login, tgID)
+	// The signing key derives from the credentials just verified: the token
+	// survives restarts for as long as the password stands.
+	csrf, err := randomID()
 	if err != nil {
 		s.fail(w, http.StatusInternalServerError, "внутренняя ошибка")
 		return
 	}
-	setSessionCookie(w, id, s.opt.Cfg.WebSessionTTL, r.TLS != nil)
-	s.writeJSON(w, http.StatusOK, map[string]any{"login": sess.Login, "csrf": sess.CSRF})
+	if err := s.issue(w, r, req.Login, req.Password, csrf); err != nil {
+		s.fail(w, http.StatusInternalServerError, "внутренняя ошибка")
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"login": req.Login, "csrf": csrf})
 }
 
 // subtleCompare is constant-time equality that tolerates unequal lengths
@@ -147,15 +151,17 @@ func splitHost(addr string) (string, string, error) {
 	return addr, "", nil
 }
 
-// logout drops the server session and clears the cookie.
+// logout clears the cookie and drops the token id into the denylist until
+// its own expiry, so the remembered cookie is not enough to come back.
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(sessionCookie); err == nil {
-		sess, ok := s.sess.get(c.Value)
-		if ok && !csrfOK(r, sess) {
-			s.fail(w, http.StatusForbidden, "csrf")
-			return
+	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
+		if claims, _, _, ok := s.verify(c.Value); ok {
+			if !csrfOK(r, &session{CSRF: claims.CSRF}) {
+				s.fail(w, http.StatusForbidden, "csrf")
+				return
+			}
+			s.deny.add(claims.JTI, time.Unix(claims.Expires, 0))
 		}
-		s.sess.drop(c.Value)
 	}
 	clearSessionCookie(w)
 	s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -169,6 +175,18 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"login": sess.Login, "csrf": sess.CSRF})
+}
+
+// accountByLogin re-resolves one configured account by its login only: the
+// Telegram binding of the audit comes from here, and a login removed from the
+// config loses its tokens even before they expire.
+func (s *Server) accountByLogin(login string) (string, int64, bool) {
+	for _, a := range s.accounts() {
+		if a.Login == login {
+			return string(a.Password), a.TelegramID, true
+		}
+	}
+	return "", 0, false
 }
 
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {

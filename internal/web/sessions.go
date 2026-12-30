@@ -1,7 +1,7 @@
 // Package web is the admin panel for the game host: a small HTTP server with
-// cookie sessions, CSRF protection and a REST+SSE API over the game modules.
-// It binds only to the configured loopback address and serves the embedded
-// Vue build. The package owns no game rules.
+// stateless JWT cookie sessions, CSRF protection and a REST+SSE API over the
+// game modules. It binds only to the configured loopback address and serves
+// the embedded Vue build. The package owns no game rules.
 package web
 
 import (
@@ -14,88 +14,58 @@ import (
 
 const sessionCookie = "web_session"
 
-// session is a server-side session. Only the random ID travels in a cookie;
-// the store keeps the CSRF secret and the owner.
+// session is the account view the handlers see, rebuilt from the cookie
+// token on every request. Nothing here is stored server-side.
 type session struct {
-	Login    string
-	CSRF     string
-	Created  time.Time
-	LastSeen time.Time
+	Login string
+	CSRF  string
 	// TelegramID links the account to a trusted Telegram host for audit.
-	// It is resolved at login from the configured account list.
+	// It is resolved from the configured account list, never from the token.
 	TelegramID int64
+	// JTI and Expires serve the logout denylist: the id is dropped until the
+	// token's own lifetime ends.
+	JTI     string
+	Expires time.Time
 }
 
-// sessions is an in-memory store with TTL sweeping. Sessions do not survive a
-// restart, which is acceptable for a single-host admin panel.
-type sessions struct {
-	mu  sync.Mutex
-	m   map[string]*session
-	ttl time.Duration
+// denylist is the in-memory logout list: token ids dropped until their own
+// expiry. A restart forgets it; the browser cookie is already cleared, so a
+// remembered token alone is not enough to come back.
+type denylist struct {
+	mu sync.Mutex
+	m  map[string]time.Time
 }
 
-func newSessions(ttl time.Duration) *sessions {
-	return &sessions{m: map[string]*session{}, ttl: ttl}
+func newDenylist() *denylist { return &denylist{m: map[string]time.Time{}} }
+
+// add drops one token id until its expiry.
+func (d *denylist) add(jti string, exp time.Time) {
+	d.mu.Lock()
+	d.m[jti] = exp
+	d.mu.Unlock()
 }
 
-func (s *sessions) new(login string, telegramID int64) (id string, sess *session, err error) {
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return "", nil, err
-	}
-	id = base64.RawURLEncoding.EncodeToString(raw)
-	csrf := make([]byte, 32)
-	if _, err := rand.Read(csrf); err != nil {
-		return "", nil, err
-	}
-	// Separate sessions per account: each login gets its own session and its
-	// own CSRF secret.
-	sess = &session{Login: login, TelegramID: telegramID, CSRF: base64.RawURLEncoding.EncodeToString(csrf), Created: time.Now(), LastSeen: time.Now()}
-	s.mu.Lock()
-	s.m[id] = sess
-	s.mu.Unlock()
-	return id, sess, nil
-}
-
-func (s *sessions) get(id string) (*session, bool) {
-	if id == "" {
-		return nil, false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	sess, ok := s.m[id]
-	if !ok {
-		return nil, false
-	}
-	if time.Since(sess.LastSeen) > s.ttl {
-		delete(s.m, id)
-		return nil, false
-	}
-	sess.LastSeen = time.Now()
-	return sess, true
-}
-
-func (s *sessions) drop(id string) {
-	s.mu.Lock()
-	delete(s.m, id)
-	s.mu.Unlock()
-}
-
-// sweep drops expired sessions; the server calls it from a ticker.
-func (s *sessions) sweep() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for id, sess := range s.m {
-		if time.Since(sess.LastSeen) > s.ttl {
-			delete(s.m, id)
+// has reports whether the id is logged out and sweeps expired entries.
+func (d *denylist) has(jti string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := time.Now()
+	for id, exp := range d.m {
+		if now.After(exp) {
+			delete(d.m, id)
 		}
 	}
+	_, ok := d.m[jti]
+	return ok
 }
 
-func (s *sessions) size() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.m)
+// randomID returns a url-safe 32-byte id.
+func randomID() (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
 // limiter bounds failed logins per remote address. Successful login resets the
@@ -151,9 +121,9 @@ func (l *limiter) reset(key string) {
 
 // setSessionCookie writes the session cookie with HttpOnly and SameSite=Lax.
 // The panel is loopback-only, so Secure stays off unless the request is TLS.
-func setSessionCookie(w http.ResponseWriter, id string, ttl time.Duration, secure bool) {
+func setSessionCookie(w http.ResponseWriter, token string, ttl time.Duration, secure bool) {
 	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookie, Value: id, Path: "/", HttpOnly: true,
+		Name: sessionCookie, Value: token, Path: "/", HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, Secure: secure,
 		MaxAge: int(ttl / time.Second),
 	})

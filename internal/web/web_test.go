@@ -254,17 +254,18 @@ func TestSessionExpiryAndLogout(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("session should work: %d", rec.Code)
 	}
-	// Force expiry by rewinding LastSeen through a fresh store with tiny TTL.
-	s2 := New(Options{Cfg: config.Game{WebEnabled: true, WebLogin: "h", WebPassword: "p", WebSessionTTL: -time.Second}, Provider: &stubProvider{}})
-	cookie2, _ := login(t, s2, "h", "p")
+	// Force expiry: the token is issued with a one-hour lifetime, so a
+	// request two hours later answers 401.
+	s2 := New(Options{Cfg: testCfg(), Provider: &stubProvider{},
+		Now: func() time.Time { return time.Now().Add(2 * time.Hour) }})
+	cookie2, _ := login(t, s)
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest("GET", "/api/overview", nil)
 	req.AddCookie(cookie2)
 	s2.ServeHTTPLite(rec, req)
 	if rec.Code != 401 {
 		t.Fatalf("expired session must be 401, got %d", rec.Code)
-	}
-	// Logout drops the server-side session.
+	} // Logout drops the token id into the denylist.
 	cookie3, csrf := login(t, s)
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest("POST", "/api/logout", nil)
@@ -280,6 +281,85 @@ func TestSessionExpiryAndLogout(t *testing.T) {
 	s.ServeHTTPLite(rec, req)
 	if rec.Code != 401 {
 		t.Fatalf("session must be dead after logout, got %d", rec.Code)
+	}
+}
+
+// A login survives a restart: a fresh server with the same config accepts the
+// same cookie, with the same CSRF secret, without any new login.
+func TestSessionSurvivesRestart(t *testing.T) {
+	s := newTestServer(&stubProvider{})
+	cookie, csrf := login(t, s)
+	s2 := newTestServer(&stubProvider{})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/overview", nil)
+	req.AddCookie(cookie)
+	s2.ServeHTTPLite(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("session lost after restart: %d", rec.Code)
+	}
+	// The CSRF secret must survive too: a mutating call with the old token
+	// and the old secret reaches the provider on the new server.
+	body, _ := json.Marshal(SandboxBattleRequest{PartyA: "DE", PartyB: "FR", BriefA: "a", BriefB: "b"})
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/api/battle/sandbox", bytes.NewReader(body))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	s2.ServeHTTPLite(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("csrf lost after restart: %d", rec.Code)
+	}
+}
+
+// A token past half its TTL is refreshed: the response sets a new cookie and
+// the session keeps sliding, with the same CSRF secret.
+func TestSessionSlidesOnActivity(t *testing.T) {
+	// Login on the normal clock; the request comes when 2/3 of the hour is
+	// gone, so the remaining 20 minutes are below half the TTL.
+	issued := newTestServer(&stubProvider{})
+	cookie, _ := login(t, issued)
+	s := New(Options{Cfg: testCfg(), Provider: &stubProvider{},
+		Now: func() time.Time { return time.Now().Add(40 * time.Minute) }})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/overview", nil)
+	req.AddCookie(cookie)
+	s.ServeHTTPLite(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("sliding session should work: %d", rec.Code)
+	}
+	var refreshed bool
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookie && c.Value != "" && c.Value != cookie.Value {
+			refreshed = true
+		}
+	}
+	if !refreshed {
+		t.Fatal("active session did not refresh the cookie")
+	}
+}
+
+// A login removed from the config loses its tokens immediately, even before
+// they expire.
+func TestSessionDiesWithItsAccount(t *testing.T) {
+	cfg := testCfg()
+	cfg.WebUsers = []config.WebAccount{{Login: "deputy", Password: config.Secret("p2"), TelegramID: 900}}
+	s := New(Options{Cfg: cfg, Provider: &stubProvider{}})
+	cookie, _ := login(t, s, "deputy", "p2")
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/overview", nil)
+	req.AddCookie(cookie)
+	s.ServeHTTPLite(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("extra account should work: %d", rec.Code)
+	}
+	// The restart drops the account from the config.
+	cfg.WebUsers = nil
+	s2 := New(Options{Cfg: cfg, Provider: &stubProvider{}})
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "/api/overview", nil)
+	req.AddCookie(cookie)
+	s2.ServeHTTPLite(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("removed account must be 401, got %d", rec.Code)
 	}
 }
 
