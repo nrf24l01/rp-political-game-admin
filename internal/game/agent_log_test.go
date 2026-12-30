@@ -20,10 +20,13 @@ const agentJobID = "33333333-3333-3333-3333-333333333333"
 
 // insertAgentJob stores one accepted extract job so the journal rows can be
 // joined with their job status and, for extract, the message id of the input.
+// The input id is the question input key (a random UUID); the event
+// reference E<msg>.<rev> lives in the dedup column and may carry negative
+// Telegram message ids.
 func insertAgentJob(t *testing.T, db *pgxpool.Pool) {
 	t.Helper()
 	_, err := db.Exec(context.Background(), `insert into job(id,game_id,kind,dedup,input_id,expected,status,bundle_version,expires_at,generation,meta,wire)
-		values($1,1,'extract','agent-trace-dedup','E77.3','{}','accepted','1936.v1',now()+interval '1 day',1,'{}','\x')`, agentJobID)
+		values($1,1,'extract','E-77.3','aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee','{}','accepted','1936.v1',now()+interval '1 day',1,'{}','\x')`, agentJobID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +92,7 @@ func TestAgentTraceJournal(t *testing.T) {
 		toolRow.ParentAttemptID != parent || toolRow.JobStatus != "accepted" {
 		t.Fatalf("tool row wrong: %+v", toolRow)
 	}
-	if toolRow.MsgID == nil || *toolRow.MsgID != 77 {
+	if toolRow.MsgID == nil || *toolRow.MsgID != -77 {
 		t.Fatalf("extract msg id not joined: %+v", toolRow.MsgID)
 	}
 	if httpRow.ToolName != "" || httpRow.ParentAttemptID != "" || httpRow.TraceID != trace ||

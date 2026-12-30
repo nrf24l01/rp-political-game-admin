@@ -53,6 +53,7 @@ func TestRecorderToolRecords(t *testing.T) {
 		t.Fatal("begin returned no id")
 	}
 	rec.FinishTool(ctx, id, "answer", "read_state", "call-9", ParentOf(ctx), "ok",
+		`{"keys":["k"],"api_key":"sk-secret-123456"}`,
 		`{"state":"ok","api_key":"sk-secret-123456"}`, "", 120*time.Millisecond)
 	if len(records) != 2 {
 		t.Fatalf("records = %d", len(records))
@@ -74,8 +75,14 @@ func TestRecorderToolRecords(t *testing.T) {
 	if finish.Status != "ok" || finish.FinishedAt == nil || finish.DurationMS < 120 {
 		t.Fatalf("finish outcome wrong: %+v", finish)
 	}
-	if !strings.Contains(begin.RequestBody, "[redacted]") || strings.Contains(begin.RequestBody, "sk-secret-123456") {
-		t.Fatalf("arguments not redacted: %s", begin.RequestBody)
+	// The finish upsert must not wipe the stored arguments.
+	if finish.RequestBody != begin.RequestBody || finish.RequestBody == "" {
+		t.Fatalf("finish lost the arguments: %+v", finish)
+	}
+	for _, r := range records {
+		if !strings.Contains(r.RequestBody, "[redacted]") || strings.Contains(r.RequestBody, "sk-secret-123456") {
+			t.Fatalf("arguments not redacted: %s", r.RequestBody)
+		}
 	}
 	if !strings.Contains(finish.ResponseBody, "[redacted]") || strings.Contains(finish.ResponseBody, "sk-secret-123456") {
 		t.Fatalf("result not redacted: %s", finish.ResponseBody)
@@ -88,6 +95,31 @@ func TestRecorderToolRecords(t *testing.T) {
 	}
 }
 
+// A tool call id must not smuggle the literal API key into the metadata.
+func TestRecorderToolIDSecretRedacted(t *testing.T) {
+	var records []Record
+	rec := NewRecorder("m", "sk-literal-key-987654", func(_ context.Context, v any) {
+		if r, ok := v.(Record); ok {
+			records = append(records, r)
+		}
+	})
+	ctx := WithTrace(WithParent(context.Background()), "job-1")
+	id := rec.BeginTool(ctx, "answer", "read_state", "call-sk-literal-key-987654-9", "", "{}")
+	rec.FinishTool(ctx, id, "answer", "read_state", "call-sk-literal-key-987654-9", "",
+		"ok", "{}", `{"page":1}`, "", time.Millisecond)
+	if len(records) != 2 {
+		t.Fatalf("records = %d", len(records))
+	}
+	for _, r := range records {
+		if strings.Contains(r.ToolCallID, "sk-literal-key-987654") {
+			t.Fatalf("secret leaked through the tool id: %+v", r)
+		}
+		if r.ToolCallID == "" {
+			t.Fatalf("tool id lost entirely: %+v", r)
+		}
+	}
+}
+
 // A recorder without a sink or a missing recorder never blocks the caller.
 func TestRecorderToolNoSink(t *testing.T) {
 	var rec *Recorder
@@ -95,7 +127,7 @@ func TestRecorderToolNoSink(t *testing.T) {
 	if id != "" {
 		t.Fatal("nil recorder returned an id")
 	}
-	rec.FinishTool(context.Background(), "x", "answer", "read_state", "call-9", "", "ok", "{}", "", time.Second)
+	rec.FinishTool(context.Background(), "x", "answer", "read_state", "call-9", "", "ok", "{}", `{"page":1}`, "", time.Second)
 	empty := NewRecorder("m", "", nil)
 	if empty.BeginTool(context.Background(), "answer", "read_state", "call-9", "", "{}") != "" {
 		t.Fatal("sinkless recorder returned an id")
