@@ -71,7 +71,6 @@ func run(ctx context.Context, l *app.Lifecycle, cfg config.Engine) error {
 	if err != nil {
 		return app.Fail("provider.invalid_config", false, err)
 	}
-
 	l.Register("provider", func(context.Context) error {
 		if !provider.Healthy(model) {
 			return errors.New("provider_unavailable")
@@ -93,7 +92,7 @@ func run(ctx context.Context, l *app.Lifecycle, cfg config.Engine) error {
 	// Background journal delivery outlives the model calls that spawned it:
 	// shutdown waits for it within the bounded grace period.
 	l.OnShutdown(waitJournal(&journal))
-	svc := &engine.Service{Model: model, Bus: l.Bus, Config: limits}
+	svc := &engine.Service{Model: model, Bus: l.Bus, Config: limits, Journal: provider.JournalOf(model)}
 	return engine.RunSandbox(ctx, l.Bus, svc)
 }
 

@@ -358,33 +358,42 @@ func (r *Repo) RenameTitle(ctx context.Context, tx pgx.Tx, code, title string) e
 // around — begin→finish→repeat begin keeps the final outcome.
 func (r *Repo) StoreLLMCall(ctx context.Context, tx pgx.Tx, id string, started time.Time, finished *time.Time,
 	model, stage, task, status string, httpStatus int, reqBody, respBody, errMsg string,
-	tokensIn, tokensOut int, cost *float64, durationMS int, reqParts, respParts int) error {
+	tokensIn, tokensOut int, cost *float64, durationMS int, reqParts, respParts int,
+	traceID, toolCallID, toolName, parentAttemptID string) error {
 	if finished != nil {
 		// Finish (or any terminal outcome) always wins.
 		_, err := tx.Exec(ctx, `insert into llm_call(attempt_id,started_at,finished_at,model,stage,task,status,http_status,
-				request_body,response_body,error,tokens_in,tokens_out,cost_usd,duration_ms,request_parts,response_parts)
-			values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+				request_body,response_body,error,tokens_in,tokens_out,cost_usd,duration_ms,request_parts,response_parts,
+				trace_id,tool_call_id,tool_name,parent_attempt_id)
+			values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
 			on conflict (attempt_id) do update set started_at=excluded.started_at, finished_at=excluded.finished_at,
 				model=excluded.model, stage=excluded.stage, task=excluded.task, status=excluded.status,
 				http_status=excluded.http_status, request_body=excluded.request_body,
 				response_body=excluded.response_body, error=excluded.error, tokens_in=excluded.tokens_in,
 				tokens_out=excluded.tokens_out, cost_usd=excluded.cost_usd, duration_ms=excluded.duration_ms,
-				request_parts=excluded.request_parts, response_parts=excluded.response_parts`,
+				request_parts=excluded.request_parts, response_parts=excluded.response_parts,
+				trace_id=excluded.trace_id, tool_call_id=excluded.tool_call_id,
+				tool_name=excluded.tool_name, parent_attempt_id=excluded.parent_attempt_id`,
 			id, started, finished, model, stage, task, status, httpStatus,
-			reqBody, respBody, errMsg, tokensIn, tokensOut, cost, durationMS, reqParts, respParts)
+			reqBody, respBody, errMsg, tokensIn, tokensOut, cost, durationMS, reqParts, respParts,
+			traceID, toolCallID, toolName, parentAttemptID)
 		return err
 	}
 	// A start record only fills a gap: it never overrides a real outcome.
 	_, err := tx.Exec(ctx, `insert into llm_call(attempt_id,started_at,finished_at,model,stage,task,status,http_status,
-			request_body,response_body,error,tokens_in,tokens_out,cost_usd,duration_ms,request_parts,response_parts)
-		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+			request_body,response_body,error,tokens_in,tokens_out,cost_usd,duration_ms,request_parts,response_parts,
+			trace_id,tool_call_id,tool_name,parent_attempt_id)
+		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
 		on conflict (attempt_id) do nothing`,
 		id, started, finished, model, stage, task, status, httpStatus,
-		reqBody, respBody, errMsg, tokensIn, tokensOut, cost, durationMS, reqParts, respParts)
+		reqBody, respBody, errMsg, tokensIn, tokensOut, cost, durationMS, reqParts, respParts,
+		traceID, toolCallID, toolName, parentAttemptID)
 	return err
 }
 
-// LLMCallRow is a list view: no bodies, only the row metadata.
+// LLMCallRow is a list view: no bodies, only the row metadata. The agent
+// timeline linkage (trace, tool identity, parent attempt) and the job join
+// (status, extract message id) are optional and empty when not applicable.
 type LLMCallRow struct {
 	AttemptID  string    `json:"attempt_id"`
 	StartedAt  time.Time `json:"started_at"`
@@ -398,20 +407,49 @@ type LLMCallRow struct {
 	CostUSD    *float64  `json:"cost_usd"`
 	DurationMS int       `json:"duration_ms"`
 	Error      string    `json:"error,omitempty"`
+	TraceID    string    `json:"trace_id,omitempty"`
+	ToolCallID string    `json:"tool_call_id,omitempty"`
+	ToolName   string    `json:"tool_name,omitempty"`
+	// The HTTP attempt whose response carried this tool call.
+	ParentAttemptID string `json:"parent_attempt_id,omitempty"`
+	// job.status when the trace resolves to a job, else empty.
+	JobStatus string `json:"job_status,omitempty"`
+	// The message id of an extract job input (input_id "E<msg>.<rev>").
+	MsgID *int64 `json:"msg_id,omitempty"`
 }
 
+// listLLMCallsColumns is the shared projection of the list and the detail
+// query: the job join resolves the task status and, for extract jobs, the
+// message id from the input reference.
+const listLLMCallsColumns = `c.attempt_id,c.started_at,c.model,c.stage,c.task,c.status,coalesce(c.http_status,0),
+		c.tokens_in,c.tokens_out,c.cost_usd,c.duration_ms,c.error,
+		c.trace_id,c.tool_call_id,c.tool_name,c.parent_attempt_id,
+		coalesce(j.status::text,''),
+		case when j.kind='extract' then (regexp_match(j.input_id, '^E([0-9]+)\.'))[1]::bigint end`
+
+const listLLMCallsFrom = `from llm_call c left join job j on j.id::text = c.trace_id`
+
+func scanLLMCallRow(row scanner, into *LLMCallRow) error {
+	return row.Scan(&into.AttemptID, &into.StartedAt, &into.Model, &into.Stage, &into.Task,
+		&into.Status, &into.HTTPStatus, &into.TokensIn, &into.TokensOut, &into.CostUSD,
+		&into.DurationMS, &into.Error, &into.TraceID, &into.ToolCallID, &into.ToolName,
+		&into.ParentAttemptID, &into.JobStatus, &into.MsgID)
+}
+
+// scanner is the row interface shared by pgx query rows and query-row.
+type scanner interface{ Scan(dest ...any) error }
+
 // ListLLMCalls returns rows newest first with filters and pagination.
-func (r *Repo) ListLLMCalls(ctx context.Context, q Pool, from, to time.Time, stage, task, status string, limit, offset int) ([]LLMCallRow, error) {
-	rows, err := q.Query(ctx, `select attempt_id,started_at,model,stage,task,status,coalesce(http_status,0),
-			tokens_in,tokens_out,cost_usd,duration_ms,error
-		from llm_call
-		where ($1::timestamptz is null or started_at>=$1)
-			and ($2::timestamptz is null or started_at<=$2)
-			and ($3='' or stage=$3)
-			and ($4='' or task=$4)
-			and ($5='' or status=$5)
-		order by started_at desc limit $6 offset $7`,
-		nullableTS(from), nullableTS(to), stage, task, status, limit, offset)
+func (r *Repo) ListLLMCalls(ctx context.Context, q Pool, from, to time.Time, stage, task, status, traceID string, limit, offset int) ([]LLMCallRow, error) {
+	rows, err := q.Query(ctx, `select `+listLLMCallsColumns+` `+listLLMCallsFrom+`
+		where ($1::timestamptz is null or c.started_at>=$1)
+			and ($2::timestamptz is null or c.started_at<=$2)
+			and ($3='' or c.stage=$3)
+			and ($4='' or c.task=$4)
+			and ($5='' or c.status=$5)
+			and ($6='' or c.trace_id=$6)
+		order by c.started_at desc limit $7 offset $8`,
+		nullableTS(from), nullableTS(to), stage, task, status, traceID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -419,8 +457,7 @@ func (r *Repo) ListLLMCalls(ctx context.Context, q Pool, from, to time.Time, sta
 	out := []LLMCallRow{}
 	for rows.Next() {
 		var row LLMCallRow
-		if err := rows.Scan(&row.AttemptID, &row.StartedAt, &row.Model, &row.Stage, &row.Task,
-			&row.Status, &row.HTTPStatus, &row.TokensIn, &row.TokensOut, &row.CostUSD, &row.DurationMS, &row.Error); err != nil {
+		if err := scanLLMCallRow(rows, &row); err != nil {
 			return nil, err
 		}
 		out = append(out, row)
@@ -451,12 +488,14 @@ type LLMCallFull struct {
 // GetLLMCall returns one full record with its expected part counts.
 func (r *Repo) GetLLMCall(ctx context.Context, q Pool, id string) (LLMCallFull, error) {
 	var c LLMCallFull
-	err := q.QueryRow(ctx, `select attempt_id,started_at,finished_at,model,stage,task,status,coalesce(http_status,0),
-			request_body,response_body,error,tokens_in,tokens_out,cost_usd,duration_ms,request_parts,response_parts
-		from llm_call where attempt_id=$1`, id).
-		Scan(&c.AttemptID, &c.StartedAt, &c.FinishedAt, &c.Model, &c.Stage, &c.Task, &c.Status,
-			&c.HTTPStatus, &c.RequestBody, &c.ResponseBody, &c.Error, &c.TokensIn, &c.TokensOut,
-			&c.CostUSD, &c.DurationMS, &c.requestParts, &c.responseParts)
+	err := q.QueryRow(ctx, `select `+listLLMCallsColumns+`,
+			c.request_body,c.response_body,c.finished_at,c.request_parts,c.response_parts
+		`+listLLMCallsFrom+` where c.attempt_id=$1`, id).
+		Scan(&c.AttemptID, &c.StartedAt, &c.Model, &c.Stage, &c.Task,
+			&c.Status, &c.HTTPStatus, &c.TokensIn, &c.TokensOut, &c.CostUSD,
+			&c.DurationMS, &c.Error, &c.TraceID, &c.ToolCallID, &c.ToolName,
+			&c.ParentAttemptID, &c.JobStatus, &c.MsgID,
+			&c.RequestBody, &c.ResponseBody, &c.FinishedAt, &c.requestParts, &c.responseParts)
 	return c, err
 }
 
