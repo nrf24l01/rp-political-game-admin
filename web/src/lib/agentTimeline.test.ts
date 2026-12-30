@@ -3,7 +3,8 @@
 // пропущенные результаты, ошибки), записи реальных инструментов и старые логи.
 import { test, expect } from 'bun:test'
 import {
-  buildTimeline, toolStepsFor, runTitle, type TimelineRun,
+  buildTimeline, toolStepsFor, runTitle, runTools, statusOfRecord,
+  type TimelineRun, type ToolStep,
 } from './agentTimeline'
 import type { LLMCallRow, LLMCallFull } from './api'
 
@@ -150,7 +151,7 @@ test('статус запуска: ошибка попытки и выполня
   expect(err[0].status).toBe('error')
   const run = buildTimeline([
     row({ attempt_id: 'a1', trace_id: 't1' }),
-    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', tool_name: 't', parent_attempt_id: 'a1', trace_id: 't1', job_status: 'running' }),
+    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', tool_name: 't', parent_attempt_id: 'a1', trace_id: 't1', job_status: 'sending' }),
   ])[0]
   expect(run.status).toBe('running')
 })
@@ -159,4 +160,98 @@ test('runTitle и msg_id запуска', () => {
   const run = buildTimeline([row({ attempt_id: 'a1', stage: 'battle', trace_id: 't1', msg_id: 42 })])[0]
   expect(run.msgId).toBe(42)
   expect(runTitle(run)).toContain('Бой')
+})
+
+test('buildTimeline: пустая строка trace_id — старые записи, по attempt_id', () => {
+  const runs = buildTimeline([
+    row({ attempt_id: 'a1', trace_id: '' }),
+    row({ attempt_id: 'a2', trace_id: '' }),
+  ])
+  expect(runs).toHaveLength(2)
+})
+
+test('runTools: повторённый контекст следующей попытки не дублирует вызовы', () => {
+  // Попытка A вызвала c1; попытка B в истории повторяет c1 и добавляет c3.
+  const bodyA = JSON.stringify({
+    messages: [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '{"n":1}' },
+    ],
+  })
+  const bodyB = JSON.stringify({
+    messages: [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '{"n":1}' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c3', type: 'function', function: { name: 'read_map', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c3', content: '{"map":true}' },
+    ],
+  })
+  const run = buildTimeline([
+    row({ attempt_id: 'a1', trace_id: 't1', started_at: '2026-12-30T10:00:00Z' }),
+    row({ attempt_id: 'a2', trace_id: 't1', started_at: '2026-12-30T10:00:10Z' }),
+  ])[0]
+  const tools = runTools(run, {
+    a1: full({ attempt_id: 'a1', request_body: bodyA, response_body: '{}' }),
+    a2: full({ attempt_id: 'a2', request_body: bodyB, response_body: '{}' }),
+  })
+  expect((tools.get('a1') as ToolStep[]).map((t) => t.id)).toEqual(['c1'])
+  const b = tools.get('a2') as ToolStep[]
+  // c1 уже показан на попытке A — в B только новый c3.
+  expect(b.map((t) => t.id)).toEqual(['c3'])
+})
+
+test('runTools: тело ранней попытки без вызовов — вызов B не скрывается', () => {
+  // c1 известен только из B: ранняя попытка его не содержала, скрывать не по чему.
+  const bodyB = JSON.stringify({
+    messages: [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '{"n":1}' },
+    ],
+  })
+  const run = buildTimeline([
+    row({ attempt_id: 'a1', trace_id: 't1', started_at: '2026-12-30T10:00:00Z' }),
+    row({ attempt_id: 'a2', trace_id: 't1', started_at: '2026-12-30T10:00:10Z' }),
+  ])[0]
+  const tools = runTools(run, { a2: full({ attempt_id: 'a2', request_body: bodyB, response_body: '{}' }) })
+  expect(tools.get('a1')).toHaveLength(0)
+  expect((tools.get('a2') as ToolStep[]).map((t) => t.id)).toEqual(['c1'])
+})
+
+test('runTools: одна попытка — повторённый контекст внутри тела не дублируется', () => {
+  const dup = JSON.stringify({
+    messages: [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '{"n":1}' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '{"n":1}' },
+    ],
+  })
+  const run = buildTimeline([row({ attempt_id: 'a1', trace_id: 't1' })])[0]
+  const tools = runTools(run, { a1: full({ request_body: dup, response_body: '{}' }) })
+  expect(tools.get('a1')).toHaveLength(1)
+})
+
+test('статусы вызова: job_status игры, незавершённые записи не успех', () => {
+  const mk = (over: Partial<LLMCallRow>) =>
+    statusOfRecord(row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', parent_attempt_id: 'a1', ...over }))
+  expect(mk({ job_status: 'queued' })).toBe('running')
+  expect(mk({ job_status: 'sending' })).toBe('running')
+  expect(mk({ job_status: 'done' })).toBe('ok')
+  expect(mk({ job_status: 'failed' })).toBe('error')
+  expect(mk({ job_status: 'stale' })).toBe('error')
+  expect(mk({ status: 'incomplete' })).toBe('missing')
+  expect(mk({ status: 'timeout' })).toBe('error')
+  // Задача выполняется, но завершённый вызов остаётся завершённым.
+  const run = buildTimeline([
+    row({ attempt_id: 'a1', trace_id: 't1' }),
+    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', tool_name: 't', parent_attempt_id: 'a1', trace_id: 't1', job_status: 'done' }),
+    row({ attempt_id: 'a2', trace_id: 't1', status: 'running' }),
+  ])[0]
+  expect(run.status).toBe('running')
+  expect(statusOfRecord(run.steps[0].toolRecords[0])).toBe('ok')
+})
+
+test('статус запуска: незавершённая попытка — не успех', () => {
+  const run = buildTimeline([row({ attempt_id: 'a1', status: 'incomplete', trace_id: 't1' })])[0]
+  expect(run.status).toBe('incomplete')
 })

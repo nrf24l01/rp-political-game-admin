@@ -6,8 +6,8 @@ import FieldList from './FieldList.vue'
 import RawJson from './RawJson.vue'
 import CopyBtn from './CopyBtn.vue'
 
-const props = defineProps<{ step: ToolStep; open: boolean }>()
-const emit = defineEmits<{ toggle: [] }>()
+const props = defineProps<{ step: ToolStep; open: boolean; bodyError?: string }>()
+const emit = defineEmits<{ toggle: []; retry: [] }>()
 
 const STATUS: Record<ToolStep['status'], { text: string; cls: string }> = {
   ok: { text: 'Готово', cls: 'altl-dot-ok' },
@@ -66,8 +66,12 @@ function toggle() {
           <CopyBtn v-if="step.resultText" :text="step.resultText" />
         </div>
         <p v-if="step.status === 'missing'" class="altl-dim altl-missing">Результат не записан.</p>
-        <p v-else-if="step.status === 'running'" class="altl-dim">Выполняется…</p>
+        <p v-else-if="step.status === 'running' && !bodyError" class="altl-dim">Выполняется…</p>
         <p v-else-if="resultEmpty" class="altl-dim">Пустой ответ.</p>
+        <p v-else-if="bodyError && !step.loaded" class="altl-error">
+          Не удалось загрузить тело: {{ bodyError }}
+          <button class="btn small" type="button" @click="emit('retry')">Повторить</button>
+        </p>
         <FieldList v-else-if="resultNodes.length" :nodes="resultNodes" />
         <p v-else-if="step.resultText" class="altl-plain mono">{{ step.resultText }}</p>
         <p v-else-if="!step.loaded" class="altl-dim">Тело ответа ещё не загружено.</p>
@@ -92,7 +96,10 @@ function toggle() {
   transition: transform 0.15s ease; flex: none;
 }
 .altl-tool-open .altl-chevron { transform: rotate(90deg); }
-.altl-tool-name { font-family: ui-monospace, 'Cascadia Mono', Menlo, monospace; font-size: 13px; flex: none; }
+.altl-tool-name {
+  font-family: ui-monospace, 'Cascadia Mono', Menlo, monospace; font-size: 13px; flex: none;
+  max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .altl-tool-preview {
   color: var(--text-dim); font-size: 12px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

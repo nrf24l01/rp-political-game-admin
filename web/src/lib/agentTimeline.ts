@@ -1,15 +1,16 @@
 // Лента работы ИИ: группировка обращений к модели в запуски (по trace_id,
-// без него — по attempt_id) и сборка шагов инструментов. Связь результатов
-// с вызовами — только по идентификаторам (tool_call id), никогда по имени,
-// времени или порядку: ответы могут приходить в обратном порядке, контекст
-// может повторяться. Записи с tool_call_id — реальные вызовы инструментов,
-// parent_attempt_id указывает на HTTP-попытку модели; их request_body — это
-// аргументы, response_body — выход, модельным запросом они не считаются.
+// без него — по attempt_id; пустая строка trace_id — старые записи) и сборка
+// шагов инструментов. Связь результатов с вызовами — только по
+// идентификаторам (tool_call id), никогда по имени, времени или порядку:
+// ответы могут приходить в обратном порядке, контекст может повторяться.
+// Записи с tool_call_id — реальные вызовы инструментов, parent_attempt_id
+// указывает на HTTP-попытку модели; их request_body — это аргументы,
+// response_body — выход, модельным запросом они не считаются.
 import type { LLMCallRow, LLMCallFull } from './api'
 import { parseRequest, parseResponse } from './llmlog'
 
 export type ToolStatus = 'ok' | 'missing' | 'running' | 'error'
-export type RunStatus = 'ok' | 'running' | 'error'
+export type RunStatus = 'ok' | 'running' | 'error' | 'incomplete'
 
 export interface ToolStep {
   /** Идентификатор вызова инструмента (tool_call id). */
@@ -50,19 +51,36 @@ export function isToolRecord(r: LLMCallRow): boolean {
   return !!r.tool_call_id
 }
 
+/** Активна ли задача по состоянию записи (job_status игры / статус попытки). */
 function attemptUnfinished(r: LLMCallFull | null, row: LLMCallRow): boolean {
   if (r) return !r.finished_at || r.status === 'running'
   return row.status === 'running'
 }
 
-function statusOfRecord(r: LLMCallRow): ToolStatus {
-  if (r.job_status === 'running' || r.status === 'running') return 'running'
-  if (r.status === 'error' || r.status === 'timeout' || r.job_status === 'error') return 'error'
+/** Статус вызова инструмента. job_status игры: queued/sending/done/failed/stale. */
+export function statusOfRecord(r: LLMCallRow): ToolStatus {
+  if (r.job_status === 'queued' || r.job_status === 'sending') return 'running'
+  if (r.job_status === 'failed' || r.job_status === 'stale') return 'error'
+  if (r.status === 'error' || r.status === 'timeout') return 'error'
+  if (r.status === 'incomplete') return 'missing'
+  if (r.status === 'running') return 'running'
   return 'ok'
 }
 
+/** Человекочитаемый статус выполнения вызова игрой — отдельно от HTTP-статуса. */
+export function jobStatusText(r: LLMCallRow): string {
+  switch (r.job_status) {
+    case 'queued': return 'в очереди'
+    case 'sending': return 'отправляется'
+    case 'done': return 'принято игрой'
+    case 'failed': return 'отклонено игрой'
+    case 'stale': return 'устарело'
+    default: return ''
+  }
+}
+
 function recordToToolStep(r: LLMCallRow, body: LLMCallFull | undefined): ToolStep {
-  return {
+  const t: ToolStep = {
     id: r.tool_call_id ?? '',
     name: r.tool_name ?? '',
     status: statusOfRecord(r),
@@ -75,11 +93,18 @@ function recordToToolStep(r: LLMCallRow, body: LLMCallFull | undefined): ToolSte
     error: r.error ?? '',
     record: r,
   }
+  if (t.loaded && t.status !== 'error') {
+    // Аргументы и выход записи: request_body=args, response_body=выход.
+    t.argsJson = tryParse(t.argsText)
+    t.resultJson = tryParse(t.resultText)
+  }
+  return t
 }
 
 /** Группирует строки журнала в запуски: по trace_id, иначе по attempt_id. */
 export function buildTimeline(rows: LLMCallRow[]): TimelineRun[] {
-  const keyOf = (r: LLMCallRow) => (rows.some((x) => x.trace_id) ? (r.trace_id ?? 'attempt:' + r.attempt_id) : 'attempt:' + r.attempt_id)
+  const hasTrace = rows.some((r) => r.trace_id)
+  const keyOf = (r: LLMCallRow) => (hasTrace && r.trace_id ? r.trace_id : 'attempt:' + r.attempt_id)
   const groups = new Map<string, LLMCallRow[]>()
   for (const r of rows) {
     const k = keyOf(r)
@@ -101,8 +126,9 @@ export function buildTimeline(rows: LLMCallRow[]): TimelineRun[] {
     }
     steps.sort((a, b) => a.row.started_at.localeCompare(b.row.started_at))
     let status: RunStatus = 'ok'
-    if (grp.some((r) => statusOfRecord(r) === 'error' || (r.error && r.status !== 'ok'))) status = 'error'
+    if (grp.some((r) => !isToolRecord(r) && (r.status === 'error' || r.status === 'timeout' || (r.error && r.status !== 'ok')))) status = 'error'
     else if (grp.some((r) => statusOfRecord(r) === 'running' || r.status === 'running')) status = 'running'
+    else if (grp.some((r) => r.status === 'incomplete')) status = 'incomplete'
     runs.push({
       key,
       traceId: grp.find((r) => r.trace_id)?.trace_id ?? null,
@@ -115,40 +141,60 @@ export function buildTimeline(rows: LLMCallRow[]): TimelineRun[] {
   return runs.sort((a, b) => b.startedAt.localeCompare(a.startedAt))
 }
 
+function tryParse(text: string): unknown | null {
+  const t = text.trim()
+  if (!t.startsWith('{') && !t.startsWith('[')) return null
+  try { return JSON.parse(t) } catch { return null }
+}
+
 /**
  * Шаги инструментов одной попытки. Новые записи берутся из toolRecords
  * (тела — из recordFulls по attempt_id записи); для старых логов шаги
  * выводятся из тел попытки: assistant.tool_calls и role=tool связываются
- * только по id. Уже покрытые записями вызовы не дублируются.
+ * только по id. Уже покрытые записями и переданные в skip идентификаторы
+ * не дублируются.
  */
 export function toolStepsFor(
   step: TimelineStep,
   full: LLMCallFull | null,
   recordFulls: Record<string, LLMCallFull | undefined>,
+  skip?: Set<string>,
 ): ToolStep[] {
-  const out: ToolStep[] = step.toolRecords.map((r) => {
+  const out: ToolStep[] = []
+  const covered = new Set<string>(skip ?? [])
+  for (const r of step.toolRecords) {
     const t = recordToToolStep(r, recordFulls[r.attempt_id])
-    if (t.loaded && !t.error) {
-      // Аргументы и выход записи: request_body=args, response_body=выход.
-      t.argsJson = tryParse(t.argsText)
-      t.resultJson = tryParse(t.resultText)
-    }
-    return t
-  })
-  const covered = new Set(out.map((t) => t.id).filter(Boolean))
+    if (t.id && covered.has(t.id)) continue
+    covered.add(t.id)
+    out.push(t)
+  }
   if (step.kind === 'model' && full) {
     for (const d of derivedToolSteps(step, full)) {
       if (d.id && covered.has(d.id)) continue
+      covered.add(d.id)
       out.push(d)
     }
   }
   return out
 }
 
-function tryParse(text: string): unknown | null {
-  const t = text.trim()
-  if (!t.startsWith('{') && !t.startsWith('[')) return null
-  try { return JSON.parse(t) } catch { return null }
+/**
+ * Шаги инструментов всего запуска по порядку: вызов, уже показанный на
+ * более раннем шаге (повторённый контекст следующей попытки), не повторяется.
+ * Возвращает карту «attempt_id → шаги».
+ */
+export function runTools(
+  run: TimelineRun,
+  fulls: Record<string, LLMCallFull | undefined>,
+): Map<string, ToolStep[]> {
+  const seen = new Set<string>()
+  const out = new Map<string, ToolStep[]>()
+  for (const step of run.steps) {
+    const tools = toolStepsFor(step, fulls[step.row.attempt_id] ?? null, fulls, seen)
+    for (const t of tools) if (t.id) seen.add(t.id)
+    out.set(step.row.attempt_id, tools)
+  }
+  return out
 }
 
 /** Старые логи: вызовы из тела попытки, результаты — строго по id. */
@@ -196,8 +242,9 @@ function derivedToolSteps(step: TimelineStep, full: LLMCallFull): ToolStep[] {
 /** Заголовок запуска: стадия первой попытки. */
 export function runTitle(run: TimelineRun): string {
   const STAGE_SHORT: Record<string, string> = {
-    extract: 'Извлечение', npc_plan: 'План НПС', npc_select: 'Выбор НПС', npc_write: 'Приказ НПС',
-    battle: 'Бой', answer: 'Ответ', review: 'Проверка', tagsuggest: 'Тег',
+    event_date: 'Дата события', extract: 'Извлечение', npc_plan: 'План НПС',
+    npc_select: 'Выбор НПС', npc_write: 'Приказ НПС', battle: 'Бой',
+    answer: 'Ответ', review: 'Проверка', tagsuggest: 'Тег',
   }
   const stage = run.steps[0]?.row.stage ?? ''
   return STAGE_SHORT[stage] ?? stage
