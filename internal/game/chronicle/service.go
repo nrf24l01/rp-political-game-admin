@@ -49,6 +49,9 @@ type Post struct {
 	// replay the chronicle from cached extractions: the model is never asked
 	// again for already accepted revisions.
 	Dated bool
+	// Silent marks a web-originated revision: the re-queued extract of the
+	// revision must never arm a Telegram reaction, whatever the origin.
+	Silent bool
 }
 type Projection struct {
 	World   domain.World
@@ -229,8 +232,9 @@ func (s *Service) AppendPost(ctx context.Context, tx pgx.Tx, p Post) error {
 	metrics.Messages.WithLabelValues(p.Origin, event).Inc()
 	audit.PublicPost(p.ID, rev+1, head, p.Origin, strconv.FormatInt(p.User, 10), p.Day, event, len(p.Body), p.Update)
 	// A web event is synthetic: its id is negative and no reaction is
-	// possible on a message that does not exist in the chat.
-	notify := p.ID > 0 && p.Origin != "import" && !p.Void
+	// possible on a message that does not exist in the chat. A silent web
+	// correction never arms a reaction either.
+	notify := p.ID > 0 && p.Origin != "import" && !p.Void && !p.Silent
 	if p.Dated {
 		// Late insertion or edit of a dated post never re-asks the model for
 		// accepted revisions: cached extractions are replayed, only missing
@@ -286,6 +290,25 @@ func (s *Service) Replay(ctx context.Context, tx pgx.Tx, head int64) error {
 // of the whole batch publishes the snapshot. Concurrent pending positions are
 // safe: the supersede above removes them and this fold rebuilds everything.
 func (s *Service) replayChronicle(ctx context.Context, tx pgx.Tx, head, notify int64) error {
+	return s.replay(ctx, tx, head, notify, nil)
+}
+
+// ReExtract re-runs, on an explicit host action only, the extraction of one
+// active revision — accepted, empty or failed before. The stored parse of
+// exactly this revision is ignored (the post goes back to the model), every
+// other post of the chronicle replays from its cached extraction through the
+// ordinary Apply path, and only the selected revision enters the extract
+// queue in its chronological position, with Notify off: no reaction is ever
+// sent. The previous published snapshot stays readable until the new one is
+// published by the job (or its last cached ref); the game day of the post is
+// kept, so a repeat never moves the calendar.
+func (s *Service) ReExtract(ctx context.Context, tx pgx.Tx, head, msg, rev int64) error {
+	return s.replay(ctx, tx, head, 0, &postgres.PostRef{Msg: msg, Rev: rev})
+}
+
+// replay is replayChronicle with an optional cache hole: the one revision
+// whose stored parse must be ignored and re-asked from the model.
+func (s *Service) replay(ctx context.Context, tx pgx.Tx, head, notify int64, hole *postgres.PostRef) error {
 	gen, err := s.Repo.BumpGeneration(ctx, tx)
 	if err != nil {
 		return err
@@ -305,15 +328,23 @@ func (s *Service) replayChronicle(ctx context.Context, tx pgx.Tx, head, notify i
 	if err != nil {
 		return err
 	}
-	audit.Rebuild(gen, head, len(posts), "dated_event")
+	kind := "dated_event"
+	if hole != nil {
+		kind = "reprocess"
+	}
+	audit.Rebuild(gen, head, len(posts), kind)
 	if len(posts) == 0 {
 		// Empty end of history is safe: nothing to fold, calendar untouched.
 		return s.publishSnapshot(ctx, tx, head, state)
 	}
-	// Cached parses are read before the generation moves.
+	// Cached parses are read before the generation moves; the hole revision
+	// is deliberately left uncached: it is the one the model re-runs.
 	cache := make([]*pb.Extraction, len(posts))
 	cached := 0
 	for i, p := range posts {
+		if hole != nil && p.Msg == hole.Msg && p.Rev == hole.Rev {
+			continue
+		}
 		x, err := s.cachedExtraction(ctx, tx, p.Msg, p.Rev)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue

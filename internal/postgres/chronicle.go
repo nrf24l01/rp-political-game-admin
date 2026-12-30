@@ -66,7 +66,9 @@ func (r *Repo) InsertInitialProjection(ctx context.Context, tx pgx.Tx, state []b
 	return err
 }
 
-// RevisionState is the newest stored revision of one public message.
+// RevisionState is the newest stored revision of one public message. The
+// origin, author, country and historical tag ride along so a web correction
+// can create the next revision without losing attribution.
 type RevisionState struct {
 	Rev       int64
 	Body, Day string
@@ -75,13 +77,19 @@ type RevisionState struct {
 	UpdateID  int64
 	Voided    bool
 	Dated     bool
+	AuthorID  int64
+	Origin    string
+	Country   string
+	SenderTag string
 }
 
 func (r *Repo) LastRevisionState(ctx context.Context, tx pgx.Tx, msg int64) (RevisionState, error) {
 	var s RevisionState
-	err := tx.QueryRow(ctx, `select rev,body,posted_at,edited_at,game_day::text,update_id,voided,dated
+	err := tx.QueryRow(ctx, `select rev,body,posted_at,edited_at,game_day::text,update_id,voided,dated,
+			coalesce(author_id,0),origin,coalesce(country,''),coalesce(sender_tag,'')
 		from pub_revision where game_id=1 and msg_id=$1 order by rev desc limit 1`, msg).
-		Scan(&s.Rev, &s.Body, &s.Sent, &s.Edited, &s.Day, &s.UpdateID, &s.Voided, &s.Dated)
+		Scan(&s.Rev, &s.Body, &s.Sent, &s.Edited, &s.Day, &s.UpdateID, &s.Voided, &s.Dated,
+			&s.AuthorID, &s.Origin, &s.Country, &s.SenderTag)
 	return s, err
 }
 

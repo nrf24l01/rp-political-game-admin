@@ -26,6 +26,7 @@ type Provider interface {
 	Events(ctx context.Context, f EventFilter) (any, error)
 	AddEvent(ctx context.Context, req AddEventRequest) (any, error)
 	RetryExtract(ctx context.Context, req RetryExtractRequest) (any, error)
+	EventAction(ctx context.Context, req EventActionRequest) (any, error)
 	Countries(ctx context.Context) (any, error)
 	AssignCountry(ctx context.Context, code string, playerID int64) error
 	SetCountryActive(ctx context.Context, code string, active bool) error
@@ -114,6 +115,7 @@ func New(opt Options) *Server {
 	mux.HandleFunc("GET /api/events", auth(s.events))
 	mux.HandleFunc("POST /api/events", auth(s.mutate(s.opt.Provider.AddEvent)))
 	mux.HandleFunc("POST /api/events/retry-extract", auth(s.mutate(s.opt.Provider.RetryExtract)))
+	mux.HandleFunc("POST /api/events/action", auth(s.mutate(s.opt.Provider.EventAction)))
 	mux.HandleFunc("GET /api/countries", auth(s.data(s.opt.Provider.Countries)))
 	mux.HandleFunc("POST /api/countries/{code}/assign", auth(s.country(s.assignCountry)))
 	mux.HandleFunc("POST /api/countries/{code}/active", auth(s.country(s.countryActive)))

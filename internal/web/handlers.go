@@ -33,6 +33,8 @@ type EventFilter struct {
 	From    string `json:"from"`
 	To      string `json:"to"`
 	Limit   int    `json:"limit"`
+	// MsgID jumps to one event: the deep-link filter from the AI journal.
+	MsgID int64 `json:"msg_id"`
 }
 
 // AddEventRequest is a manual host correction: an event with a source. It may
@@ -172,9 +174,10 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
+	msgID, _ := strconv.ParseInt(q.Get("msg_id"), 10, 64)
 	out, err := s.opt.Provider.Events(r.Context(), EventFilter{
 		Country: q.Get("country"), Query: q.Get("query"),
-		From: q.Get("from"), To: q.Get("to"), Limit: limit,
+		From: q.Get("from"), To: q.Get("to"), Limit: limit, MsgID: msgID,
 	})
 	if err != nil {
 		s.fail(w, http.StatusBadRequest, safeMessage(err))
