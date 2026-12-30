@@ -13,11 +13,15 @@ export interface MsgView {
   role: string
   /** Имя инструмента / tool_call_id для role=tool. */
   name: string
+  /** tool_call_id сообщения role=tool — единственная надёжная связь с вызовом. */
+  toolCallId: string
   text: string
   /** Распознанный вложенный объект задачи (для user-сообщений). */
   input: Record<string, unknown> | null
   /** Распознанный JSON результата (для role=tool). */
   resultJson: unknown | null
+  /** Вызовы инструментов, запрошенные этим сообщением assistant. */
+  toolCalls: ToolCallView[]
 }
 
 export interface RequestView {
@@ -32,6 +36,8 @@ export interface RequestView {
 }
 
 export interface ToolCallView {
+  /** Идентификатор вызова; связывается с tool_call_id результата только по нему. */
+  id: string
   name: string
   args: string
   argsJson: unknown | null
@@ -40,6 +46,8 @@ export interface ToolCallView {
 export interface ResponseView {
   /** Финальный текст ответа модели. */
   content: string
+  /** reasoning_content провайдера для этого шага, если он был возвращён. */
+  reasoning: string
   /** Распознанный JSON внутри content (effects/unresolved, battle, review, npc, answer). */
   contentJson: unknown | null
   toolCalls: ToolCallView[]
@@ -75,6 +83,24 @@ function parseObject(text: string): Record<string, unknown> | null {
   }
 }
 
+function toolCallsOf(rec: Record<string, unknown>): ToolCallView[] {
+  const out: ToolCallView[] = []
+  if (!Array.isArray(rec.tool_calls)) return out
+  for (const tc of rec.tool_calls) {
+    if (!tc || typeof tc !== 'object') continue
+    const fn = (tc as Record<string, unknown>).function as Record<string, unknown> | undefined
+    if (!fn) continue
+    const args = asString(fn.arguments)
+    out.push({
+      id: String((tc as Record<string, unknown>).id ?? ''),
+      name: String(fn.name ?? ''),
+      args,
+      argsJson: tryParseAny(args),
+    })
+  }
+  return out
+}
+
 /** Разбирает request_body: инструкции, все сообщения и список инструментов. */
 export function parseRequest(body: string): RequestView {
   const empty: RequestView = { system: '', messages: [], tools: [], parsed: false }
@@ -103,7 +129,15 @@ export function parseRequest(body: string): RequestView {
         ? (unwrapped.input as Record<string, unknown>)
         : unwrapped
       const resultJson = role === 'tool' ? tryParseAny(text) : null
-      messages.push({ role, name: String(rec.name ?? rec.tool_call_id ?? ''), text, input, resultJson })
+      messages.push({
+        role,
+        name: String(rec.name ?? rec.tool_call_id ?? ''),
+        toolCallId: role === 'tool' ? String(rec.tool_call_id ?? '') : '',
+        text,
+        input,
+        resultJson,
+        toolCalls: role === 'assistant' ? toolCallsOf(rec) : [],
+      })
     }
   }
   const tools: ToolDef[] = []
@@ -130,7 +164,7 @@ function tryParseAny(text: string): unknown | null {
 /** Разбирает response_body: текст ответа, вызовы инструментов и статистику. */
 export function parseResponse(body: string): ResponseView {
   const empty: ResponseView = {
-    content: '', contentJson: null, toolCalls: [], finishReason: '', usage: null, parsed: false,
+    content: '', reasoning: '', contentJson: null, toolCalls: [], finishReason: '', usage: null, parsed: false,
   }
   if (!body) return empty
   let v: unknown
@@ -145,16 +179,10 @@ export function parseResponse(body: string): ResponseView {
   const first = choices[0] as Record<string, unknown> | undefined
   const msg = (first?.message ?? null) as Record<string, unknown> | null
   const content = msg ? textOf(msg.content) : ''
-  const toolCalls: ToolCallView[] = []
-  if (msg && Array.isArray(msg.tool_calls)) {
-    for (const tc of msg.tool_calls) {
-      if (!tc || typeof tc !== 'object') continue
-      const fn = (tc as Record<string, unknown>).function as Record<string, unknown> | undefined
-      if (!fn) continue
-      const args = asString(fn.arguments)
-      toolCalls.push({ name: String(fn.name ?? ''), args, argsJson: tryParseAny(args) })
-    }
-  }
+  const reasoning = msg
+    ? (typeof msg.reasoning_content === 'string' ? msg.reasoning_content : typeof msg.reasoning === 'string' ? msg.reasoning : '')
+    : ''
+  const toolCalls: ToolCallView[] = msg ? toolCallsOf(msg) : []
   let usage: ResponseView['usage'] = null
   if (obj.usage && typeof obj.usage === 'object') {
     const u = obj.usage as Record<string, unknown>
@@ -166,6 +194,7 @@ export function parseResponse(body: string): ResponseView {
   }
   return {
     content,
+    reasoning,
     contentJson: tryParseAny(content),
     toolCalls,
     finishReason: String(first?.finish_reason ?? ''),
@@ -387,6 +416,12 @@ export function buildToolNodes(json: unknown): FieldNode[] {
   }
   if (!json || typeof json !== 'object') return []
   return buildNodes(json as Record<string, unknown>)
+}
+
+/** Краткая однострочная сводка аргументов вызова для строки ленты. */
+export function argsPreview(json: unknown | null): string {
+  if (json == null || typeof json !== 'object' || Array.isArray(json)) return ''
+  return shortSummary(json as Record<string, unknown>, false)
 }
 
 /** Один шаг инструмента для показа: имя и аргументы. */

@@ -1,0 +1,162 @@
+// Тесты ленты: группировка запусков, сопоставление вызовов инструментов
+// только по идентификаторам (ответы в обратном порядке, повторы контекста,
+// пропущенные результаты, ошибки), записи реальных инструментов и старые логи.
+import { test, expect } from 'bun:test'
+import {
+  buildTimeline, toolStepsFor, runTitle, type TimelineRun,
+} from './agentTimeline'
+import type { LLMCallRow, LLMCallFull } from './api'
+
+function row(over: Partial<LLMCallRow>): LLMCallRow {
+  return {
+    attempt_id: 'a1', started_at: '2026-12-30T10:00:00Z', model: 'deepseek', stage: 'extract',
+    task: 'extract', status: 'ok', http_status: 200, tokens_in: 10, tokens_out: 5,
+    cost_usd: null, duration_ms: 100, ...over,
+  }
+}
+
+function full(over: Partial<LLMCallFull>): LLMCallFull {
+  return { ...row({}), request_body: '', response_body: '', finished_at: '2026-12-30T10:00:01Z', ...over }
+}
+
+// Старый лог: попытка, в запросе которой модель вызвала два инструмента,
+// а результаты пришли в обратном порядке.
+const oldBody = JSON.stringify({
+  messages: [
+    { role: 'system', content: 'инструкция' },
+    { role: 'user', content: '{"input":{"source":{"text":"пост"}}}' },
+    { role: 'assistant', content: null, tool_calls: [
+      { id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{"date":"1936-01-02"}' } },
+      { id: 'c2', type: 'function', function: { name: 'search_events', arguments: '{"query":"флот"}' } },
+    ] },
+    { role: 'tool', name: 'search_events', tool_call_id: 'c2', content: '{"hits":2}' },
+    { role: 'tool', name: 'read_state', tool_call_id: 'c1', content: '{"facts":[]}' },
+  ],
+  tools: [],
+})
+
+test('buildTimeline: одна задача по trace_id объединяет стадии и попытки', () => {
+  const runs = buildTimeline([
+    row({ attempt_id: 'a1', stage: 'extract', trace_id: 't1' }),
+    row({ attempt_id: 'a2', stage: 'battle', started_at: '2026-12-30T10:00:05Z', trace_id: 't1' }),
+    row({ attempt_id: 'a3', trace_id: 't2' }),
+  ])
+  expect(runs).toHaveLength(2)
+  const t1 = runs.find((r) => r.traceId === 't1') as TimelineRun
+  expect(t1.steps).toHaveLength(2)
+  expect(t1.steps[0].row.attempt_id).toBe('a1')
+  expect(t1.steps[1].row.stage).toBe('battle')
+})
+
+test('buildTimeline: без trace_id каждая попытка — отдельный запуск', () => {
+  const runs = buildTimeline([row({ attempt_id: 'a1' }), row({ attempt_id: 'a2' })])
+  expect(runs).toHaveLength(2)
+})
+
+test('buildTimeline: записи инструментов с tool_call_id не считаются модельными запросами', () => {
+  const runs = buildTimeline([
+    row({ attempt_id: 'a1', trace_id: 't1' }),
+    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', tool_name: 'read_state', parent_attempt_id: 'a1', trace_id: 't1', job_status: 'done' }),
+    row({ attempt_id: 'a1#tc1', tool_call_id: 'c2', tool_name: 'search_events', parent_attempt_id: 'a1', trace_id: 't1', job_status: 'done' }),
+  ])
+  const run = runs[0]
+  expect(run.steps).toHaveLength(1)
+  const tools = toolStepsFor(run.steps[0], null, {})
+  expect(tools).toHaveLength(2)
+  expect(tools[0]).toMatchObject({ id: 'c1', name: 'read_state', status: 'ok', loaded: false })
+  // Родитель неизвестен → отдельный шаг, не потерялся.
+  const orphan = buildTimeline([row({ attempt_id: 'x', tool_call_id: 'z', tool_name: 't', job_status: 'done' })])
+  expect(orphan[0].steps).toHaveLength(1)
+  expect(orphan[0].steps[0].kind).toBe('tool')
+})
+
+test('toolStepsFor: старые логи связываются по id, ответы в обратном порядке', () => {
+  const runs = buildTimeline([row({ attempt_id: 'a1' })])
+  const tools = toolStepsFor(runs[0].steps[0], full({ request_body: oldBody, response_body: '{}' }), {})
+  expect(tools).toHaveLength(2)
+  // Порядок — по порядку вызовов модели, не по порядку результатов.
+  expect(tools.map((t) => t.id)).toEqual(['c1', 'c2'])
+  expect(tools[0]).toMatchObject({ name: 'read_state', resultJson: { facts: [] }, status: 'ok', loaded: true })
+  expect(tools[1]).toMatchObject({ name: 'search_events', resultJson: { hits: 2 }, status: 'ok' })
+})
+
+test('toolStepsFor: отсутствующий результат — «Результат не записан», незавершённый — «Выполняется»', () => {
+  const noResults = JSON.stringify({
+    messages: [
+      { role: 'assistant', content: null, tool_calls: [
+        { id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{}' } },
+        { id: 'c2', type: 'function', function: { name: 'search_events', arguments: '{}' } },
+      ] },
+    ],
+  })
+  const runs = buildTimeline([row({ attempt_id: 'a1', status: 'ok' })])
+  const done = toolStepsFor(runs[0].steps[0], full({ request_body: noResults, response_body: '{}' }), {})
+  expect(done.map((t) => t.status)).toEqual(['missing', 'missing'])
+
+  const runs2 = buildTimeline([row({ attempt_id: 'a1', status: 'running' })])
+  const active = toolStepsFor(runs2[0].steps[0], full({ request_body: noResults, finished_at: undefined, response_body: '' }), {})
+  expect(active[0].status).toBe('running')
+})
+
+test('toolStepsFor: повторённый контекст не дублирует шаги', () => {
+  // Один и тот же вызов встречается в сообщениях дважды (повтор контекста).
+  const dup = JSON.stringify({
+    messages: [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '{"n":1}' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '{"n":1}' },
+      { role: 'tool', tool_call_id: 'c1', content: '{"n":1}' },
+    ],
+  })
+  const runs = buildTimeline([row({ attempt_id: 'a1' })])
+  const tools = toolStepsFor(runs[0].steps[0], full({ request_body: dup, response_body: '{}' }), {})
+  expect(tools).toHaveLength(1)
+  expect(tools[0].id).toBe('c1')
+})
+
+test('toolStepsFor: новые записи и старые не дублируются, связь только по id', () => {
+  // Запись инструмента c1 есть, в теле старого формата — c1 и c2 без результата.
+  const runs = buildTimeline([
+    row({ attempt_id: 'a1', trace_id: 't1' }),
+    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', tool_name: 'read_state', parent_attempt_id: 'a1', trace_id: 't1', job_status: 'done' }),
+  ])
+  const tools = toolStepsFor(runs[0].steps[0], full({ request_body: oldBody, response_body: '{}' }), {})
+  expect(tools.map((t) => t.id)).toEqual(['c1', 'c2'])
+  // c1 — из записи (тело ещё не загружено), c2 — выведен из старого лога.
+  expect(tools[0].loaded).toBe(false)
+  expect(tools[1].loaded).toBe(true)
+  // Тело записи инструмента подставляется отдельно.
+  const withBody = toolStepsFor(runs[0].steps[0], null, { 'a1#tc0': full({ attempt_id: 'a1#tc0', request_body: '{"date":"1936-01-02"}', response_body: '{"facts":[]}' }) })
+  expect(withBody[0]).toMatchObject({ id: 'c1', loaded: true, argsJson: { date: '1936-01-02' }, resultJson: { facts: [] } })
+})
+
+test('toolStepsFor: соответствие не угадывается по имени', () => {
+  // Результат с именем инструмента, но чужим/пустым id — не связывается.
+  const tricky = JSON.stringify({
+    messages: [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{}' } }] },
+      { role: 'tool', name: 'search_events', tool_call_id: 'other', content: '{"x":1}' },
+    ],
+  })
+  const runs = buildTimeline([row({ attempt_id: 'a1', status: 'ok' })])
+  const tools = toolStepsFor(runs[0].steps[0], full({ request_body: tricky, response_body: '{}' }), {})
+  expect(tools).toHaveLength(1)
+  expect(tools[0].status).toBe('missing')
+})
+
+test('статус запуска: ошибка попытки и выполняющиеся вызовы', () => {
+  const err = buildTimeline([row({ attempt_id: 'a1', status: 'error', trace_id: 't1' }), row({ attempt_id: 'a2', trace_id: 't1' })])
+  expect(err[0].status).toBe('error')
+  const run = buildTimeline([
+    row({ attempt_id: 'a1', trace_id: 't1' }),
+    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', tool_name: 't', parent_attempt_id: 'a1', trace_id: 't1', job_status: 'running' }),
+  ])[0]
+  expect(run.status).toBe('running')
+})
+
+test('runTitle и msg_id запуска', () => {
+  const run = buildTimeline([row({ attempt_id: 'a1', stage: 'battle', trace_id: 't1', msg_id: 42 })])[0]
+  expect(run.msgId).toBe(42)
+  expect(runTitle(run)).toContain('Бой')
+})

@@ -1,14 +1,23 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, type LLMCallRow, type LLMCallFull } from '../lib/api'
-import { parseRequest, parseResponse, buildInputNodes, buildOutputNodes, buildToolNodes, type FieldNode } from '../lib/llmlog'
-import RawJson from '../components/llmlog/RawJson.vue'
+import {
+  parseRequest, parseResponse, buildInputNodes, buildOutputNodes,
+  type FieldNode, type RequestView, type ResponseView,
+} from '../lib/llmlog'
+import { buildTimeline, toolStepsFor, runTitle, type TimelineRun, type TimelineStep, type ToolStep } from '../lib/agentTimeline'
 import FieldList from '../components/llmlog/FieldList.vue'
+import RawJson from '../components/llmlog/RawJson.vue'
+import CopyBtn from '../components/llmlog/CopyBtn.vue'
+import ToolStepRow from '../components/llmlog/ToolStepRow.vue'
 
-const rows = ref<LLMCallRow[]>([])
-const detail = ref<LLMCallFull | null>(null)
+const listRows = ref<LLMCallRow[]>([])
+/** Строки открытого запуска (все попытки и вызовы инструментов по trace_id). */
+const feedRows = ref<LLMCallRow[] | null>(null)
+const fulls = ref<Record<string, LLMCallFull>>({})
 const loading = ref(false)
 const error = ref('')
+const loadError = ref('')
 const stage = ref('')
 const task = ref('')
 const status = ref('')
@@ -16,11 +25,33 @@ const from = ref('')
 const to = ref('')
 const offset = ref(0)
 const limit = 50
+const selectedKey = ref('')
+/** Раскрытые шаги инструментов: ключи «попытка:вызов» переживают обновление. */
+const expanded = reactive(new Set<string>())
 
-onMounted(load)
+const FILTER_KEY = 'llmlog-filters-v1'
+let timer: ReturnType<typeof setInterval> | undefined
 
-async function load() {
-  loading.value = true
+onMounted(() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(FILTER_KEY) ?? '{}') as Record<string, string>
+    if (saved.stage) stage.value = saved.stage
+    if (saved.task) task.value = saved.task
+    if (saved.status) status.value = saved.status
+    if (saved.from) from.value = saved.from
+    if (saved.to) to.value = saved.to
+  } catch { /* фильтры не обязательны */ }
+  load()
+  timer = setInterval(refresh, 15000)
+})
+onBeforeUnmount(() => { if (timer) clearInterval(timer) })
+
+watch([stage, task, status, from, to], () => {
+  try { localStorage.setItem(FILTER_KEY, JSON.stringify({ stage: stage.value, task: task.value, status: status.value, from: from.value, to: to.value })) } catch { /* ignore */ }
+})
+
+async function load(silent = false) {
+  if (!silent) loading.value = true
   try {
     const out = await api.llmCalls({
       stage: stage.value, task: task.value, status: status.value,
@@ -28,7 +59,7 @@ async function load() {
       to: to.value ? new Date(to.value).toISOString() : '',
       offset: offset.value, limit,
     })
-    rows.value = out.calls
+    listRows.value = out.calls
     error.value = ''
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'ошибка'
@@ -37,92 +68,171 @@ async function load() {
   }
 }
 
-async function open(id: string) {
+async function loadTrace(traceId: string) {
   try {
-    detail.value = await api.llmCall(id)
+    const out = await api.llmCalls({ trace_id: traceId, limit: 500 })
+    feedRows.value = out.calls
   } catch (e) {
-    error.value = e instanceof Error ? e.message : 'ошибка'
+    loadError.value = e instanceof Error ? e.message : 'ошибка'
   }
 }
 
-async function page(delta: number) {
-  offset.value = Math.max(0, offset.value + delta * limit)
-  await load()
+// ── Запуски ──────────────────────────────────────────────────────────────────
+
+const listRuns = computed(() => buildTimeline(listRows.value))
+const feedRuns = computed(() => buildTimeline(feedRows.value ?? listRows.value))
+const currentRun = computed(() => feedRuns.value.find((r) => r.key === selectedKey.value) ?? null)
+
+async function openRun(run: TimelineRun) {
+  selectedKey.value = run.key
+  loadError.value = ''
+  expanded.clear()
+  if (run.traceId) await loadTrace(run.traceId)
+  await refreshRun()
 }
 
-function statusBadge(s: string) {
-  if (s === 'ok') return 'ok'
-  if (s === 'incomplete') return 'warn'
-  return 'danger'
+function closeRun() {
+  selectedKey.value = ''
+  feedRows.value = null
+  expanded.clear()
 }
 
-// Понятная задача стадии: что модель делала в этом вызове.
+function unfinished(f: LLMCallFull | null, row: LLMCallRow): boolean {
+  if (f) return !f.finished_at || f.status === 'running'
+  return row.status === 'running'
+}
+
+async function fetchFull(id: string, force = false) {
+  if (!force && fulls.value[id]) return
+  try {
+    const f = await api.llmCall(id)
+    fulls.value = { ...fulls.value, [id]: f }
+  } catch { /* тело недоступно — показываем метаданные */ }
+}
+
+/** Тела попыток открытого запуска; незавершённые обновляются тихо. */
+async function refreshRun() {
+  const run = currentRun.value
+  if (!run) return
+  for (const s of run.steps) {
+    const f = fulls.value[s.row.attempt_id]
+    if (!f || unfinished(f, s.row)) await fetchFull(s.row.attempt_id, unfinished(f, s.row))
+  }
+}
+
+async function refresh() {
+  // Тихое обновление: позиция чтения и раскрытые строки сохраняются,
+  // неизменённые тела повторно не скачиваются.
+  if (loading.value) return
+  await load(true)
+  await refreshRun()
+}
+
+function toggleTool(step: TimelineStep, tool: ToolStep) {
+  const key = step.row.attempt_id + ':' + tool.id
+  if (expanded.has(key)) expanded.delete(key)
+  else {
+    expanded.add(key)
+    // Тела записи инструмента лениво: большие ответы не качаем без нужды.
+    if (tool.record) void fetchFull(tool.record.attempt_id)
+  }
+}
+
+// ── Разбор открытого запуска ────────────────────────────────────────────────
+
+const parsed = computed<Record<string, { req: RequestView; resp: ResponseView }>>(() => {
+  const out: Record<string, { req: RequestView; resp: ResponseView }> = {}
+  for (const s of currentRun.value?.steps ?? []) {
+    const f = fulls.value[s.row.attempt_id]
+    if (f) out[s.row.attempt_id] = { req: parseRequest(f.request_body), resp: parseResponse(f.response_body) }
+  }
+  return out
+})
+
+function stepParsed(s: TimelineStep) {
+  return parsed.value[s.row.attempt_id] ?? null
+}
+function stepFull(s: TimelineStep) {
+  return fulls.value[s.row.attempt_id] ?? null
+}
+function toolsOf(s: TimelineStep): ToolStep[] {
+  return toolStepsFor(s, stepFull(s), fulls.value)
+}
+
+/** Исходный пост и задача: первое user-сообщение с input первой попытки. */
+const source = computed(() => {
+  const run = currentRun.value
+  if (!run) return null
+  for (const s of run.steps) {
+    const p = stepParsed(s)
+    const taskMsg = p?.req.messages.find((m) => m.role === 'user' && m.input)
+    if (!taskMsg?.input) continue
+    const src = taskMsg.input.source
+    const text = src && typeof src === 'object' && !Array.isArray(src) && 'text' in src ? String((src as Record<string, unknown>).text) : ''
+    return { text, nodes: buildInputNodes(taskMsg.input) }
+  }
+  return null
+})
+
+function answerNodes(s: TimelineStep): FieldNode[] {
+  const p = stepParsed(s)
+  const j = p?.resp.contentJson
+  return j && typeof j === 'object' && !Array.isArray(j) ? buildOutputNodes(j as Record<string, unknown>) : []
+}
+
+// ── Оформление ───────────────────────────────────────────────────────────────
+
 const STAGE_TASKS: Record<string, string> = {
-  extract: 'Извлечение событий из сообщения игрока: модель читает источник и контекст, возвращает effects и unresolved.',
-  npc_plan: 'Планирование действий НПС: модель выбирает, что делает страна на игровую дату.',
-  npc_select: 'Выбор варианта поведения НПС из ограниченного списка.',
-  npc_write: 'Написание приказа НПС выбранным вариантом.',
-  battle: 'Арбитраж боя: модель сопоставляет заявки сторон A и B с подтверждённой историей и выносит исход.',
-  answer: 'Ответ на вопрос ведущего по публичной истории игры.',
-  review: 'Проверка черновика на противоречия истории перед публикацией.',
-  tagsuggest: 'Подсказка привязки тега игрока к стране.',
+  extract: 'Извлечение событий из сообщения игрока',
+  npc_plan: 'Планирование действий НПС',
+  npc_select: 'Выбор варианта поведения НПС',
+  npc_write: 'Написание приказа НПС',
+  battle: 'Арбитраж боя',
+  answer: 'Ответ на вопрос ведущего',
+  review: 'Проверка черновика',
+  tagsuggest: 'Подсказка привязки тега',
 }
-// Короткое имя стадии для таблицы.
 const STAGE_SHORT: Record<string, string> = {
   extract: 'Извлечение', npc_plan: 'План НПС', npc_select: 'Выбор НПС', npc_write: 'Приказ НПС',
   battle: 'Бой', answer: 'Ответ', review: 'Проверка', tagsuggest: 'Тег',
 }
 
-const parsedReq = computed(() => parseRequest(detail.value?.request_body ?? ''))
-const parsedResp = computed(() => parseResponse(detail.value?.response_body ?? ''))
-// Задача стадии: первое user-сообщение с вложенным input.
-const inputNodes = computed<FieldNode[]>(() => {
-  const task = parsedReq.value.messages.find((m) => m.role === 'user' && m.input)
-  return task?.input ? buildInputNodes(task.input) : []
-})
-// Дополнительные user-сообщения без input (повторы, текстовые задачи).
-const extraUserMsgs = computed(() =>
-  parsedReq.value.messages.filter((m) => m.role === 'user' && !m.input))
-// Результаты инструментов (role=tool) в читабельном виде.
-const toolResults = computed(() =>
-  parsedReq.value.messages
-    .map((m, i) => ({ m, i }))
-    .filter(({ m }) => m.role === 'tool')
-    .map(({ m, i }) => ({
-      name: m.name || `результат ${i + 1}`,
-      nodes: buildToolNodes(m.resultJson),
-      text: m.resultJson == null ? m.text : '',
-    })))
-const outputNodes = computed<FieldNode[]>(() => {
-  const j = parsedResp.value.contentJson
-  return j && typeof j === 'object' && !Array.isArray(j) ? buildOutputNodes(j as Record<string, unknown>) : []
-})
-const taskTitle = computed(() => {
-  const d = detail.value
-  if (!d) return ''
-  return STAGE_TASKS[d.stage] ?? `Стадия «${d.stage}»`
-})
-
-function fmtTokens(u: { prompt: number; completion: number; total: number } | null) {
-  return u ? `${u.total} (вход ${u.prompt}, выход ${u.completion})` : 'нет в ответе'
+function fmtTime(iso: string) {
+  return new Date(iso).toLocaleTimeString('ru')
 }
-
-function toolName(i: number, name: string) {
-  return `Вызов ${i + 1}: ${name || '(без имени)'}`
+function fmtDur(ms: number) {
+  return ms >= 1000 ? (ms / 1000).toFixed(1) + ' с' : ms + ' мс'
+}
+function fmtCost(usd: number | null) {
+  return usd != null ? '$' + usd.toFixed(4) : '—'
+}
+function runMeta(run: TimelineRun) {
+  const rows = run.steps.map((s) => s.row)
+  const tin = rows.reduce((a, r) => a + (r.tokens_in || 0), 0)
+  const tout = rows.reduce((a, r) => a + (r.tokens_out || 0), 0)
+  const cost = rows.reduce((a, r) => a + (r.cost_usd ?? 0), 0)
+  const dur = rows.reduce((a, r) => a + (r.duration_ms || 0), 0)
+  return { tin, tout, cost, dur }
+}
+function runStatusText(run: TimelineRun) {
+  return run.status === 'error' ? 'Ошибка' : run.status === 'running' ? 'Выполняется' : 'Завершено'
+}
+function toolKey(s: TimelineStep, t: ToolStep) {
+  return s.row.attempt_id + ':' + t.id
 }
 </script>
 
 <template>
-  <h1 class="page-title">Запросы к ИИ</h1>
+  <h1 class="page-title">Лента работы ИИ</h1>
   <p class="page-sub">
-    Журнал вызовов модели в читаемом виде: задача, входные данные, вызовы инструментов и ответ.
-    Полный JSON провайдера — в сворачиваемых деталях. Ключи и заголовки авторизации не сохраняются;
-    доступ только для ведущих, открытие записи фиксируется в аудите.
+    Последовательный ход задачи: исходное сообщение, рассуждения, вызовы инструментов и ответ модели.
+    Технические детали и сырые данные скрыты в раскрываемых блоках. Ключи и заголовки авторизации не
+    сохраняются; доступ только для ведущих, открытие записи фиксируется в аудите.
   </p>
 
   <div class="card">
     <div class="filters">
-      <select v-model="stage" @change="load">
+      <select v-model="stage" @change="load(); offset = 0">
         <option value="">Все стадии</option>
         <option value="extract">Извлечение событий</option>
         <option value="npc_plan">План НПС</option>
@@ -133,7 +243,7 @@ function toolName(i: number, name: string) {
         <option value="review">Проверка</option>
         <option value="tagsuggest">Подсказка тега</option>
       </select>
-      <select v-model="task" @change="load">
+      <select v-model="task" @change="load(); offset = 0">
         <option value="">Все задачи</option>
         <option value="extract">extract</option>
         <option value="npc">npc</option>
@@ -143,145 +253,206 @@ function toolName(i: number, name: string) {
         <option value="sandbox">sandbox</option>
         <option value="other">other</option>
       </select>
-      <select v-model="status" @change="load">
+      <select v-model="status" @change="load(); offset = 0">
         <option value="">Все результаты</option>
         <option value="ok">ok</option>
-        <option value="error">error</option>
-        <option value="timeout">timeout</option>
+        <option value="error">ошибки</option>
+        <option value="timeout">таймауты</option>
         <option value="incomplete">незавершённые</option>
       </select>
-      <input type="datetime-local" v-model="from" @change="load" />
-      <input type="datetime-local" v-model="to" @change="load" />
-      <button class="btn" @click="load">Обновить</button>
+      <input type="datetime-local" v-model="from" @change="load(); offset = 0" aria-label="С" />
+      <input type="datetime-local" v-model="to" @change="load(); offset = 0" aria-label="По" />
+      <button class="btn" @click="load()">Обновить</button>
     </div>
-    <p v-if="error" style="color: var(--danger)">{{ error }}</p>
-    <div class="llm-tablewrap" v-if="rows.length">
-      <table class="tbl">
-        <thead>
-          <tr><th>Время</th><th>Модель</th><th>Стадия</th><th>Статус</th><th>HTTP</th><th>Длит.</th><th>Токены</th><th>Стоимость</th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in rows" :key="r.attempt_id" style="cursor: pointer" @click="open(r.attempt_id)">
-            <td class="mono">{{ new Date(r.started_at).toLocaleString('ru') }}</td>
-            <td>{{ r.model }}</td>
-            <td>{{ STAGE_SHORT[r.stage] ?? r.stage }}</td>
-            <td><span class="badge" :class="statusBadge(r.status)">{{ r.status }}</span></td>
-            <td>{{ r.http_status || '—' }}</td>
-            <td>{{ r.duration_ms }} мс</td>
-            <td>{{ r.tokens_in || 0 }}/{{ r.tokens_out || 0 }}</td>
-            <td>{{ r.cost_usd != null ? '$' + r.cost_usd.toFixed(4) : '—' }}</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p v-else-if="!loading" class="dim">Записей нет. Журнал начинается с обновления процесса.</p>
+    <p v-if="error" class="altl-error">{{ error }}</p>
     <div class="row mt">
-      <button class="btn small" :disabled="offset === 0" @click="page(-1)">Назад</button>
-      <button class="btn small" :disabled="rows.length < limit" @click="page(1)">Далее</button>
+      <button class="btn small" :disabled="offset === 0" @click="offset = Math.max(0, offset - limit); load(true)">Назад</button>
+      <button class="btn small" :disabled="listRows.length < limit" @click="offset += limit; load(true)">Далее</button>
+      <span v-if="loading" class="dim altl-hint">Загрузка…</span>
     </div>
   </div>
 
-  <div v-if="detail" class="card">
-    <div class="llm-head">
-      <h3>{{ taskTitle }}</h3>
-      <button class="btn small" @click="detail = null">Закрыть</button>
-    </div>
-    <p class="dim mono llm-meta">
-      Попытка {{ detail.attempt_id }} · {{ new Date(detail.started_at).toLocaleString('ru') }}
-      → {{ detail.finished_at ? new Date(detail.finished_at).toLocaleTimeString('ru') : 'незавершена' }}
-      · модель {{ detail.model }} · статус {{ detail.status }} · HTTP {{ detail.http_status || '—' }}
-      · {{ detail.duration_ms }} мс
-    </p>
+  <div class="altl-layout">
+    <aside class="altl-runs" aria-label="Запуски">
+      <button
+        v-for="run in listRuns" :key="run.key" type="button"
+        class="altl-run" :class="{ 'altl-run-active': run.key === selectedKey }"
+        @click="openRun(run)"
+      >
+        <span class="altl-dot" :class="run.status === 'error' ? 'altl-dot-err' : run.status === 'running' ? 'altl-dot-run' : 'altl-dot-ok'"></span>
+        <span class="altl-run-main">
+          <span class="altl-run-title">{{ runTitle(run) }} · {{ runStatusText(run) }}</span>
+          <span class="altl-run-sub">
+            {{ new Date(run.startedAt).toLocaleString('ru') }}
+            <template v-if="run.steps.length > 1"> · {{ run.steps.length }} попытки</template>
+          </span>
+        </span>
+        <span class="altl-run-cost">{{ fmtCost(runMeta(run).cost) }}</span>
+      </button>
+      <p v-if="!listRuns.length && !loading" class="dim altl-hint">Записей нет. Журнал начинается с обновления процесса.</p>
+    </aside>
 
-    <div class="llm-stats">
-      <span>Токены по журналу: {{ detail.tokens_in || 0 }} вход / {{ detail.tokens_out || 0 }} выход</span>
-      <span>Токены по ответу: {{ fmtTokens(parsedResp.usage) }}</span>
-      <span>Стоимость: {{ detail.cost_usd != null ? '$' + detail.cost_usd.toFixed(4) : '—' }}</span>
-      <span v-if="parsedResp.finishReason">Причина завершения: {{ parsedResp.finishReason }}</span>
-    </div>
-
-    <p v-if="detail.error" class="llm-error">Ошибка: {{ detail.error }}</p>
-
-    <template v-if="parsedReq.parsed">
-      <h3 class="llm-sec">Задача</h3>
-      <p class="dim">{{ taskTitle }}</p>
-
-      <template v-if="inputNodes.length">
-        <h3 class="llm-sec">Входные данные</h3>
-        <FieldList :nodes="inputNodes" />
-      </template>
-
-      <template v-if="extraUserMsgs.length">
-        <h3 class="llm-sec">Дополнительные сообщения</h3>
-        <pre v-for="(m, i) in extraUserMsgs" :key="i" class="mono llm-block">{{ m.text }}</pre>
-      </template>
-
-      <template v-if="toolResults.length">
-        <h3 class="llm-sec">Результаты инструментов</h3>
-        <div v-for="(tr, i) in toolResults" :key="i" class="llm-toolcall">
-          <div class="fld-label">{{ tr.name }}</div>
-          <FieldList v-if="tr.nodes.length" :nodes="tr.nodes" />
-          <pre v-else class="mono llm-block">{{ tr.text || '(пусто)' }}</pre>
+    <section v-if="currentRun" class="altl-feed" aria-label="Лента задачи">
+      <header class="altl-feed-head">
+        <div>
+          <h3 class="altl-feed-title">{{ STAGE_TASKS[currentRun.steps[0]?.row.stage] ?? 'Задача «' + (currentRun.steps[0]?.row.stage ?? '') + '»' }}</h3>
+          <p class="altl-feed-meta mono">
+            {{ new Date(currentRun.startedAt).toLocaleString('ru') }}
+            · {{ runStatusText(currentRun) }}
+            · {{ runMeta(currentRun).tin }}/{{ runMeta(currentRun).tout }} токенов
+            · {{ fmtDur(runMeta(currentRun).dur) }}
+            · {{ fmtCost(runMeta(currentRun).cost) }}
+          </p>
         </div>
-      </template>
+        <div class="altl-feed-actions">
+          <router-link
+            v-if="currentRun.msgId != null"
+            class="btn small" :to="{ path: '/chronicle', query: { msg_id: currentRun.msgId } }"
+          >Событие в хронике</router-link>
+          <button class="btn small" @click="refresh">Обновить</button>
+          <button class="btn small" @click="closeRun">Закрыть</button>
+        </div>
+      </header>
+      <p v-if="loadError" class="altl-error">{{ loadError }}</p>
 
-      <h3 class="llm-sec">Инструкции модели</h3>
-      <details class="llm-instr">
-        <summary>Системные инструкции {{ parsedReq.tools.length ? `и ${parsedReq.tools.length} инструментов` : '' }}</summary>
-        <pre class="mono llm-block llm-instr-text">{{ parsedReq.system || '(нет)' }}</pre>
-        <ul v-if="parsedReq.tools.length" class="llm-tools">
-          <li v-for="t in parsedReq.tools" :key="t.name">
-            <span class="mono">{{ t.name }}</span>
-            <span v-if="t.description" class="dim"> — {{ t.description }}</span>
-          </li>
-        </ul>
-      </details>
-    </template>
+      <section v-if="source" class="altl-source">
+        <div class="altl-source-label">Исходное сообщение и задача</div>
+        <blockquote v-if="source.text" class="altl-quote">{{ source.text }}</blockquote>
+        <details class="altl-fold">
+          <summary>Входные данные задачи</summary>
+          <div class="altl-fold-body"><FieldList :nodes="source.nodes" /></div>
+        </details>
+      </section>
 
-    <template v-if="parsedResp.toolCalls.length">
-      <h3 class="llm-sec">Вызовы инструментов</h3>
-      <div v-for="(tc, i) in parsedResp.toolCalls" :key="i" class="llm-toolcall">
-        <div class="fld-label">{{ toolName(i, tc.name) }}</div>
-        <FieldList v-if="tc.argsJson && typeof tc.argsJson === 'object'" :nodes="buildToolNodes(tc.argsJson)" />
-        <pre v-else class="mono llm-block">{{ tc.args.trim() === '{}' ? 'без аргументов' : tc.args }}</pre>
-      </div>
-    </template>
+      <ol class="altl-steps">
+        <li v-for="step in currentRun.steps" :key="step.row.attempt_id" class="altl-step">
+          <span class="altl-dot altl-step-dot" :class="step.row.status === 'error' || step.row.error ? 'altl-dot-err' : step.row.status === 'running' ? 'altl-dot-run' : 'altl-dot-ok'" aria-hidden="true"></span>
+          <div class="altl-step-main">
+            <div class="altl-step-head">
+              <span class="altl-step-stage">{{ STAGE_SHORT[step.row.stage] ?? step.row.stage }}</span>
+              <span v-if="step.kind === 'tool'" class="altl-step-tag">вызов инструмента</span>
+              <span class="altl-step-meta mono">
+                {{ fmtTime(step.row.started_at) }}
+                · HTTP {{ step.row.http_status || '—' }}
+                <template v-if="step.row.duration_ms"> · {{ fmtDur(step.row.duration_ms) }}</template>
+                · {{ step.row.model }}
+              </span>
+              <span v-if="step.row.error" class="altl-step-status altl-st-err">ошибка</span>
+              <span v-else-if="step.row.status === 'running'" class="altl-step-status altl-st-run">выполняется</span>
+            </div>
+            <p v-if="step.row.error" class="altl-error">{{ step.row.error }}</p>
 
-    <h3 class="llm-sec">Ответ модели</h3>
-    <FieldList v-if="outputNodes.length" :nodes="outputNodes" />
-    <p v-else-if="parsedResp.content" class="llm-plain">{{ parsedResp.content }}</p>
-    <p v-else class="dim">Нет текстового ответа.</p>
+            <template v-if="stepFull(step)">
+              <details v-if="stepParsed(step)?.resp.reasoning" class="altl-fold altl-reasoning">
+                <summary>Рассуждения</summary>
+                <p class="altl-reasoning-text">{{ stepParsed(step)!.resp.reasoning }}</p>
+              </details>
 
-    <RawJson title="Полный JSON запроса (сырой)" :json="detail.request_body" />
-    <RawJson title="Полный JSON ответа (сырой)" :json="detail.response_body" />
+              <div v-if="toolsOf(step).length" class="altl-tools">
+                <ToolStepRow
+                  v-for="t in toolsOf(step)" :key="toolKey(step, t)"
+                  :step="t" :open="expanded.has(toolKey(step, t))" @toggle="toggleTool(step, t)"
+                />
+              </div>
+
+              <section v-if="stepParsed(step)?.resp.content" class="altl-answer">
+                <div class="altl-io-head">
+                  <span class="altl-io-title">Ответ модели</span>
+                  <CopyBtn :text="stepParsed(step)!.resp.content" />
+                </div>
+                <FieldList v-if="answerNodes(step).length" :nodes="answerNodes(step)" />
+                <p v-else class="altl-plain">{{ stepParsed(step)!.resp.content }}</p>
+                <RawJson title="Ответ — сырые данные" :json="stepFull(step)!.response_body" />
+              </section>
+            </template>
+            <p v-else class="dim altl-hint">Загрузка попытки…</p>
+          </div>
+        </li>
+      </ol>
+    </section>
+
+    <section v-else class="card altl-empty">
+      <p class="dim">Выберите запуск слева: лента покажет исходное сообщение, рассуждения, вызовы инструментов и ответ по порядку.</p>
+    </section>
   </div>
 </template>
 
 <style>
-.llm-tablewrap { overflow-x: auto; }
-.llm-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-.llm-meta { font-size: 12px; }
-.llm-stats {
-  display: flex; flex-wrap: wrap; gap: 8px 18px;
-  font-size: 13px; color: var(--text-dim);
-  border: 1px solid var(--border); border-radius: var(--radius);
-  background: var(--bg); padding: 8px 12px; margin-bottom: 12px;
+/* Все классы с префиксом altl- принадлежат только этой странице. */
+.altl-error { color: var(--danger); font-size: 13px; margin: 6px 0; }
+.altl-hint { font-size: 13px; margin: 4px 0; }
+.altl-layout { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 14px; align-items: start; margin-top: 14px; }
+.altl-runs { display: flex; flex-direction: column; gap: 2px; }
+.altl-run {
+  display: flex; align-items: center; gap: 10px;
+  width: 100%; text-align: left;
+  background: none; border: 1px solid transparent; border-radius: var(--radius);
+  padding: 8px 10px; cursor: pointer; color: var(--text);
 }
-.llm-error { color: var(--danger); }
-.llm-sec { margin: 18px 0 8px; }
-.llm-block {
-  margin: 0; white-space: pre-wrap; word-break: break-word;
-  border: 1px solid var(--border); border-radius: var(--radius);
-  background: var(--bg); padding: 10px 12px; max-height: 320px; overflow: auto;
+.altl-run:hover { background: var(--bg-hover); }
+.altl-run-active { border-color: var(--border); background: var(--bg-raised); }
+.altl-run-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+.altl-run-title { font-size: 13px; }
+.altl-run-sub { font-size: 12px; color: var(--text-dim); }
+.altl-run-cost { font-size: 12px; color: var(--text-dim); flex: none; }
+.altl-feed { min-width: 0; }
+.altl-feed-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.altl-feed-title { margin: 0 0 4px; font-size: 15px; }
+.altl-feed-meta { margin: 0; font-size: 12px; color: var(--text-dim); }
+.altl-feed-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.altl-source { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-raised); padding: 10px 12px; margin-bottom: 14px; }
+.altl-source-label, .altl-io-title {
+  font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
+  color: var(--text-dim); margin-bottom: 6px;
 }
-.llm-instr { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); }
-.llm-instr summary { cursor: pointer; padding: 8px 12px; font-size: 13px; color: var(--text-dim); }
-.llm-instr summary:hover { color: var(--text); }
-.llm-instr-text { border: none; border-top: 1px solid var(--border); border-radius: 0; max-height: 260px; }
-.llm-tools { margin: 8px 12px 10px; padding-left: 20px; font-size: 13px; }
-.llm-toolcall { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); padding: 10px 12px; margin-bottom: 8px; }
-.llm-plain { white-space: pre-wrap; word-break: break-word; }
+.altl-quote { margin: 0 0 8px; padding: 2px 0 2px 12px; border-left: 2px solid var(--accent); white-space: pre-wrap; word-break: break-word; }
+.altl-fold { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+.altl-fold + .altl-fold { margin-top: 8px; }
+.altl-fold summary {
+  cursor: pointer; padding: 7px 10px; font-size: 13px; color: var(--text-dim);
+  user-select: none; list-style: none; display: flex; align-items: center; gap: 6px;
+}
+.altl-fold summary::before { content: '›'; transition: transform 0.15s ease; color: var(--text-dim); }
+.altl-fold[open] summary::before { transform: rotate(90deg); }
+.altl-fold summary:hover { color: var(--text); }
+.altl-fold-body { padding: 4px 12px 10px; border-top: 1px solid var(--border); }
+.altl-reasoning { margin: 8px 0; }
+.altl-reasoning-text {
+  margin: 0; padding: 10px 12px; border-top: 1px solid var(--border);
+  white-space: pre-wrap; word-break: break-word;
+  color: var(--text-dim); font-size: 13px; font-style: italic;
+  max-height: 300px; overflow: auto;
+}
+.altl-steps { list-style: none; margin: 0; padding: 0 0 0 6px; }
+.altl-step { position: relative; padding: 0 0 14px 18px; border-left: 1px solid var(--border); }
+.altl-step:last-child { border-left-color: transparent; }
+.altl-step-dot { position: absolute; left: -4px; top: 5px; }
+.altl-step-main { min-width: 0; }
+.altl-step-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
+.altl-step-stage { font-size: 13px; font-weight: 600; }
+.altl-step-tag { font-size: 11px; color: var(--text-dim); border: 1px solid var(--border); border-radius: 6px; padding: 0 6px; }
+.altl-step-meta { font-size: 12px; color: var(--text-dim); }
+.altl-step-status { font-size: 12px; }
+.altl-step-status.altl-st-run { color: var(--accent); }
+.altl-step-status.altl-st-err { color: var(--danger); }
+.altl-tools { margin: 6px 0; display: grid; gap: 2px; }
+.altl-answer {
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg); padding: 8px 10px; margin: 8px 0;
+}
+.altl-plain { margin: 0; white-space: pre-wrap; word-break: break-word; }
+.altl-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.altl-dot-ok { background: var(--ok); }
+.altl-dot-run { background: var(--accent); }
+.altl-dot-err { background: var(--danger); }
+.altl-empty { margin: 0; }
+
+@media (max-width: 860px) {
+  .altl-layout { grid-template-columns: 1fr; }
+  .altl-run-cost { display: none; }
+}
 @media (max-width: 720px) {
-  .llm-stats { flex-direction: column; gap: 4px; }
+  .altl-step { padding-left: 12px; }
+  .altl-feed-actions { width: 100%; }
 }
 </style>
