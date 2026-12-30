@@ -45,7 +45,7 @@ export const api = {
     return out
   },
   overview: () => request<Overview>('GET', '/api/overview'),
-  events: (f: { countries?: string[]; country?: string; query?: string; from?: string; to?: string; limit?: number }) => {
+  events: (f: { countries?: string[]; country?: string; query?: string; from?: string; to?: string; limit?: number; msg_id?: number }) => {
     const q = new URLSearchParams()
     if (f.countries?.length) q.set('countries', f.countries.join(','))
     for (const [k, v] of Object.entries(f)) if (v && k !== 'countries') q.set(k, String(v))
@@ -57,6 +57,8 @@ export const api = {
   addEvent: (e: AddEventRequest) => request('POST', '/api/events', e),
   retryExtract: (e: { msg_id: number; rev: number }) =>
     request<{ ok: boolean }>('POST', '/api/events/retry-extract', e),
+  eventAction: (e: EventActionRequest) =>
+    request<{ ok: boolean }>('POST', '/api/events/action', e),
   countries: () => request<{ countries: Country[] }>('GET', '/api/countries'),
   countryTitles: () => request<{ titles: CountryTitle[] }>('GET', '/api/countries/titles'),
   addCountryTitle: (title: string) => request<{ code: string }>('POST', '/api/countries/titles', { title }),
@@ -139,6 +141,18 @@ export interface EventRow {
   sender_tag: string
   affected: string
   extract_failed: boolean
+  version: number
+  processing: boolean
+  extract_error?: string
+}
+// One of the three actions on a stored event; day/body optional per action.
+export interface EventActionRequest {
+  action: 'edit' | 'delete' | 'reprocess'
+  msg_id: number
+  rev: number
+  version: number
+  day?: string
+  body?: string
 }
 export interface ParseStatus {
   posts: Record<string, string>
