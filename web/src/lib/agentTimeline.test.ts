@@ -3,7 +3,7 @@
 // пропущенные результаты, ошибки), записи реальных инструментов и старые логи.
 import { test, expect } from 'bun:test'
 import {
-  buildTimeline, toolStepsFor, runTitle, runTools, statusOfRecord,
+  buildTimeline, toolStepsFor, runTitle, runTools, statusOfRecord, needsBody,
   type TimelineRun, type ToolStep,
 } from './agentTimeline'
 import type { LLMCallRow, LLMCallFull } from './api'
@@ -147,7 +147,7 @@ test('toolStepsFor: соответствие не угадывается по и
 })
 
 test('статус запуска: ошибка попытки и выполняющиеся вызовы', () => {
-  const err = buildTimeline([row({ attempt_id: 'a1', status: 'error', trace_id: 't1' }), row({ attempt_id: 'a2', trace_id: 't1' })])
+  const err = buildTimeline([row({ attempt_id: 'a1', status: 'error', trace_id: 't1' })])
   expect(err[0].status).toBe('error')
   const run = buildTimeline([
     row({ attempt_id: 'a1', trace_id: 't1' }),
@@ -231,27 +231,141 @@ test('runTools: одна попытка — повторённый контек�
   expect(tools.get('a1')).toHaveLength(1)
 })
 
-test('статусы вызова: job_status игры, незавершённые записи не успех', () => {
+test('статусы вызова: job_status задачи не меняет завершённые шаги', () => {
   const mk = (over: Partial<LLMCallRow>) =>
     statusOfRecord(row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', parent_attempt_id: 'a1', ...over }))
-  expect(mk({ job_status: 'queued' })).toBe('running')
-  expect(mk({ job_status: 'sending' })).toBe('running')
-  expect(mk({ job_status: 'done' })).toBe('ok')
-  expect(mk({ job_status: 'failed' })).toBe('error')
-  expect(mk({ job_status: 'stale' })).toBe('error')
+  expect(mk({ status: 'ok', job_status: 'queued' })).toBe('ok')
+  expect(mk({ status: 'ok', job_status: 'sending' })).toBe('ok')
+  expect(mk({ status: 'ok', job_status: 'active' })).toBe('ok')
+  // Успешный вызов не становится ошибкой из-за состояния задачи.
+  expect(mk({ status: 'ok', job_status: 'failed' })).toBe('ok')
+  expect(mk({ status: 'ok', job_status: 'stale' })).toBe('ok')
+  expect(mk({ status: 'ok', job_status: 'done' })).toBe('ok')
   expect(mk({ status: 'incomplete' })).toBe('missing')
   expect(mk({ status: 'timeout' })).toBe('error')
-  // Задача выполняется, но завершённый вызов остаётся завершённым.
+  // Активная задача — запускается; завершённый вызов остаётся завершённым.
   const run = buildTimeline([
     row({ attempt_id: 'a1', trace_id: 't1' }),
-    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', tool_name: 't', parent_attempt_id: 'a1', trace_id: 't1', job_status: 'done' }),
-    row({ attempt_id: 'a2', trace_id: 't1', status: 'running' }),
+    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', tool_name: 't', parent_attempt_id: 'a1', trace_id: 't1', job_status: 'sending' }),
   ])[0]
   expect(run.status).toBe('running')
   expect(statusOfRecord(run.steps[0].toolRecords[0])).toBe('ok')
 })
 
+test('итог запуска: попытка error→успех даёт успешно, job failed без успеха — ошибка', () => {
+  const retry = buildTimeline([
+    row({ attempt_id: 'a1', status: 'error', trace_id: 't1', started_at: '2026-12-30T10:00:00Z' }),
+    row({ attempt_id: 'a2', status: 'ok', trace_id: 't1', started_at: '2026-12-30T10:00:10Z' }),
+  ])[0]
+  expect(retry.status).toBe('ok')
+  const failedJob = buildTimeline([
+    row({ attempt_id: 'a1', status: 'ok', trace_id: 't1' }),
+    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', parent_attempt_id: 'a1', trace_id: 't1', status: 'ok', job_status: 'failed' }),
+  ])[0]
+  // Успех HTTP есть — итог успешный, состояние задачи видно отдельно.
+  expect(failedJob.status).toBe('ok')
+  const onlyFailed = buildTimeline([
+    row({ attempt_id: 'a1', status: 'error', trace_id: 't1' }),
+    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', parent_attempt_id: 'a1', trace_id: 't1', status: 'ok', job_status: 'failed' }),
+  ])[0]
+  expect(onlyFailed.status).toBe('error')
+})
+
 test('статус запуска: незавершённая попытка — не успех', () => {
   const run = buildTimeline([row({ attempt_id: 'a1', status: 'incomplete', trace_id: 't1' })])[0]
   expect(run.status).toBe('incomplete')
+})
+
+test('runTools: реальные записи с одним id из разных попыток не скрываются', () => {
+  // Повтор модели: обе попытки имеют настоящую запись вызова c1.
+  const run = buildTimeline([
+    row({ attempt_id: 'a1', trace_id: 't1', started_at: '2026-12-30T10:00:00Z' }),
+    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', tool_name: 'read_state', parent_attempt_id: 'a1', trace_id: 't1', status: 'ok', job_status: 'done', started_at: '2026-12-30T10:00:01Z' }),
+    row({ attempt_id: 'a2', trace_id: 't1', started_at: '2026-12-30T10:00:10Z' }),
+    row({ attempt_id: 'a2#tc0', tool_call_id: 'c1', tool_name: 'read_state', parent_attempt_id: 'a2', trace_id: 't1', status: 'ok', job_status: 'done', started_at: '2026-12-30T10:00:11Z' }),
+  ])[0]
+  const tools = runTools(run, {})
+  expect((tools.get('a1') as ToolStep[]).map((t) => t.id)).toEqual(['c1'])
+  expect((tools.get('a2') as ToolStep[]).map((t) => t.id)).toEqual(['c1'])
+})
+
+test('runTools: preview аргументов записи из ответа попытки до открытия тела', () => {
+  const respBody = JSON.stringify({
+    choices: [{ message: { role: 'assistant', content: null, tool_calls: [
+      { id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{"date":"1936-01-02"}' } },
+    ] }, finish_reason: 'tool_calls' }],
+  })
+  const run = buildTimeline([
+    row({ attempt_id: 'a1', trace_id: 't1' }),
+    row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', tool_name: 'read_state', parent_attempt_id: 'a1', trace_id: 't1', status: 'ok', job_status: 'done' }),
+  ])[0]
+  const tools = runTools(run, { a1: full({ request_body: '', response_body: respBody }) })
+  const t = (tools.get('a1') as ToolStep[])[0]
+  expect(t.loaded).toBe(false)
+  expect(t.argsText).toBe('{"date":"1936-01-02"}')
+  expect(t.argsJson).toEqual({ date: '1936-01-02' })
+})
+
+test('runTools: missing добирается из однозначного результата trace', () => {
+  // Попытка A: вызов c1 без результата; попытка B: история с результатом c1.
+  const bodyA = JSON.stringify({
+    messages: [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{}' } }] },
+    ],
+  })
+  const bodyB = JSON.stringify({
+    messages: [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '{"n":1}' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c2', type: 'function', function: { name: 'read_map', arguments: '{}' } }] },
+    ],
+  })
+  const run = buildTimeline([
+    row({ attempt_id: 'a1', status: 'ok', trace_id: 't1', started_at: '2026-12-30T10:00:00Z' }),
+    row({ attempt_id: 'a2', status: 'ok', trace_id: 't1', started_at: '2026-12-30T10:00:10Z' }),
+  ])[0]
+  const tools = runTools(run, {
+    a1: full({ attempt_id: 'a1', request_body: bodyA, response_body: '{}' }),
+    a2: full({ attempt_id: 'a2', request_body: bodyB, response_body: '{}' }),
+  })
+  const a = tools.get('a1') as ToolStep[]
+  expect(a[0]).toMatchObject({ id: 'c1', status: 'ok', resultJson: { n: 1 } })
+  // Повторённый контекст c1 в B подавлен, новый c2 показан.
+  expect((tools.get('a2') as ToolStep[]).map((t) => t.id)).toEqual(['c2'])
+})
+
+test('runTools: неоднозначный результат trace не подставляется', () => {
+  const bodyA = JSON.stringify({
+    messages: [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_state', arguments: '{}' } }] },
+    ],
+  })
+  const bodyB = JSON.stringify({
+    messages: [
+      { role: 'tool', tool_call_id: 'c1', content: '{"n":1}' },
+      { role: 'tool', tool_call_id: 'c1', content: '{"n":2}' },
+    ],
+  })
+  const run = buildTimeline([
+    row({ attempt_id: 'a1', status: 'ok', trace_id: 't1', started_at: '2026-12-30T10:00:00Z' }),
+    row({ attempt_id: 'a2', status: 'ok', trace_id: 't1', started_at: '2026-12-30T10:00:10Z' }),
+  ])[0]
+  const tools = runTools(run, {
+    a1: full({ attempt_id: 'a1', request_body: bodyA, response_body: '{}' }),
+    a2: full({ attempt_id: 'a2', request_body: bodyB, response_body: '{}' }),
+  })
+  expect((tools.get('a1') as ToolStep[])[0].status).toBe('missing')
+})
+
+test('needsBody: догрузка при переходе incomplete→финал, без спама зависших', () => {
+  const recOk = row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', status: 'ok', job_status: 'done' })
+  const incompleteFull = full({ attempt_id: 'a1#tc0', finished_at: undefined, status: 'incomplete' })
+  const doneFull = full({ attempt_id: 'a1#tc0', status: 'ok' })
+  expect(needsBody(recOk, undefined)).toBe(true)
+  expect(needsBody(recOk, incompleteFull)).toBe(true) // кэш неполный, запись финальная
+  expect(needsBody(recOk, doneFull)).toBe(false) // финал не перекачивается
+  const recIncomplete = row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', status: 'incomplete' })
+  expect(needsBody(recIncomplete, incompleteFull)).toBe(false) // без изменения — не спамить
+  const recActive = row({ attempt_id: 'a1#tc0', tool_call_id: 'c1', status: 'ok', job_status: 'sending' })
+  expect(needsBody(recActive, doneFull)).toBe(true) // активная — обновляется
 })

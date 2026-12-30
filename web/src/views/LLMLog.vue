@@ -6,7 +6,7 @@ import {
   type FieldNode, type RequestView, type ResponseView,
 } from '../lib/llmlog'
 import {
-  buildTimeline, runTools, runTitle, jobStatusText,
+  buildTimeline, runTools, runTitle, needsBody, runJobStatusText,
   type TimelineRun, type TimelineStep, type ToolStep,
 } from '../lib/agentTimeline'
 import FieldList from '../components/llmlog/FieldList.vue'
@@ -37,8 +37,11 @@ const selectedKey = ref('')
 /** Раскрытые шаги инструментов: ключи «попытка:вызов» переживают обновление. */
 const expanded = reactive(new Set<string>())
 
-// Sequence guard: устаревшие ответы гонок load/openRun/refresh игнорируются.
+// Sequence guard: устаревшие ответы гонок openRun/refresh/детали игнорируются.
 let seq = 0
+// Отдельный счётчик списка (фильтры/пагинация), чтобы refresh запуска
+// не отменял его in-flight загрузки.
+let listSeq = 0
 let timer: ReturnType<typeof setInterval> | undefined
 
 onMounted(() => {
@@ -55,6 +58,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   seq++ // останавливаем все незавершённые загрузки
+  listSeq++
   if (timer) clearInterval(timer)
 })
 
@@ -66,7 +70,9 @@ watch([stage, task, status, from, to], () => {
   } catch { /* ignore */ }
 })
 
-async function load(silent = false, my = seq) {
+async function load(silent = false) {
+  // Отдельный счётчик списка: refresh/openRun не отменяют загрузку фильтров и страниц.
+  const my = ++listSeq
   if (!silent) loading.value = true
   try {
     const out = await api.llmCalls({
@@ -75,14 +81,14 @@ async function load(silent = false, my = seq) {
       to: to.value ? new Date(to.value).toISOString() : '',
       offset: offset.value, limit: PAGE,
     })
-    if (seq !== my) return
+    if (listSeq !== my) return
     listRows.value = out.calls
     error.value = ''
   } catch (e) {
-    if (seq !== my) return
+    if (listSeq !== my) return
     error.value = e instanceof Error ? e.message : 'ошибка'
   } finally {
-    if (seq === my) loading.value = false
+    if (listSeq === my) loading.value = false
   }
 }
 
@@ -106,15 +112,6 @@ async function loadTrace(traceId: string, my: number): Promise<LLMCallRow[] | nu
   return all
 }
 
-function unfinished(f: LLMCallFull | null, row: LLMCallRow): boolean {
-  if (f) return !f.finished_at || f.status === 'running'
-  return row.status === 'running'
-}
-
-function recordActive(r: LLMCallRow): boolean {
-  return r.job_status === 'queued' || r.job_status === 'sending' || r.status === 'running'
-}
-
 async function fetchFull(id: string, force = false, my = seq) {
   if (!force && fulls.value[id]) return
   try {
@@ -130,20 +127,18 @@ async function fetchFull(id: string, force = false, my = seq) {
   }
 }
 
-/** Тела попыток открытого запуска; незавершённые и раскрытые вызовы обновляются тихо. */
+/** Тела попыток и раскрытых вызовов открытого запуска; обновляются только
+     изменившиеся: без кэша, активные или перешедшие incomplete→финал. */
 async function refreshRun(my: number) {
   const run = currentRun.value
   if (!run) return
   for (const s of run.steps) {
-    const f = fulls.value[s.row.attempt_id]
-    if (fullErrors.value[s.row.attempt_id] || !f || unfinished(f, s.row)) {
-      await fetchFull(s.row.attempt_id, !!f, my)
+    if (needsBody(s.row, fulls.value[s.row.attempt_id])) {
+      await fetchFull(s.row.attempt_id, true, my)
     }
-  }
-  // Раскрытые незавершённые вызовы инструментов: дотягиваем их тела.
-  for (const s of run.steps) {
     for (const rec of s.toolRecords) {
-      if (expanded.has(s.row.attempt_id + ':' + (rec.tool_call_id ?? '')) && recordActive(rec)) {
+      // Тела раскрытых вызовов: догрузка и переход incomplete→финал.
+      if (expanded.has(s.row.attempt_id + ':' + (rec.tool_call_id ?? '')) && needsBody(rec, fulls.value[rec.attempt_id])) {
         await fetchFull(rec.attempt_id, true, my)
       }
     }
@@ -194,7 +189,7 @@ function closeRun() {
      неизменённые тела повторно не скачиваются. */
 async function refresh() {
   const my = ++seq
-  await load(true, my)
+  await load(true) // список на своём счётчике, запуск — на seq
   if (seq !== my) return
   const run = currentRun.value
   if (run?.traceId) {
@@ -214,8 +209,11 @@ function toggleTool(step: TimelineStep, tool: ToolStep) {
   if (expanded.has(key)) expanded.delete(key)
   else {
     expanded.add(key)
-    // Тела записи инструмента лениво: большие ответы не качаем без нужды.
-    if (tool.record) void fetchFull(tool.record.attempt_id)
+    // Тело записи: при повторном раскрытии проверяем, не устарел ли кэш
+    // (переход incomplete→финал), финальные не перекачиваем.
+    if (tool.record && needsBody(tool.record, fulls.value[tool.record.attempt_id])) {
+      void fetchFull(tool.record.attempt_id, true)
+    }
   }
 }
 
@@ -244,7 +242,9 @@ function stepParsed(s: TimelineStep) {
   return parsed.value[s.row.attempt_id] ?? null
 }
 
-/** Исходный пост и задача: первое user-сообщение первой попытки. */
+/** Исходное сообщение и задача: первое user-сообщение первой попытки.
+     Цитируется только текст: source.text, короткое текстовое поле
+     структурированного input или простой user-текст — но не JSON. */
 const source = computed(() => {
   const run = currentRun.value
   if (!run) return null
@@ -252,13 +252,29 @@ const source = computed(() => {
     const p = stepParsed(s)
     const taskMsg = p?.req.messages.find((m) => m.role === 'user')
     if (!taskMsg) continue
-    // extract-задача: {"input":{"source":{...}}}; простое user-сообщение — текст как есть.
-    const src = taskMsg.input?.source
-    const text = src && typeof src === 'object' && !Array.isArray(src) && 'text' in src
-      ? String((src as Record<string, unknown>).text)
-      : taskMsg.text
-    if (!text && !taskMsg.input) continue
-    return { text, nodes: taskMsg.input ? buildInputNodes(taskMsg.input) : [] }
+    const QUOTE_KEYS = ['question', 'task', 'text', 'option', 'candidate']
+    let quote = ''
+    let nodes: FieldNode[] = []
+    if (taskMsg.input) {
+      nodes = buildInputNodes(taskMsg.input)
+      const src = taskMsg.input.source
+      if (src && typeof src === 'object' && !Array.isArray(src) && 'text' in src) {
+        quote = String((src as Record<string, unknown>).text)
+      } else {
+        // Структурированный input без source: короткое текстовое поле, не JSON.
+        for (const key of QUOTE_KEYS) {
+          const v = taskMsg.input[key]
+          if (typeof v === 'string' && v.trim() && v.length <= 300) {
+            quote = v
+            break
+          }
+        }
+      }
+    } else {
+      quote = taskMsg.text
+    }
+    if (!quote && !nodes.length) continue
+    return { quote, nodes }
   }
   return null
 })
@@ -298,12 +314,17 @@ function fmtCost(usd: number | null) {
   return usd != null ? '$' + usd.toFixed(4) : '—'
 }
 function runMeta(run: TimelineRun) {
-  const rows = run.steps.map((s) => s.row)
+  const rows = run.steps.flatMap((s) => [s.row, ...s.toolRecords])
   const tin = rows.reduce((a, r) => a + (r.tokens_in || 0), 0)
   const tout = rows.reduce((a, r) => a + (r.tokens_out || 0), 0)
-  const cost = rows.reduce((a, r) => a + (r.cost_usd ?? 0), 0)
+  const models = [...new Set(rows.map((r) => r.model).filter(Boolean))]
+  // Стоимость только из реально заданных значений: нет данных — «—».
+  const costRows = rows.filter((r) => r.cost_usd != null)
+  const cost = costRows.length
+    ? costRows.reduce((a, r) => a + (r.cost_usd ?? 0), 0)
+    : null
   const dur = rows.reduce((a, r) => a + (r.duration_ms || 0), 0)
-  return { tin, tout, cost, dur }
+  return { tin, tout, cost, dur, model: models.join(', ') }
 }
 function runStatusText(run: TimelineRun) {
   return run.status === 'error' ? 'Ошибка' : run.status === 'running' ? 'Выполняется'
@@ -399,9 +420,11 @@ function toolDot(t: ToolStep) {
           <p class="altl-feed-meta mono">
             {{ new Date(currentRun.startedAt).toLocaleString('ru') }}
             · {{ runStatusText(currentRun) }}
+            <template v-if="runMeta(currentRun).model"> · {{ runMeta(currentRun).model }}</template>
             · {{ runMeta(currentRun).tin }}/{{ runMeta(currentRun).tout }} токенов
             · {{ fmtDur(runMeta(currentRun).dur) }}
             · {{ fmtCost(runMeta(currentRun).cost) }}
+            <template v-if="runJobStatusText(currentRun)"> · игрой: {{ runJobStatusText(currentRun) }}</template>
           </p>
         </div>
         <div class="altl-feed-actions">
@@ -417,7 +440,7 @@ function toolDot(t: ToolStep) {
 
       <section v-if="source" class="altl-source">
         <div class="altl-source-label">Исходное сообщение и задача</div>
-        <blockquote v-if="source.text" class="altl-quote">{{ source.text }}</blockquote>
+        <blockquote v-if="source.quote" class="altl-quote">{{ source.quote }}</blockquote>
         <details v-if="source.nodes.length" class="altl-fold">
           <summary>Входные данные задачи</summary>
           <div class="altl-fold-body"><FieldList :nodes="source.nodes" /></div>
@@ -439,7 +462,6 @@ function toolDot(t: ToolStep) {
                 · {{ step.row.tokens_in || 0 }}/{{ step.row.tokens_out || 0 }} токенов
                 · {{ fmtCost(step.row.cost_usd) }}
               </span>
-              <span v-if="step.kind === 'tool' && jobStatusText(step.row)" class="altl-step-status altl-st-game">{{ jobStatusText(step.row) }}</span>
               <span v-if="step.row.error" class="altl-step-status altl-st-err">ошибка</span>
               <span v-else-if="step.row.status === 'running'" class="altl-step-status altl-st-run">выполняется</span>
             </div>
@@ -467,8 +489,8 @@ function toolDot(t: ToolStep) {
                 </div>
                 <FieldList v-if="answerNodes(step).length" :nodes="answerNodes(step)" />
                 <p v-else class="altl-plain">{{ stepParsed(step)!.resp.content }}</p>
-                <RawJson title="Полный JSON ответа (сырой)" :json="stepFull(step)!.response_body" />
               </section>
+              <p v-else-if="step.row.status !== 'running'" class="dim altl-hint">Нет текстового ответа.</p>
 
               <details v-if="stepParsed(step)?.req.system" class="altl-fold">
                 <summary>Системные инструкции{{ stepParsed(step)!.req.tools.length ? ' и ' + stepParsed(step)!.req.tools.length + ' инструментов' : '' }}</summary>
@@ -481,6 +503,7 @@ function toolDot(t: ToolStep) {
                 </ul>
               </details>
               <RawJson title="Полный JSON запроса (сырой)" :json="stepFull(step)!.request_body" />
+              <RawJson title="Полный JSON ответа (сырой)" :json="stepFull(step)!.response_body" />
             </template>
             <div v-else class="altl-loadfail">
               <p v-if="fullErrors[step.row.attempt_id]" class="altl-error">
@@ -559,7 +582,6 @@ function toolDot(t: ToolStep) {
 .altl-step-status { font-size: 12px; }
 .altl-step-status.altl-st-run { color: var(--accent); }
 .altl-step-status.altl-st-err { color: var(--danger); }
-.altl-step-status.altl-st-game { color: var(--text-dim); border: 1px solid var(--border); border-radius: 6px; padding: 0 6px; }
 .altl-tools { margin: 6px 0; display: grid; gap: 2px; }
 .altl-answer {
   border: 1px solid var(--border); border-radius: var(--radius);
