@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, ApiError, type Country, type EventRow } from '../lib/api'
 
@@ -46,6 +46,20 @@ onBeforeUnmount(() => {
   window.clearTimeout(pollTimer)
 })
 
+// Keep the msg_id filter in sync when the query changes while the component
+// stays mounted (e.g. navigation from the journal). The value itself is
+// loaded here, so clearMsg only swaps the query without a second load.
+watch(
+  () => route.query.msg_id,
+  (v) => {
+    const m = Number(v)
+    const next = v !== undefined && v !== '' && Number.isSafeInteger(m) && m !== 0 ? m : null
+    if (next === onlyMsg.value) return
+    onlyMsg.value = next
+    void load()
+  },
+)
+
 async function load(silent = false) {
   const seq = ++loadSeq
   if (!silent) loading.value = true
@@ -83,10 +97,9 @@ function schedulePoll() {
   }
 }
 
+// The watch on route.query.msg_id performs the actual reset and reload.
 function clearMsg() {
-  onlyMsg.value = null
   router.replace({ query: {} })
-  void load()
 }
 
 // --- reprocess ---
