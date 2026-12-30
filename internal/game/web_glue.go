@@ -322,6 +322,12 @@ func (g *Game) EventAction(ctx context.Context, req web.EventActionRequest) (any
 				return err
 			}
 		}
+		// Заявки открытой войны следуют за событием: новая ревизия вводной
+		// на edit, исключение из снимка на delete; готовые снимки и итог
+		// войны не меняются.
+		if err := g.syncEventWar(ctx, tx, req.Action, req.MsgID); err != nil {
+			return err
+		}
 		audit.Command(0, 0, 0, g.webHost(ctx), req.MsgID, "event_"+req.Action, "ok",
 			map[string]any{"rev": req.Rev, "version": req.Version})
 		return nil
