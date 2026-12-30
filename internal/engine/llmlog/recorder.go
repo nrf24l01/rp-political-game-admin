@@ -103,21 +103,40 @@ func (r *Recorder) finish(ctx context.Context, id, stage, status string, httpSta
 	r.Sink(ctx, extra)
 }
 
+// redactMeta strips literal secrets from journal metadata (the tool call id
+// comes from the model and could echo a key); identifiers otherwise stay
+// intact.
+func (r *Recorder) redactMeta(s string) string {
+	if r == nil {
+		return s
+	}
+	for _, secret := range r.Secrets {
+		if len(secret) >= 8 {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
+	}
+	return s
+}
+
 // BeginTool opens a tool-call record: its own attempt id, the native stage of
 // the run, the tool identity and the HTTP attempt whose response carried the
 // tool call. A missing recorder returns "" and never blocks the stage.
 func (r *Recorder) BeginTool(ctx context.Context, stage, toolName, toolCallID, parentAttempt, args string) string {
 	return r.begin(ctx, stage, args, Record{
-		ToolName: toolName, ToolCallID: toolCallID, ParentAttemptID: parentAttempt,
+		ToolName: r.redactMeta(toolName), ToolCallID: r.redactMeta(toolCallID),
+		ParentAttemptID: parentAttempt,
 	})
 }
 
-// FinishTool closes a tool-call record with the actual result or error. The
-// status is the journal vocabulary: ok, error or timeout.
-func (r *Recorder) FinishTool(ctx context.Context, id, stage, toolName, toolCallID, parentAttempt, status, result, errMsg string, dur time.Duration) {
+// FinishTool closes a tool-call record with the actual arguments and result
+// or error. The finish upserts the begin record, so it must carry the
+// arguments again — otherwise the terminal row would lose them. The status
+// is the journal vocabulary: ok, error or timeout.
+func (r *Recorder) FinishTool(ctx context.Context, id, stage, toolName, toolCallID, parentAttempt, status, args, result, errMsg string, dur time.Duration) {
 	now := time.Now()
-	r.finish(ctx, id, stage, status, 0, result, errMsg, 0, 0, nil, now.Add(-dur), "", Record{
-		ToolName: toolName, ToolCallID: toolCallID, ParentAttemptID: parentAttempt,
+	r.finish(ctx, id, stage, status, 0, result, errMsg, 0, 0, nil, now.Add(-dur), args, Record{
+		ToolName: r.redactMeta(toolName), ToolCallID: r.redactMeta(toolCallID),
+		ParentAttemptID: parentAttempt,
 	})
 }
 

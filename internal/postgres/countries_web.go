@@ -420,12 +420,13 @@ type LLMCallRow struct {
 
 // listLLMCallsColumns is the shared projection of the list and the detail
 // query: the job join resolves the task status and, for extract jobs, the
-// message id from the input reference.
+// message id from the dedup reference (input_id is the question input key,
+// not the message reference). Telegram message ids may be negative.
 const listLLMCallsColumns = `c.attempt_id,c.started_at,c.model,c.stage,c.task,c.status,coalesce(c.http_status,0),
 		c.tokens_in,c.tokens_out,c.cost_usd,c.duration_ms,c.error,
 		c.trace_id,c.tool_call_id,c.tool_name,c.parent_attempt_id,
 		coalesce(j.status::text,''),
-		case when j.kind='extract' then (regexp_match(j.input_id, '^E([0-9]+)\.'))[1]::bigint end`
+		case when j.kind='extract' then (regexp_match(j.dedup, '^E(-?[0-9]+)\.'))[1]::bigint end`
 
 const listLLMCallsFrom = `from llm_call c left join job j on j.id::text = c.trace_id`
 

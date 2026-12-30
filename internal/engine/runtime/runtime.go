@@ -4,6 +4,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -81,6 +82,11 @@ func (s chatSession) Generate(ctx context.Context, r Request) (json.RawMessage, 
 	if r.Budget == nil || r.MaxIterations < 1 {
 		return nil, ErrInvalid
 	}
+	// The parent-attempt holder belongs to this call: the HTTP transport
+	// notes every response's attempt id into it, so tool-call records link
+	// to the exact attempt that produced them. Installed here, locally, so
+	// the application never has to know about it.
+	ctx = llmlog.WithParent(ctx)
 	var infos []*schema.ToolInfo
 	allowed := make(map[string]Tool)
 	for _, t := range r.Tools {
@@ -197,9 +203,14 @@ func (s chatSession) Generate(ctx context.Context, r Request) (json.RawMessage, 
 					status, errMsg = "timeout", err.Error()
 				case err != nil:
 					status, errMsg = "error", err.Error()
+				case toolFailurePage(page):
+					// The registry reports limit, invalid arguments and
+					// unavailable reads as error pages with a nil error;
+					// the conversation still continues with that page.
+					status = "error"
 				}
 				journal.FinishTool(ctx, toolAttempt, r.Stage, call.Function.Name, call.ID, parent,
-					status, string(page), errMsg, time.Since(toolStart))
+					status, string(args), string(page), errMsg, time.Since(toolStart))
 			}
 			if err != nil {
 				return nil, err
@@ -211,6 +222,18 @@ func (s chatSession) Generate(ctx context.Context, r Request) (json.RawMessage, 
 		}
 	}
 	return nil, ErrInvalid
+}
+
+// toolFailurePage recognizes the exact error pages the tool registry
+// returns instead of a Go error. Only these three literals qualify: a model
+// answer that merely looks like them is a page, not a failure, and the
+// conversation semantics never change.
+func toolFailurePage(page json.RawMessage) bool {
+	switch string(bytes.TrimSpace(page)) {
+	case `{"error":"limit"}`, `{"error":"invalid_arguments"}`, `{"error":"not_available"}`:
+		return true
+	}
+	return false
 }
 
 func (s chatSession) turn(ctx context.Context, r Request, msgs []*schema.Message, infos []*schema.ToolInfo, opts Turn) (*schema.Message, error) {
