@@ -144,6 +144,15 @@ export interface EventRow {
   version: number
   processing: boolean
   extract_error?: string
+  effects: Effect[]
+  unresolved: string[]
+}
+// One accepted extraction of the event's parse.
+export interface Effect {
+  subject: string
+  key: string
+  op: string
+  value: string
 }
 // One of the three actions on a stored event; day/body optional per action.
 export interface EventActionRequest {

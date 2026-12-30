@@ -295,6 +295,11 @@ const HEAVY_KEYS = new Set([
   'pools_a', 'pools_b', 'evidence', 'recent', 'context_keys',
 ])
 
+/** Человеческая подпись ключа эффекта разбора; неизвестный ключ — как есть. */
+export function effectKeyLabel(key: string): string {
+  return OUTPUT_LABELS[key] ?? key
+}
+
 // Порядок показа полей задачи: источник и вопрос — первыми.
 const INPUT_ORDER = [
   'source', 'question', 'date', 'cutoff', 'A', 'B', 'brief_a', 'brief_b',

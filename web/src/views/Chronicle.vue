@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, ApiError, type Country, type EventRow } from '../lib/api'
+import { effectKeyLabel } from '../lib/llmlog'
 
 // Chronicle: stored events in chronological order with per-country filters.
 // Each row exposes edit / reprocess / delete; reprocessing and parsing status
@@ -199,6 +200,11 @@ const statusBadge = (e: EventRow) =>
   e.processing ? 'warn' : e.extract_failed ? 'danger' : 'ok'
 const statusText = (e: EventRow) =>
   e.processing ? 'разбор…' : e.extract_failed ? 'ошибка разбора' : 'разобрано'
+
+// countryTitle maps an effect subject to the catalog title; subjects that are
+// not catalog countries (dynamic entities) stay as they are.
+const countryTitle = (code: string) =>
+  countries.value.find((c) => c.code === code)?.title || ''
 </script>
 
 <template>
@@ -240,6 +246,19 @@ const statusText = (e: EventRow) =>
 
       <p v-if="e.extract_error" class="chron-err-text">{{ e.extract_error }}</p>
       <p class="chron-body">{{ e.body }}</p>
+
+      <!-- The parse result is always visible: effects, then unresolved quotes. -->
+      <div class="chron-parse">
+        <span class="chron-parse-title">Разбор</span>
+        <template v-if="e.effects.length || e.unresolved.length">
+          <p v-for="(f, i) in e.effects" :key="i" class="chron-effect">
+            {{ countryTitle(f.subject) || f.subject }} · {{ effectKeyLabel(f.key) }} ·
+            <span class="mono">{{ f.value }}</span>
+          </p>
+          <p v-for="(u, i) in e.unresolved" :key="'u' + i" class="chron-unresolved">не разобрано: {{ u }}</p>
+        </template>
+        <p v-else class="dim chron-effect">эффектов нет</p>
+      </div>
 
       <div class="row chron-actions">
         <button class="btn small" :disabled="rowBusy(e) || anyBusy || e.processing" @click="startEdit(e)">Редактировать</button>
@@ -320,6 +339,16 @@ const statusText = (e: EventRow) =>
   padding: 10px 12px; margin-bottom: 10px;
 }
 .chron-rec-head { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; margin-bottom: 6px; }
+.chron-parse {
+  border-left: 2px solid var(--border); padding: 2px 0 2px 10px;
+  margin: 6px 0 2px; font-size: 13px;
+}
+.chron-parse-title {
+  display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--text-dim); margin-bottom: 2px;
+}
+.chron-effect { margin: 0; }
+.chron-unresolved { margin: 2px 0 0; color: var(--warn, var(--text-dim)); word-break: break-word; }
 .chron-day { font-weight: 600; }
 .chron-country { font-weight: 600; }
 .chron-author { font-size: 13px; }
