@@ -14,10 +14,6 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/engine/worker"
 )
 
-// reviewFallbackSummary prefixes the summary of a draft whose independent
-// review failed on its own: the host is told to check the outcome by hand.
-const reviewFallbackSummary = "Черновик. Дополнительная проверка ИИ не пройдена — проверьте итог вручную.\n"
-
 // battle fixes one round: both sides, their evidence and their resource pools.
 // The checked draft is private to the host, so it travels through Deliver.
 func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.Input) (*pb.PublicResult, []byte, error) {
@@ -184,7 +180,10 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 		// an empty or invalid answer). The main stage already produced a
 		// structurally valid private draft — validate() above passed it —
 		// and that draft must not be lost: the host checks it by hand
-		// instead. Stale input, a canceled or expired context and the
+		// instead. The draft is delivered unchanged: no draft banner or
+		// manual-check warning rides the summary anymore, the unified
+		// decision formatter renders it clean. Stale input, a canceled or
+		// expired context and the
 		// sandbox keep the strict behavior; the raw provider answer and
 		// its errors never reach the text.
 		if s.sandbox || ctx.Err() != nil || errors.Is(err, runtime.ErrStale) || errors.Is(err, worker.ErrStale) ||
@@ -195,11 +194,9 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 		if json.Unmarshal(out, &draft) != nil {
 			return nil, nil, err
 		}
-		sum, ok := draft["summary"].(string)
-		if !ok {
+		if _, ok := draft["summary"].(string); !ok {
 			return nil, nil, err
 		}
-		draft["summary"] = reviewFallbackSummary + sum
 		fallback, jerr := json.Marshal(draft)
 		if jerr != nil {
 			return nil, nil, err

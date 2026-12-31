@@ -104,6 +104,11 @@ func TestWarsViewListAndDetail(t *testing.T) {
 	if d.CalcStatus != "ready" || d.Calc == nil || d.Calc["outcome"] != "A" {
 		t.Fatalf("parsed calc wrong: status=%q calc=%v", d.CalcStatus, d.Calc)
 	}
+	// The unified decision text: the exact header, the outcome by the real
+	// catalog name of the pinned side A (JP → Япония) and the explanation.
+	if want := "Решение нейронки:\n\nПобедитель: Япония.\n\nПрорыв обороны"; d.Decision != want {
+		t.Fatalf("decision wrong: %q", d.Decision)
+	}
 
 	// Finishing the war publishes one final result for both parties.
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {

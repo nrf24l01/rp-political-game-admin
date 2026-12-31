@@ -119,6 +119,10 @@ type WarDetail struct {
 	Calc       map[string]any `json:"calc,omitempty"`
 	RawCalc    string         `json:"raw_calc,omitempty"`
 	Result     string         `json:"result,omitempty"`
+	// Decision is the unified host-facing verdict text rendered from the
+	// latest accepted calculation: the exact header, the outcome by the
+	// pinned sides' catalog names and a short explanation.
+	Decision string `json:"decision,omitempty"`
 }
 
 // Player is one author seen in public posts, with the historical tag known at

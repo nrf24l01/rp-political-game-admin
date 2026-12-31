@@ -5,23 +5,4 @@
 {{define "answer"}}{{if eq .Status "hypothesis"}}[Предположение] {{end}}{{if eq .Status "unknown"}}[Нет данных] {{end}}{{if eq .Status "conflict"}}[Источники расходятся] {{end}}{{.Text}}
 {{if .Refs}}
 Источники: {{join .Refs ", "}}{{end}}{{end}}
-{{define "battle"}}{{.Report.Summary}}
-{{range .Report.Sides}}
-Сторона {{.Side}}.
-Выполнено: {{if .Achieved}}{{join .Achieved "; "}}{{else}}нет подтверждённых пунктов{{end}}.
-Не выполнено: {{if .Failed}}{{join .Failed "; "}}{{else}}нет данных{{end}}.
-Прорывы: {{if .Breakthrough}}{{join .Breakthrough "; "}}{{else}}не подтверждены{{end}}.
-Потери:
-{{range .Losses}}· {{.Pool}} ({{.Category}}, {{.Unit}}): {{if .Min}}{{.Min}}..{{.Max}}{{else}}неизвестно{{end}} — {{.Basis}}
-{{else}}· сведений о потерях нет
-{{end}}{{end}}
-Ущерб объектам:
-{{range .Report.Damage}}· {{.Asset}} ({{.Owner}}): {{.State}}
-{{else}}· сведений об ущербе нет
-{{end}}
-Изменения контроля:
-{{range .Report.Changes}}· {{.Region}}: {{.Before}} → {{.After}}
-{{else}}· изменений нет
-{{end}}
-Ограничения: {{if .Report.Caveats}}{{join .Report.Caveats "; "}}{{else}}нет{{end}}
-{{end}}
+{{define "battle"}}{{.Text}}{{end}}

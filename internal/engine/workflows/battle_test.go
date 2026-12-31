@@ -333,8 +333,8 @@ func (m *scriptedReview) Generate(_ context.Context, _ []*schema.Message, _ []*s
 
 // A failed review session must not destroy a valid private draft: an empty
 // review answer after a correct battle response returns the original draft
-// with the manual-check prefix in its summary, and the raw broken answer
-// never leaks into the text.
+// unchanged — no draft banner or manual-check warning rides its summary,
+// and the raw broken answer never leaks into the text.
 func TestBattleKeepsDraftWhenReviewFails(t *testing.T) {
 	full, _ := battleReplies()
 	m := &scriptedReview{replies: []string{full, ``, ``}, err: errors.New("provider down")}
@@ -349,11 +349,8 @@ func TestBattleKeepsDraftWhenReviewFails(t *testing.T) {
 	if json.Unmarshal(draft, &d) != nil {
 		t.Fatalf("draft not JSON: %s", draft)
 	}
-	if !strings.HasPrefix(d.Summary, "Черновик. Дополнительная проверка ИИ не пройдена — проверьте итог вручную.\n") {
-		t.Fatalf("fallback summary prefix missing: %q", d.Summary)
-	}
-	if !strings.Contains(d.Summary, "Сторона A заняла R7.") {
-		t.Fatalf("original summary lost: %q", d.Summary)
+	if d.Summary != "Сторона A заняла R7." {
+		t.Fatalf("summary must travel unchanged, no fallback prefix: %q", d.Summary)
 	}
 }
 

@@ -402,7 +402,10 @@ func (g *Game) reserve(ctx context.Context, tx pgx.Tx, r *Run, d *pb.Deliver) (f
 	if err := g.repo.InsertPreparedDelivery(ctx, tx, r.Job.JobId, "dm"); err != nil {
 		return nil, err
 	}
-	return func() pb.Code { return g.sendBattle(dm, r, d.GetBattleJson()) }, nil
+	// The unified decision text names the sides by their real catalog
+	// names; the catalog is the same merged one the validation used.
+	nameA, nameB := entityTitle(battleEntities, round.PartyA), entityTitle(battleEntities, round.PartyB)
+	return func() pb.Code { return g.sendBattle(dm, r, d.GetBattleJson(), nameA, nameB) }, nil
 }
 
 func (g *Game) sendAnswer(chat, thread int64, r *Run, raw []byte) pb.Code {
@@ -413,8 +416,8 @@ func (g *Game) sendAnswer(chat, thread int64, r *Run, raw []byte) pb.Code {
 	return g.sendParts(chat, thread, 0, r, text, "answer")
 }
 
-func (g *Game) sendBattle(dm int64, r *Run, raw []byte) pb.Code {
-	text, code := g.formatBattle(raw)
+func (g *Game) sendBattle(dm int64, r *Run, raw []byte, nameA, nameB string) pb.Code {
+	text, code := g.formatBattle(raw, nameA, nameB)
 	if code != bus.OK {
 		return code
 	}
@@ -495,10 +498,14 @@ func (g *Game) formatAnswer(raw []byte) (string, pb.Code) {
 	return menus.Text("answer", menus.Data{"Text": v.Text, "Refs": v.Refs, "Status": v.Status}), bus.OK
 }
 
-func (g *Game) formatBattle(raw []byte) (string, pb.Code) {
+// formatBattle validates the accepted draft and renders the unified
+// decision text: the exact header, the outcome by the pinned sides' real
+// catalog names and the short explanation. The full draft stays in the
+// journal untouched.
+func (g *Game) formatBattle(raw []byte, nameA, nameB string) (string, pb.Code) {
 	var v domain.Battle
 	if domain.Validate("battle", raw) != nil || json.Unmarshal(raw, &v) != nil {
 		return "", bus.Rejected
 	}
-	return menus.Text("battle", menus.Data{"Report": v}), bus.OK
+	return menus.Text("battle", menus.Data{"Text": VerdictText(v.Outcome, nameA, nameB, v.Summary)}), bus.OK
 }

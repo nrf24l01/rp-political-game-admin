@@ -1554,7 +1554,7 @@ func (g *Game) War(ctx context.Context, thread int64) (any, error) {
 		if e != nil {
 			return e
 		}
-		w := toWarDetail(d)
+		w := toWarDetailWithDecision(ctx, g, tx, d)
 		out = &w
 		return nil
 	})
