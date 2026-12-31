@@ -244,6 +244,7 @@ export interface WarInput {
 }
 export interface WarDetail extends WarRow {
   decision?: string
+  decision_hidden?: boolean
   game_day: string
   inputs: WarInput[]
   frozen: WarInput[]

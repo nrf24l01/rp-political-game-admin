@@ -110,6 +110,17 @@ func TestWarsViewListAndDetail(t *testing.T) {
 		t.Fatalf("decision wrong: %q", d.Decision)
 	}
 
+	// Another host never sees the private draft: no decision, no parsed
+	// calc, no raw answer — only the public status. The initiator (the
+	// fixture admin 900, seen through the fallback) keeps the full view.
+	other, err := g.War(web.WithHost(ctx, 701), 20)
+	testkit.Must(t, err)
+	o := other.(*web.WarDetail)
+	if o.Decision != "" || o.Calc != nil || o.RawCalc != "" || o.CalcStatus != "ready" || !o.DecisionHidden {
+		t.Fatalf("draft leaked to another host: status=%q decision=%q calc=%v raw=%q hidden=%v",
+			o.CalcStatus, o.Decision, o.Calc, o.RawCalc, o.DecisionHidden)
+	}
+
 	// Finishing the war publishes one final result for both parties.
 	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
 		return g.finishWar(ctx, tx, 900, 20, "Стороны согласовали мир.")

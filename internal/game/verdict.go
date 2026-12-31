@@ -57,8 +57,15 @@ const verdictHeader = "Решение нейронки:"
 // the unified decision text from the stored calculation, old or new: the
 // outcome and the summary of the latest accepted draft, with the pinned
 // sides named by their real catalog names. The raw draft stays untouched.
+// The draft is confidential: only the snapshot's initiator sees the
+// decision, the parsed calc and the raw answer — another host gets the
+// public status only.
 func toWarDetailWithDecision(ctx context.Context, g *Game, tx pgx.Tx, d *postgres.WarDetail) web.WarDetail {
 	w := toWarDetail(d)
+	if d.Initiator != 0 && d.Initiator != g.webHost(ctx) {
+		w.Decision, w.Calc, w.RawCalc, w.DecisionHidden = "", nil, "", true
+		return w
+	}
 	if w.Calc == nil {
 		return w
 	}

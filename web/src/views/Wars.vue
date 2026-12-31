@@ -158,6 +158,7 @@ const decision = computed(() => detail.value?.decision?.trim().split(/\n\s*\n/) 
           <p v-for="(paragraph, index) in decision.slice(2)" :key="index">{{ paragraph }}</p>
         </section>
         <p v-else-if="detail.calc_status === 'failed'" class="chron-error">Расчёт не удался. Проверьте события и повторите расчёт.</p>
+        <p v-else-if="detail.decision_hidden" class="dim">Черновик расчёта доступен только тому ведущему, который его запустил.</p>
         <p v-else-if="detail.calc_status === 'done' || detail.calc_status === 'ready'" class="dim">Текст предыдущего решения недоступен.</p>
 
         <h4>События войны</h4>

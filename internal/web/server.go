@@ -323,6 +323,12 @@ func HostFrom(ctx context.Context) int64 {
 	return id
 }
 
+// WithHost stores the acting Telegram host in a context: the same carrier
+// the HTTP layer uses, available to glue tests and direct service calls.
+func WithHost(ctx context.Context, telegramID int64) context.Context {
+	return withHostCtx(ctx, telegramID)
+}
+
 func (s *Server) writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)

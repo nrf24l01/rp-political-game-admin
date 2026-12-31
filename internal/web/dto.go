@@ -123,6 +123,9 @@ type WarDetail struct {
 	// latest accepted calculation: the exact header, the outcome by the
 	// pinned sides' catalog names and a short explanation.
 	Decision string `json:"decision,omitempty"`
+	// DecisionHidden marks that a draft exists but belongs to another
+	// host: the viewer gets the public status only.
+	DecisionHidden bool `json:"decision_hidden,omitempty"`
 }
 
 // Player is one author seen in public posts, with the historical tag known at

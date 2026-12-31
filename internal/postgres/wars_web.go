@@ -221,6 +221,9 @@ type WarDetail struct {
 	// there is none or it is not valid JSON — Raw carries the stored text.
 	Calc    map[string]any
 	RawCalc string
+	// Initiator is the Telegram id of the host who pinned the latest
+	// snapshot; 0 for a legacy snapshot without one.
+	Initiator int64
 	// ResultBody is the final result event of a closed conflict.
 	ResultBody string
 }
@@ -266,9 +269,9 @@ func (r *Repo) WarDetail(ctx context.Context, tx pgx.Tx, thread int64) (*WarDeta
 	// it: the calculation itself has no day.
 	var fid string
 	var revBlob []byte
-	err = tx.QueryRow(ctx, `select id::text, day::text, revisions from frozen
+	err = tx.QueryRow(ctx, `select id::text, day::text, coalesce((revisions::jsonb->>'initiator')::bigint,0), revisions from frozen
 		where thread_id=$1 order by round_no desc, day desc limit 1`, thread).
-		Scan(&fid, &d.CalcDay, &revBlob)
+		Scan(&fid, &d.CalcDay, &d.Initiator, &revBlob)
 	switch {
 	case err == pgx.ErrNoRows:
 	case err != nil:
