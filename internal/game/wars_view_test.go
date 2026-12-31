@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5"
+	"strings"
 	client "github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
 	"github.com/nrf24l01/rp-political-game-admin/internal/testkit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/web"
@@ -116,3 +118,88 @@ func TestWarsViewListAndDetail(t *testing.T) {
 		t.Fatal("fixture broken: the bind wizard must answer")
 	}
 }
+
+// TestWarsWebCalculate proves the web calculate path: one call starts the
+// same calculation the Telegram action runs, a second call refuses the
+// duplicate, the undated events pass to the screen without a substituted
+// day, and a finished job without a surviving trace still reports done —
+// with the provider envelope unwrapped to choices[].message.content.
+func TestWarsWebCalculate(t *testing.T) {
+	g, fm, _, ctx := warFixture(t, "1936-06-02")
+	db := g.DB
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 7, Message: client.Message{ID: 7, Chat: -100, Thread: 20, Topic: "Японо-китайский конфликт", User: 900, Text: "/bind_war", Sent: time.Now()}}))
+	// Заявка ведущего без игровой подписи: без даты — расчёт и экран
+	// никогда не подставляют текущий день.
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 8, Message: client.Message{ID: 11, Chat: -100, Thread: 20, User: 900, Text: "[A] Резерв введён: 150 человек.", Sent: time.Now()}}))
+	// Легаси-вводная без pub_revision остаётся в составе войны.
+	testkit.Must(t, ignoreTag(db.Exec(ctx, `insert into battle_input (game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,explicit_side,sent_at,update_id,author_id)
+		values (1,20,1,777,1,-100,1,'B','Легаси вводная стороны B: 100 человек.',true,now(),0,702)`)))
+
+	detail, err := g.War(ctx, 20)
+	testkit.Must(t, err)
+	d := detail.(*web.WarDetail)
+	legacy := false
+	for _, i := range d.Inputs {
+		if i.Msg == 777 {
+			legacy = i.Day == "" // no pub_revision: no substituted day
+		}
+	}
+	if !legacy {
+		t.Fatalf("war events must keep the legacy row undated: %+v", d.Inputs)
+	}
+
+	// The web calculate starts the job.
+	out, err := g.WarCalculate(ctx, 20)
+	testkit.Must(t, err)
+	if m := out.(map[string]any); m["status"] != "running" {
+		t.Fatalf("calculate result wrong: %v", out)
+	}
+	// A duplicate refuses while the job is in flight.
+	if _, err := g.WarCalculate(ctx, 20); err == nil || err.Error() != "расчёт уже идёт: дождитесь завершения" {
+		t.Fatalf("duplicate not refused: %v", err)
+	}
+	// The initiator is the web host (the fixture admin).
+	var initiator int64
+	testkit.Must(t, db.QueryRow(ctx, `select initiator from battle where thread_id=20 and round_no=1`).Scan(&initiator))
+	if initiator != 900 {
+		t.Fatalf("initiator wrong: %d", initiator)
+	}
+
+	// The job finishes without any llm_call trace: the status is done, the
+	// answer empty.
+	var jobID string
+	testkit.Must(t, db.QueryRow(ctx, `select id::text from job where kind='battle' order by created_at desc limit 1`).Scan(&jobID))
+	testkit.Must(t, ignoreTag(db.Exec(ctx, `update job set status='done' where id=$1::uuid`, jobID)))
+	detail, err = g.War(ctx, 20)
+	testkit.Must(t, err)
+	d = detail.(*web.WarDetail)
+	if d.CalcStatus != "done" || d.Calc != nil {
+		t.Fatalf("done without trace wrong: status=%q calc=%v", d.CalcStatus, d.Calc)
+	}
+
+	// The provider answer travels as the raw envelope: the content is
+	// unwrapped for the screen.
+	battleJSON := `{"choices":[{"message":{"content":"{\"outcome\":\"A\",\"summary\":\"Прорыв\",\"sides\":[],\"damage\":[],\"changes\":[],\"caveats\":[]}"}}]}`
+	now := time.Now()
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		return g.repo.StoreLLMCall(ctx, tx, "33333333-3333-3333-3333-333333333333", now, &now, "m", "battle", "battle",
+			"ok", 200, `{}`, battleJSON, "", 10, 5, nil, 100, 0, 0, jobID, "", "", "")
+	}))
+	detail, err = g.War(ctx, 20)
+	testkit.Must(t, err)
+	d = detail.(*web.WarDetail)
+	if d.CalcStatus != "ready" || d.Calc == nil || d.Calc["outcome"] != "A" || strings.Contains(d.RawCalc, "choices") {
+		t.Fatalf("envelope not unwrapped: status=%q raw=%.200s", d.CalcStatus, d.RawCalc)
+	}
+	// The calculation carries no date of its own: the events keep their
+	// own (or empty) days — the legacy row never gained one.
+	for _, i := range d.Inputs {
+		if i.Msg == 777 && i.Day != "" {
+			t.Fatalf("undated legacy event gained a day: %+v", i)
+		}
+	}
+	_ = fm
+}
+
+// ignoreTag drops the command tag of an Exec for testkit.Must.
+func ignoreTag(_ pgconn.CommandTag, err error) error { return err }

@@ -23,6 +23,8 @@ type stubProvider struct {
 	assigned    []string
 	tags        []SetTagRequest
 	events      []AddEventRequest
+	calcThread  int64
+	calcHost    int64
 	previewResp map[string]any
 	previewData []byte
 	failSandbox bool
@@ -36,6 +38,13 @@ func (p *stubProvider) Wars(context.Context) (any, error) {
 }
 func (p *stubProvider) War(context.Context, int64) (any, error) {
 	return map[string]any{}, nil
+}
+func (p *stubProvider) WarCalculate(ctx context.Context, thread int64) (any, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calcThread = thread
+	p.calcHost = HostFrom(ctx)
+	return map[string]any{"ok": true, "status": "running"}, nil
 }
 func (p *stubProvider) Events(context.Context, EventFilter) (any, error) {
 	return map[string]any{"events": []any{}}, nil
@@ -212,8 +221,51 @@ func TestProtectedAPIRejectsAnonymous(t *testing.T) {
 	}
 }
 
-func TestMutatingAPIDemandsCSRF(t *testing.T) {
-	s := newTestServer(&stubProvider{})
+// The web calculate button runs through session + CSRF like every mutation:
+// without the token the calculation never starts, with it the provider sees
+// the parsed thread and the session's host id as the initiator.
+func TestWarCalculateEndpoint(t *testing.T) {
+	p := &stubProvider{}
+	s := newTestServer(p)
+	cookie, csrf := login(t, s)
+	// No session: 401 before anything happens.
+	rec := httptest.NewRecorder()
+	s.ServeHTTPLite(rec, httptest.NewRequest("POST", "/api/wars/20/calculate", nil))
+	if rec.Code != 401 {
+		t.Fatalf("expected 401 without session, got %d", rec.Code)
+	}
+	// Session but no CSRF: 403, the calculation must not start.
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/wars/20/calculate", nil)
+	req.AddCookie(cookie)
+	s.ServeHTTPLite(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("expected 403 without csrf, got %d", rec.Code)
+	}
+	// With CSRF the thread is parsed and the provider called.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/api/wars/20/calculate", nil)
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	s.ServeHTTPLite(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("expected 200 with csrf, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if p.calcThread != 20 {
+		t.Fatalf("provider got thread %d", p.calcThread)
+	}
+	// A bad topic refuses before the provider.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/api/wars/abc/calculate", nil)
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	s.ServeHTTPLite(rec, req)
+	if rec.Code != 400 {
+		t.Fatalf("expected 400 for a bad topic, got %d", rec.Code)
+	}
+}
+
+func TestMutatingAPIDemandsCSRF(t *testing.T) {	s := newTestServer(&stubProvider{})
 	cookie, csrf := login(t, s)
 	body, _ := json.Marshal(SandboxBattleRequest{PartyA: "DE", PartyB: "FR", BriefA: "a", BriefB: "b"})
 	// Without the CSRF header the sandbox must not run at all.

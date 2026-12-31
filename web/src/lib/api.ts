@@ -90,6 +90,8 @@ deleteCountryTitle: (code: string) => request('DELETE', `/api/country-titles/${e
   sandboxBattle: (req: SandboxRequest) => request<SandboxResult>('POST', '/api/battle/sandbox', req),
   wars: () => request<{ wars: WarRow[] }>('GET', '/api/wars'),
   war: (thread: number) => request<WarDetail>('GET', `/api/wars/${thread}`),
+  warCalculate: (thread: number) =>
+    request<{ ok: boolean; status: string }>('POST', `/api/wars/${thread}/calculate`),
   importUpload: async (file: File, boundaries: string, selected: number[]) => {
     const form = new FormData()
     form.append('file', file)
@@ -234,6 +236,10 @@ export interface WarInput {
   msg: number
   rev: number
   part: number
+  round: number
+  country?: string
+  effects: Effect[]
+  unresolved: string[]
 }
 export interface WarDetail extends WarRow {
   game_day: string

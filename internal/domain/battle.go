@@ -85,9 +85,9 @@ func CheckBattle(data []byte, pools []Pool, allowed Allowed, assets map[string]s
 			}
 		}
 		if len(side.Refs) == 0 {
-			if b.Outcome != "insufficient" {
-				return b, ErrBattle
-			}
+			// A side without any refs stayed silent: it performed no
+			// actions and must stay empty — no invented claims. The
+			// outcome itself is free: the acting side may still win.
 			if len(side.Losses) > 0 || len(side.Achieved) > 0 || len(side.Failed) > 0 || len(side.Breakthrough) > 0 {
 				return b, ErrBattle
 			}

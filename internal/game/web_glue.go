@@ -1523,7 +1523,8 @@ func toWarInputs(rows []postgres.WarInput) []web.WarInput {
 	out := make([]web.WarInput, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, web.WarInput{Side: r.Side, Body: r.Body, Day: r.Day,
-			Msg: r.Msg, Rev: r.Rev, Part: r.Part})
+			Msg: r.Msg, Rev: r.Rev, Part: r.Part, Round: r.Round, Country: r.Country,
+			Effects: decodeEffects(r.Effects), Unresolved: decodeUnresolved(r.Unresolved)})
 	}
 	return out
 }
@@ -1561,4 +1562,33 @@ func (g *Game) War(ctx context.Context, thread int64) (any, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// WarCalculate starts one calculation of the conflict on behalf of the web
+// host: the same service path the Telegram action uses, with the session's
+// Telegram id as the initiator when the web layer supplied one — the
+// private draft goes to the acting host. A calculation already in flight
+// refuses a duplicate; the round without two decided sides or without any
+// events refuses too.
+func (g *Game) WarCalculate(ctx context.Context, thread int64) (any, error) {
+	err := g.transaction(ctx, func(tx pgx.Tx) error {
+		_, err := g.freezeRound(ctx, tx, thread, 0)
+		return err
+	})
+	switch {
+	case err == nil:
+	case strings.Contains(err.Error(), "already_running"):
+		return nil, errUser("расчёт уже идёт: дождитесь завершения")
+	case strings.Contains(err.Error(), "no_parties"):
+		return nil, errUser("стороны конфликта не определены")
+	case strings.Contains(err.Error(), "no_inputs"):
+		return nil, errUser("событий войны нет")
+	case strings.Contains(err.Error(), "round_not_open"):
+		return nil, errUser("война уже завершена")
+	case strings.Contains(err.Error(), "no_snapshot"):
+		return nil, errUser("снимок мира ещё не собран: повторите позже")
+	default:
+		return nil, err
+	}
+	return map[string]any{"ok": true, "status": "running"}, nil
 }

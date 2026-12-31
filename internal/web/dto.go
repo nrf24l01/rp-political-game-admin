@@ -85,14 +85,21 @@ type WarRow struct {
 	Result     string `json:"result,omitempty"`
 }
 
-// WarInput is one заявка shown in the war detail.
+// WarInput is one event of the war shown in the detail: the stored input
+// row with the author country and the parse result of the current
+// revision. The side follows the author at intake; affected (target)
+// countries never change it.
 type WarInput struct {
-	Side string `json:"side"`
-	Body string `json:"body"`
-	Day  string `json:"day"`
-	Msg  int64  `json:"msg"`
-	Rev  int64  `json:"rev"`
-	Part int    `json:"part"`
+	Side     string   `json:"side"`
+	Body     string   `json:"body"`
+	Day      string   `json:"day"`
+	Msg      int64    `json:"msg"`
+	Rev      int64    `json:"rev"`
+	Part     int      `json:"part"`
+	Round    int64    `json:"round"`
+	Country  string   `json:"country,omitempty"`
+	Effects  []Effect `json:"effects"`
+	Unresolved []string `json:"unresolved"`
 }
 
 // WarDetail is the expanded view of one conflict.

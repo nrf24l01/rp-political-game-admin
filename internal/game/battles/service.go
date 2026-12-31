@@ -409,7 +409,7 @@ func (s *Service) freezeMode(ctx context.Context, tx pgx.Tx, thread int64, rerun
 	if err != nil {
 		return nil, err
 	}
-	parts, err := s.Repo.BattleInputSnapshot(ctx, tx, thread, b.Round, day)
+	parts, err := s.Repo.BattleInputSnapshot(ctx, tx, thread, b.Round)
 	if err != nil {
 		return nil, err
 	}

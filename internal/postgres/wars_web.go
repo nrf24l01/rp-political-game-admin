@@ -8,6 +8,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -47,21 +48,15 @@ func (r *Repo) WarsList(ctx context.Context, tx pgx.Tx) ([]WarListRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	type frozen struct {
-		id  string
-		day string
-	}
-	fr := map[int64]frozen{}
 	var out []WarListRow
 	for rows.Next() {
 		var w WarListRow
-		var f frozen
+		var day, fid string
 		if err := rows.Scan(&w.Thread, &w.Title, &w.No, &w.Round, &w.PartyA, &w.PartyB,
-			&w.Status, &f.day, &f.id); err != nil {
+			&w.Status, &day, &fid); err != nil {
 			return nil, err
 		}
-		w.CalcDay = f.day
-		fr[w.Thread] = f
+		w.CalcDay = day
 		out = append(out, w)
 	}
 	if err := rows.Err(); err != nil {
@@ -72,33 +67,37 @@ func (r *Repo) WarsList(ctx context.Context, tx pgx.Tx) ([]WarListRow, error) {
 		if w.ResultBody, err = r.WarResultBody(ctx, tx, w.Thread); err != nil {
 			return nil, err
 		}
-		if w.CalcStatus, err = r.battleCalcStatus(ctx, tx, fr[w.Thread].id); err != nil {
+		if w.CalcStatus, err = r.battleCalcStatus(ctx, tx, w.Thread); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
 }
 
-// battleCalcStatus resolves the state of the last calculation of one frozen
-// snapshot: a battle job in flight wins, an ok model answer marks ready.
-func (r *Repo) battleCalcStatus(ctx context.Context, tx pgx.Tx, frozenID string) (string, error) {
-	if frozenID == "" {
+// battleCalcStatus resolves the state of the last calculation of one
+// conflict. The last attempt is the newest battle job of the thread's
+// snapshots by created_at — never by the model call time. A job in flight
+// reports running; a finished job reports done even when no llm_call trace
+// survives; an ok battle trace still reports ready for the UI emphasis.
+func (r *Repo) battleCalcStatus(ctx context.Context, tx pgx.Tx, thread int64) (string, error) {
+	var status string
+	err := tx.QueryRow(ctx, `select case
+			when j.status in ('pending','active','sending') then 'running'
+			when exists (select 1 from llm_call c where c.trace_id=j.id::text
+				and c.stage='battle' and c.status='ok') then 'ready'
+			when j.status='done' then 'done'
+			else '' end
+		from job j
+		where j.kind='battle' and j.input_id in (
+				select id::text from frozen where thread_id=$1)
+		order by j.created_at desc limit 1`, thread).Scan(&status)
+	if err == pgx.ErrNoRows {
 		return "", nil
 	}
-	var running, ready bool
-	err := tx.QueryRow(ctx, `select
-			exists(select 1 from job j where j.kind='battle' and j.input_id=$1
-				and j.status in ('pending','active','sending')),
-			exists(select 1 from llm_call c join job j on j.id::text=c.trace_id
-				where j.kind='battle' and j.input_id=$1 and c.stage='battle' and c.status='ok')`,
-		frozenID).Scan(&running, &ready)
-	if err != nil || running {
-		return "running", err
+	if err != nil {
+		return "", err
 	}
-	if ready {
-		return "ready", nil
-	}
-	return "", nil
+	return status, nil
 }
 
 // WarResultBody returns the latest active revision of the final result event
@@ -118,7 +117,9 @@ func (r *Repo) WarResultBody(ctx context.Context, tx pgx.Tx, thread int64) (stri
 	return body, nil
 }
 
-// WarInput is one заявка of a round as the wars detail shows it.
+// WarInput is one event of a conflict as the wars detail shows it: the
+// stored input row with the author country and the parse result of the
+// current revision.
 type WarInput struct {
 	Side string
 	Body string
@@ -126,6 +127,15 @@ type WarInput struct {
 	Msg  int64
 	Rev  int64
 	Part int
+	// Round is the conflict round the input belongs to.
+	Round int64
+	// Country is the author country of the stored revision; empty for a
+	// legacy input without any pub_revision.
+	Country string
+	// Effects and Unresolved are the raw parse-result JSON of the current
+	// revision; empty when the event was never parsed.
+	Effects    []byte
+	Unresolved []byte
 }
 
 // WarDetail is the expanded view of one conflict.
@@ -174,19 +184,21 @@ func (r *Repo) WarDetail(ctx context.Context, tx pgx.Tx, thread int64) (*WarDeta
 	if d.GameDay, err = r.GameDay(ctx, tx); err != nil {
 		return nil, err
 	}
-	// Live заявки of the newest round, voided posts excluded.
-	if d.Round > 0 {
-		parts, err := r.BattleInputSnapshot(ctx, tx, thread, d.Round, d.GameDay)
-		if err != nil {
-			return nil, err
-		}
-		d.Inputs = make([]WarInput, 0, len(parts))
-		for _, p := range parts {
-			d.Inputs = append(d.Inputs, WarInput{Side: p.Side, Body: p.Body,
-				Day: p.Day, Msg: p.Msg, Rev: p.Rev, Part: p.Part})
-		}
+	// The war's events: every active battle_input of the conflict — legacy
+	// rows without a pub_revision included, deleted (voided) excluded —
+	// with the author country and the parse result of the current revision.
+	// The side label comes from the stored input side, which follows the
+	// author's country at intake: the affected (target) countries never
+	// flip it. The calculation passes the same rows, undated ones without
+	// a day — no fictitious date is substituted anywhere.
+	if parts, err := r.WarEvents(ctx, tx, thread); err != nil {
+		return nil, err
+	} else if len(parts) > 0 {
+		d.Inputs = parts
 	}
-	// The pinned snapshot of the last calculation, when one exists.
+	// The pinned snapshot of the last calculation, when one exists. The
+	// date is kept for legacy compatibility but the panel no longer shows
+	// it: the calculation itself has no day.
 	var fid string
 	var revBlob []byte
 	err = tx.QueryRow(ctx, `select id::text, day::text, revisions from frozen
@@ -198,13 +210,13 @@ func (r *Repo) WarDetail(ctx context.Context, tx pgx.Tx, thread int64) (*WarDeta
 		return nil, err
 	default:
 		_ = revBlob
-		if d.CalcStatus, err = r.battleCalcStatus(ctx, tx, fid); err != nil {
+		if d.CalcStatus, err = r.battleCalcStatus(ctx, tx, thread); err != nil {
 			return nil, err
 		}
 		if d.Frozen, err = r.frozenInputs(ctx, tx, fid); err != nil {
 			return nil, err
 		}
-		if d.RawCalc, err = r.battleAnswer(ctx, tx, fid); err != nil {
+		if d.RawCalc, err = r.battleAnswer(ctx, tx, thread); err != nil {
 			return nil, err
 		}
 		if json.Unmarshal([]byte(d.RawCalc), &d.Calc) != nil {
@@ -215,6 +227,43 @@ func (r *Repo) WarDetail(ctx context.Context, tx pgx.Tx, thread int64) (*WarDeta
 		return nil, err
 	}
 	return d, nil
+}
+
+// WarEvents lists the conflict's events: every active battle_input row with
+// the latest revision per message across all rounds — legacy rows without a
+// pub_revision included, deleted (voided) inputs excluded — joined with the
+// author country and the parse result of that revision at the current
+// generation. This is the same composition the calculation receives, shown
+// on the screen: author sides, no day filtering, no substituted dates.
+func (r *Repo) WarEvents(ctx context.Context, tx pgx.Tx, thread int64) ([]WarInput, error) {
+	rows, err := tx.Query(ctx, `select bi.round_no, bi.msg_id, bi.rev, bi.part_no, bi.side, bi.body,
+			coalesce(pr.game_day::text, ''), coalesce(pr.country, ''),
+			coalesce(es.effects, '[]'::jsonb), coalesce(es.unresolved, '[]'::jsonb)
+		from battle_input bi
+		left join pub_revision pr on pr.game_id=1 and pr.msg_id=bi.msg_id and pr.rev=bi.rev
+		left join lateral (select e.effects, e.unresolved from effect_set e
+			where e.game_id=1 and e.msg_id=bi.msg_id and e.rev=bi.rev
+			order by e.generation desc limit 1) es on true
+		where bi.game_id=1 and bi.thread_id=$1
+		  and bi.rev=(select max(bi2.rev) from battle_input bi2
+			where bi2.game_id=1 and bi2.thread_id=$1 and bi2.msg_id=bi.msg_id)
+		  and not exists (select 1 from pub_revision pv where pv.game_id=bi.game_id
+			and pv.msg_id=bi.msg_id and pv.rev>=bi.rev and pv.voided)
+		order by bi.round_no, bi.msg_id, bi.part_no`, thread)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []WarInput{}
+	for rows.Next() {
+		var v WarInput
+		if err := rows.Scan(&v.Round, &v.Msg, &v.Rev, &v.Part, &v.Side, &v.Body,
+			&v.Day, &v.Country, &v.Effects, &v.Unresolved); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
 }
 
 // frozenInputs unpacks the pinned round sources of one snapshot.
@@ -254,19 +303,43 @@ type domainSource struct {
 	Date string `json:"Date"`
 }
 
-// battleAnswer returns the raw content of the latest ok battle attempt of
-// one frozen snapshot; empty when none is stored.
-func (r *Repo) battleAnswer(ctx context.Context, tx pgx.Tx, frozenID string) (string, error) {
+// battleAnswer returns the content of the latest battle attempt of one
+// conflict, newest job first by created_at. The provider answer may travel
+// as the raw envelope with choices[].message.content — the content is
+// unwrapped; a stored plain draft passes through as is. Only an ok trace
+// carries an answer; empty when none is stored.
+func (r *Repo) battleAnswer(ctx context.Context, tx pgx.Tx, thread int64) (string, error) {
 	var body string
 	err := tx.QueryRow(ctx, `select coalesce(c.response_body,'') from llm_call c
 		join job j on j.id::text=c.trace_id
-		where j.kind='battle' and j.input_id=$1 and c.stage='battle' and c.status='ok'
-		order by c.started_at desc limit 1`, frozenID).Scan(&body)
+		where j.kind='battle' and c.stage='battle' and c.status='ok'
+			and j.input_id in (select id::text from frozen where thread_id=$1)
+		order by j.created_at desc, c.started_at desc limit 1`, thread).Scan(&body)
 	if err == pgx.ErrNoRows {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	return body, nil
+	return providerContent(body), nil
+}
+
+// providerContent unwraps the provider envelope: an answer shaped as
+// {"choices":[{"message":{"content":"..."}}]} yields the content; anything
+// else — a stored accepted draft — passes through unchanged.
+func providerContent(raw string) string {
+	if !strings.HasPrefix(raw, "{") {
+		return raw
+	}
+	var env struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal([]byte(raw), &env) != nil || len(env.Choices) == 0 || env.Choices[0].Message.Content == "" {
+		return raw
+	}
+	return env.Choices[0].Message.Content
 }

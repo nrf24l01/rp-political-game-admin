@@ -219,6 +219,32 @@ func (s *Server) warDetail(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, out)
 }
 
+// warCalculate starts one calculation of the conflict on behalf of the
+// session host: session, CSRF and the initiator ride in the context, same
+// as every other mutation.
+func (s *Server) warCalculate(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.current(w, r)
+	if !ok {
+		s.fail(w, http.StatusUnauthorized, "требуется вход")
+		return
+	}
+	if !csrfOK(r, sess) {
+		s.fail(w, http.StatusForbidden, "csrf")
+		return
+	}
+	thread, err := strconv.ParseInt(r.PathValue("thread"), 10, 64)
+	if err != nil || thread == 0 {
+		s.fail(w, http.StatusBadRequest, "неверный топик")
+		return
+	}
+	out, err := s.opt.Provider.WarCalculate(withHost(r, sess).Context(), thread)
+	if err != nil {
+		s.fail(w, http.StatusBadRequest, safeMessage(err))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
 // parseStatus serves post parse statuses for the overview.
 func (s *Server) parseStatus(w http.ResponseWriter, r *http.Request) {
 	out, err := s.opt.Provider.ParseStatus(r.Context())

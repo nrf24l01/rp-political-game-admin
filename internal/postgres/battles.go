@@ -224,10 +224,12 @@ type BattleSnapshotPart struct {
 // BattleInputSnapshot lists every part of the latest revision of every
 // stored input of one round, stable order: the full text of each message
 // travels, nothing is dropped and nothing is duplicated. An input without
-// a published revision (legacy) carries the click's game day.
-func (r *Repo) BattleInputSnapshot(ctx context.Context, tx pgx.Tx, thread, round int64, day string) ([]BattleSnapshotPart, error) {
+// a published revision (legacy) and an undated input carry no date: the
+// calculation has no day of its own, and the current day is never
+// substituted. Deleted (voided) inputs leave the composition.
+func (r *Repo) BattleInputSnapshot(ctx context.Context, tx pgx.Tx, thread, round int64) ([]BattleSnapshotPart, error) {
 	rows, err := tx.Query(ctx, `select bi.msg_id,bi.rev,bi.part_no,bi.side,bi.body,
-			coalesce(pr.game_day::text, $3::text)
+			coalesce(pr.game_day::text, '')
 		from battle_input bi
 		left join pub_revision pr on pr.game_id=1 and pr.msg_id=bi.msg_id and pr.rev=bi.rev
 		where bi.game_id=1 and bi.thread_id=$1 and bi.round_no=$2
@@ -235,7 +237,7 @@ func (r *Repo) BattleInputSnapshot(ctx context.Context, tx pgx.Tx, thread, round
 			where bi2.game_id=1 and bi2.thread_id=$1 and bi2.round_no=$2 and bi2.msg_id=bi.msg_id)
 		  and not exists (select 1 from pub_revision pv where pv.game_id=bi.game_id
 			and pv.msg_id=bi.msg_id and pv.rev>=bi.rev and pv.voided)
-		order by bi.msg_id,bi.part_no`, thread, round, day)
+		order by bi.msg_id,bi.part_no`, thread, round)
 	if err != nil {
 		return nil, err
 	}

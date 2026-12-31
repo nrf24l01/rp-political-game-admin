@@ -144,11 +144,13 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 	if len(missing) > 0 {
 		payload["sides_without_orders"] = missing
 	}
-	// A side that submitted no orders may never receive a result: the
-	// only acceptable outcome is insufficient, and the absent side stays
-	// empty — no claims, no losses. This rides the domain check object,
-	// so it holds for the original draft, the repaired one and the
-	// review-failure fallback alike, before any review runs.
+	// Silence is not insufficient: a side that submitted no inputs simply
+	// performed no actions. The only hard rule is that the model must not
+	// invent them — the absent side stays empty (no refs, no achieved,
+	// no losses), while the acting side may still receive a real outcome.
+	// This rides the domain check object, so it holds for the original
+	// draft, the repaired one and the review-failure fallback alike,
+	// before any review runs.
 	validate := func(raw json.RawMessage) error {
 		if domain.Validate("battle", raw) != nil {
 			return fmt.Errorf("%w: battle JSON schema mismatch: sides must be array of exactly 2 objects A/B with losses arrays; use integer min/max or both null", runtime.ErrInvalid)
@@ -158,15 +160,12 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 			return fmt.Errorf("%w: battle rules failed: each losses.pool must be an exact id from input.pools and belong to that side with matching unit; sum of max per pool must not exceed its max; refs must be allowed source IDs from evidence/state/inputs or tools, never pool IDs; changes.region exact region id, changes.before must equal current state control and differ from after; damage asset must exist", runtime.ErrInvalid)
 		}
 		if len(missing) > 0 {
-			if checked.Outcome != "insufficient" {
-				return fmt.Errorf("%w: a side without submitted orders may never receive a result: outcome must be insufficient", runtime.ErrInvalid)
-			}
 			for _, side := range checked.Sides {
 				if _, absent := absentSides[side.Side]; !absent {
 					continue
 				}
 				if len(side.Refs) != 0 || len(side.Achieved) != 0 || len(side.Failed) != 0 || len(side.Losses) != 0 || len(side.Breakthrough) != 0 {
-					return fmt.Errorf("%w: a side without submitted orders stays empty: no refs, achieved, failed, losses or breakthroughs", runtime.ErrInvalid)
+					return fmt.Errorf("%w: a side without submitted orders stays empty: no refs, achieved, failed, losses or breakthroughs — silence means no actions", runtime.ErrInvalid)
 				}
 			}
 		}

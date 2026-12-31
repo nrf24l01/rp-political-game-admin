@@ -21,7 +21,7 @@ func snapshotSides(t *testing.T, g *Game, day string) map[int64]postgres.BattleS
 	t.Helper()
 	var out map[int64]postgres.BattleSnapshotPart
 	testkit.Must(t, g.transaction(t.Context(), func(tx pgx.Tx) error {
-		parts, err := g.repo.BattleInputSnapshot(t.Context(), tx, 20, 1, day)
+		parts, err := g.repo.BattleInputSnapshot(t.Context(), tx, 20, 1)
 		if err != nil {
 			return err
 		}

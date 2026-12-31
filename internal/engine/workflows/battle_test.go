@@ -68,19 +68,21 @@ func battleInput(t *testing.T, withSideB bool) []byte {
 	return raw
 }
 
-// battleReplies builds a sufficient (two-sided) and an insufficient (one-sided)
-// draft that satisfy the production validator.
+// battleReplies builds a sufficient (two-sided) draft and two one-sided
+// drafts that satisfy the production validator: a silent side performed no
+// actions — it stays empty, the acting side may still win.
 func battleReplies() (string, string) {
 	full := `{"outcome":"A","summary":"Сторона A заняла R7.","sides":[
 		{"side":"A","achieved":["Занят R7"],"failed":[],"breakthroughs":[],"losses":[],"refs":["T8","E90.1"]},
 		{"side":"B","achieved":[],"failed":["R7 потерян"],"breakthroughs":[],"losses":[],"refs":["E90.1"]}],
 		"damage":[],"changes":[{"region":"R7","before":"B","after":"A","refs":["E90.1"]}],
 		"caveats":[],"refs":["T8","E90.1"]}`
-	insufficient := `{"outcome":"insufficient","summary":"Вводные стороны B не переданы.","sides":[
-		{"side":"A","achieved":["Заявлено занятие R7"],"failed":[],"breakthroughs":[],"losses":[],"refs":["T8"]},
+	oneSided := `{"outcome":"A","summary":"Сторона B бездействовала, сторона A заняла R7 без противодействия.","sides":[
+		{"side":"A","achieved":["Занят R7"],"failed":[],"breakthroughs":[],"losses":[],"refs":["T8","E90.1"]},
 		{"side":"B","achieved":[],"failed":[],"breakthroughs":[],"losses":[],"refs":[]}],
-		"damage":[],"changes":[],"caveats":["Нет приказа стороны B."],"refs":["T8","E90.1"]}`
-	return full, insufficient
+		"damage":[],"changes":[{"region":"R7","before":"B","after":"A","refs":["E90.1"]}],
+		"caveats":["Сторона B не передала вводную."],"refs":["T8","E90.1"]}`
+	return full, oneSided
 }
 
 // The packet carries human-readable party names from the entity registry so
@@ -114,8 +116,8 @@ func TestBattlePayloadCarriesPartyNames(t *testing.T) {
 // missing side and the review stays tool-free. The model must not search for
 // the absent orders: the validator rejects any win for a side without them.
 func TestBattleWithoutOneSideRunsToolFree(t *testing.T) {
-	_, insufficient := battleReplies()
-	m := &capturing{replies: []string{insufficient, `{"issues":[]}`}}
+	_, oneSided := battleReplies()
+	m := &capturing{replies: []string{oneSided, `{"issues":[]}`}}
 	svc := &Service{Model: m}
 	_, draft, err := svc.Workflow(t.Context(), bus.Battle, &pb.ContextReply{Scope: &pb.Scope{}, InputJson: battleInput(t, false)})
 	if err != nil {
@@ -153,17 +155,82 @@ func TestBattleWithBothSidesKeepsTools(t *testing.T) {
 	}
 }
 
-// The validator is not weakened: an absent side may never be given a result.
-// The refs on the absent side are a real event (evidence), not an order —
-// the draft must be insufficient with an empty absent side, and this holds
-// before any review runs, so the review-failure fallback cannot slip it
-// through either.
-func TestBattleMissingSideCannotWin(t *testing.T) {
+// Silence is not insufficient: a side that submitted no inputs performed no
+// actions. The battle still judges the acting side against the confirmed
+// facts — a one-sided draft may carry a real outcome, and the review stays
+// tool-free.
+func TestBattleSilentSideKeepsOutcome(t *testing.T) {
+	_, oneSided := battleReplies()
+	m := &capturing{replies: []string{oneSided, `{"issues":[]}`}}
+	svc := &Service{Model: m}
+	_, draft, err := svc.Workflow(t.Context(), bus.Battle, &pb.ContextReply{Scope: &pb.Scope{}, InputJson: battleInput(t, false)})
+	if err != nil {
+		t.Fatalf("one-sided battle failed: %v", err)
+	}
+	var d struct {
+		Outcome string `json:"outcome"`
+	}
+	if json.Unmarshal(draft, &d) != nil || d.Outcome != "A" {
+		t.Fatalf("one-sided outcome lost: %s", draft)
+	}
+	if !strings.Contains(m.calls[0].user, `"sides_without_orders":["B"]`) {
+		t.Fatalf("missing-side mark absent: %.300s", m.calls[0].user)
+	}
+}
+
+// The mirror case: only side B submitted, side A is silent — the same rule
+// holds with the sides swapped.
+func TestBattleSilentSideAKeepsOutcome(t *testing.T) {
+	in := domain.Input{
+		Context: domain.Context{
+			Date: "1936-06-02",
+			Evidence: []domain.Source{
+				{ID: "T9", Text: "Цель B — удержать R7, группа 100 человек."},
+				{ID: "E90.1", Text: "R7 контролирует B."},
+			},
+			State: []domain.Fact{{Subject: "R7", Key: "control", Value: "B", Ref: "E90.1"}},
+		},
+		Round: &domain.Round{
+			B:      []domain.Source{{ID: "T9", Text: "Цель B — удержать R7, группа 100 человек."}},
+			Pools:  []domain.Pool{{ID: "B1", Side: "B", Unit: "people", Max: nil}},
+			PartyA: "DE", PartyB: "PL",
+		},
+	}
+	bOnly := `{"outcome":"B","summary":"Сторона A бездействовала, R7 остаётся за стороной B.","sides":[
+		{"side":"A","achieved":[],"failed":[],"breakthroughs":[],"losses":[],"refs":[]},
+		{"side":"B","achieved":["R7 удержан"],"failed":[],"breakthroughs":[],"losses":[],"refs":["T9","E90.1"]}],
+		"damage":[],"changes":[],"caveats":["Сторона A не передала вводную."],"refs":["T9","E90.1"]}`
+	payload, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &capturing{replies: []string{bOnly, `{"issues":[]}`}}
+	svc := &Service{Model: m}
+	_, draft, err := svc.Workflow(t.Context(), bus.Battle, &pb.ContextReply{Scope: &pb.Scope{}, InputJson: payload})
+	if err != nil {
+		t.Fatalf("B-only battle failed: %v", err)
+	}
+	var d struct {
+		Outcome string `json:"outcome"`
+	}
+	if json.Unmarshal(draft, &d) != nil || d.Outcome != "B" {
+		t.Fatalf("B-only outcome lost: %s", draft)
+	}
+	if !strings.Contains(m.calls[0].user, `"sides_without_orders":["A"]`) {
+		t.Fatalf("missing-side mark absent: %.300s", m.calls[0].user)
+	}
+}
+
+// The silent side still stays empty: no refs, no achieved, no losses — the
+// model must not invent its actions, and this holds before any review runs,
+// so the review-failure fallback cannot slip it through either.
+func TestBattleSilentSideStaysEmpty(t *testing.T) {
 	full, _ := battleReplies()
+	// The two-sided draft gives the silent side B a failed claim and refs.
 	m := &capturing{replies: []string{full, full, full}}
 	svc := &Service{Model: m}
 	if _, _, err := svc.Workflow(t.Context(), bus.Battle, &pb.ContextReply{Scope: &pb.Scope{}, InputJson: battleInput(t, false)}); !isInvalid(err) {
-		t.Fatalf("absent side accepted a win: %v", err)
+		t.Fatalf("silent side given actions: %v", err)
 	}
 }
 
