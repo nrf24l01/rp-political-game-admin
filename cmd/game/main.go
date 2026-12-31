@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -32,9 +33,46 @@ func main() {
 		fmt.Fprintln(os.Stderr, "config_error:", err)
 		os.Exit(config.ExitCode(err))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "restore-war-event" {
+		if err := restoreWarEvent(cfg, os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	app.Run("game", cfg.LogLevel, func(ctx context.Context, l *app.Lifecycle) error {
 		return run(ctx, l, cfg)
 	})
+}
+
+func restoreWarEvent(cfg config.Game, args []string) error {
+	if len(args) != 2 {
+		return errors.New("restore-war-event THREAD_ID MESSAGE_ID")
+	}
+	thread, e1 := strconv.ParseInt(args[0], 10, 64)
+	msg, e2 := strconv.ParseInt(args[1], 10, 64)
+	if e1 != nil || e2 != nil || thread <= 0 || msg <= 0 {
+		return errors.New("нужны положительные номера темы и сообщения")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	dsn, err := config.DatabaseURL()
+	if err != nil {
+		return err
+	}
+	pool, err := postgres.Open(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	g, err := game.New(pool, nil, cfg)
+	if err != nil {
+		return err
+	}
+	if err := g.Init(ctx); err != nil {
+		return err
+	}
+	return g.RestoreWarEvent(ctx, thread, msg)
 }
 
 // checkConfig validates only Game's slice of config.yml. It never starts
