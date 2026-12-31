@@ -222,7 +222,7 @@ func TestWebImportLocalFile(t *testing.T) {
 	// 5. Without an explicit selection a range that holds only non-topic
 	// messages must fail with a clear error instead of silently picking
 	// another thread.
-	msgs, err := ParseTelegramExport(raw, localEventsThread, 0, 0)
+	msgs, err := ParseTelegramExport(raw, localEventsThread, 0, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

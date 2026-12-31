@@ -13,11 +13,13 @@ import (
 // DTOs shared by the HTTP layer and the frontend.
 
 // ImportUpload is an uploaded result.json with optional manual boundaries
-// (an id or t.me link) and hand-selected message ids for unreliable topics.
+// (an id or t.me link), a source topic named by a link to any of its
+// messages, and hand-selected message ids for unreliable topics.
 type ImportUpload struct {
 	Name       string
 	Data       []byte
 	Boundaries string
+	Topic      string
 	Selected   []int64
 }
 
@@ -467,6 +469,7 @@ func (s *Server) importUpload(w http.ResponseWriter, r *http.Request) {
 	out, err := s.opt.Provider.ImportPreviewOptions(r.Context(), ImportUpload{
 		Name: head.Filename, Data: buf,
 		Boundaries: r.FormValue("boundaries"),
+		Topic:      r.FormValue("topic"),
 		Selected:   parseIDList(r.FormValue("selected")),
 	})
 	if err != nil {

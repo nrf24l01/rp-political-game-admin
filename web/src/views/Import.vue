@@ -7,6 +7,7 @@ type ImportPreviewWithSelected = ImportPreview & { selected: number }
 
 const file = ref<File | null>(null)
 const boundaries = ref('')
+const topic = ref('')
 const manualIds = ref('')
 const manualError = ref('')
 const preview = ref<ImportPreviewWithSelected | null>(null)
@@ -58,7 +59,7 @@ async function upload() {
   busy.value = true
   error.value = ''
   try {
-    preview.value = (await api.importUpload(file.value, boundaries.value, selected)) as ImportPreviewWithSelected
+    preview.value = (await api.importUpload(file.value, boundaries.value, topic.value, selected)) as ImportPreviewWithSelected
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'ошибка'
   } finally {
@@ -86,18 +87,21 @@ async function refresh() {
 <template>
   <h1 class="page-title">Импорт Telegram</h1>
   <p class="page-sub">
-    Загрузите result.json из экспорта Telegram Desktop. В «События» попадают сообщения,
-    надёжно привязанные к зарегистрированной теме; остальное разбирается только по ручному отбору.
+    Загрузите result.json из экспорта Telegram Desktop. Укажите тему ссылкой на любое её сообщение —
+    импортируются все сообщения этой темы; остальное разбирается только по ручному отбору.
     Разбор в хронику идёт фоном существующей цепочкой.
   </p>
 
   <div class="card">
     <h3>1. Загрузка и превью</h3>
     <input type="file" accept="application/json,.json" @change="pick" />
+    <label class="field mt"><span>Тема для импорта: ссылка на любое сообщение нужной темы (например t.me/mygame/20/456) — импортируются все сообщения этой темы, даже если её начало не попало в выгрузку</span>
+      <input v-model="topic" placeholder="https://t.me/mygame/20/456" />
+    </label>
     <label class="field mt"><span>Границы (ID сообщения, диапазон 12-40 или ссылка t.me) — до сообщения включительно</span>
       <input v-model="boundaries" placeholder="например 100-250" />
     </label>
-    <label class="field mt"><span>Ручной выбор: ID сообщений из других веток через запятую или пробел — добавляются к автоматической ветке «События», не заменяют её</span>
+    <label class="field mt"><span>Ручной выбор: ID сообщений из других веток через запятую или пробел — добавляются к выбранной теме, не заменяют её</span>
       <input v-model="manualIds" placeholder="например 15611, 15760, 16002" />
     </label>
     <p v-if="manualError" class="mt" style="color: var(--danger)">{{ manualError }}</p>
@@ -112,7 +116,7 @@ async function refresh() {
       <span class="badge ok">выбрано для импорта: {{ preview.selected }}</span>
       <span class="badge ok">новых: {{ preview.fresh }}</span>
       <span class="badge warn">дубликатов: {{ preview.duplicate }}</span>
-      <span class="badge">надёжно в «Событиях»: {{ preview.in_topic }}</span>
+      <span class="badge">надёжно в выбранной теме: {{ preview.in_topic }}</span>
     </div>
     <p class="dim mt">
       Прогресс разбора считается по выбранным сообщениям, а не по всему файлу.
@@ -128,7 +132,7 @@ async function refresh() {
       </tbody>
     </table>
     <p class="dim mt">
-      Сообщения вне зарегистрированной темы не смешиваются автоматически: их нужно
+      Сообщения вне выбранной темы не смешиваются автоматически: их нужно
       отобрать вручную (укажите границы или сверьтесь с превью), чтобы не импортировать чужие темы.
     </p>
     <button class="btn primary" @click="start">Подтвердить и запустить импорт</button>

@@ -36,6 +36,17 @@ func (g *Game) ImportPreviewOptions(ctx context.Context, up web.ImportUpload) (a
 		}
 		fromID, toID = a, b
 	}
+	// The source topic may be named by a link to any of its messages: the
+	// link carries the topic id even when the topic root is absent from the
+	// export. An explicit anchor replaces the registered «События» topic.
+	var anchorTopic int64
+	if up.Topic != "" {
+		t, err0 := ParseImportTopicLink(up.Topic)
+		if err0 != nil {
+			return nil, errUser("не удалось разобрать ссылку топика: нужна ссылка на любое сообщение топика (t.me/<группа>/<топик>/<сообщение>)")
+		}
+		anchorTopic = t
+	}
 	var eventsThread int64
 	err := g.transaction(ctx, func(tx pgx.Tx) error {
 		st, err := g.repo.State(ctx, tx)
@@ -48,7 +59,7 @@ func (g *Game) ImportPreviewOptions(ctx context.Context, up web.ImportUpload) (a
 	if err != nil {
 		return nil, err
 	}
-	msgs, err := ParseTelegramExport(up.Data, eventsThread, fromID, toID)
+	msgs, err := ParseTelegramExport(up.Data, eventsThread, anchorTopic, fromID, toID)
 	if err != nil {
 		return nil, errUser("не удалось разобрать result.json: " + err.Error())
 	}

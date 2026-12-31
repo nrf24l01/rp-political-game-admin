@@ -26,15 +26,19 @@ type TgMessage struct {
 }
 
 // ParseTelegramExport reads a Telegram Desktop result.json. eventsThread is
-// the registered «События» topic id. A message counts as reliably inside the
-// topic when a chain of in-chat reply_to_message_id links reaches the topic
-// root, including through parents that lie outside the selected range or are
-// not themselves events. The Desktop export carries no message_thread_id, so
-// anything else stays unsorted and requires manual selection. fromID..toID
-// bound the range inclusive (toID==0 means «to the end»). Replies that point
-// into another chat (reply_to_peer_id of a foreign id) never count, service
-// messages and media-only posts never become events.
-func ParseTelegramExport(raw []byte, eventsThread, fromID, toID int64) ([]TgMessage, error) {
+// the registered «События» topic id; anchorTopic, when non-zero, replaces it
+// with the topic named by a link to any of its messages (the topic root may
+// be absent from the export entirely). A message counts as reliably inside
+// the topic when a chain of in-chat reply_to_message_id links reaches the
+// topic root, including through parents that lie outside the selected range
+// or are missing from the export: a chain stops at the topmost referenced
+// ancestor, and that id is exactly the root named by the anchor link. The
+// Desktop export carries no message_thread_id, so anything else stays
+// unsorted and requires manual selection. fromID..toID bound the range
+// inclusive (toID==0 means «to the end»). Replies that point into another
+// chat (reply_to_peer_id of a foreign id) never count, service messages and
+// media-only posts never become events.
+func ParseTelegramExport(raw []byte, eventsThread, anchorTopic, fromID, toID int64) ([]TgMessage, error) {
 	var doc struct {
 		ID       json.Number `json:"id"`
 		Messages []struct {
@@ -86,8 +90,14 @@ func ParseTelegramExport(raw []byte, eventsThread, fromID, toID int64) ([]TgMess
 		replyTo := replies[m.ID]
 		date := tgDate(m.DateUnixtime, m.Date)
 		// A reliable topic signal is a reply chain of any depth that reaches
-		// the topic root; cycles and missing parents end the walk safely.
-		inTopic := eventsThread != 0 && tgChainRoot(replies, replyTo, eventsThread) == eventsThread
+		// the topic root; cycles and missing parents end the walk safely. An
+		// explicit anchor link names the source topic and replaces the
+		// registered one.
+		root := eventsThread
+		if anchorTopic != 0 {
+			root = anchorTopic
+		}
+		inTopic := root != 0 && tgChainRoot(replies, replyTo, root) == root
 		out = append(out, TgMessage{
 			ID: m.ID, Author: author, AuthorRef: ref,
 			// The historical tag is only an explicit sender_tag field of the
@@ -126,11 +136,13 @@ func tgReplyTarget(chatID, replyTo int64, peerID string) int64 {
 
 // tgChainRoot walks reply parents up to the root and returns the root id (or
 // 0). Every resolution, including failures, is memoised with path compression
-// so a long thread or a wide cycle costs linear work overall; cycles and
-// missing parents stop the walk safely.
+// so a long thread or a wide cycle costs linear work overall. A chain ends at
+// its topmost referenced ancestor — the id that exists as a reply target even
+// when the message itself is absent from the export — and that id is the
+// chain root: this is how a topic whose root message is missing from the
+// export is still resolved. Only cycles (and a zero start) return 0.
 func tgChainRoot(replies map[int64]int64, from, root int64) int64 {
-	// resolved[id] = root reachable from id, or -1 when the chain ends or
-	// loops without reaching the root.
+	// resolved[id] = root reachable from id, or -1 when the chain loops.
 	resolved := make(map[int64]int64)
 	var walk func(int64, map[int64]bool) int64
 	walk = func(cur int64, path map[int64]bool) int64 {
@@ -143,6 +155,12 @@ func tgChainRoot(replies map[int64]int64, from, root int64) int64 {
 		if cur == root {
 			resolved[cur] = root
 			return root
+		}
+		if parent := replies[cur]; parent == 0 {
+			// Topmost ancestor: present leaf or a parent missing from the
+			// export. Either way this id is the chain root.
+			resolved[cur] = cur
+			return cur
 		}
 		if path[cur] {
 			// Cycle: the reply graph is static, so this outcome is stable.
@@ -217,6 +235,41 @@ func tgText(raw json.RawMessage) (string, error) {
 		}
 	}
 	return strings.TrimSpace(b.String()), nil
+}
+
+// ParseImportTopicLink extracts the topic id from a t.me link to any message
+// of that topic (t.me/c/<chat>/<topic>/<msg> or t.me/<group>/<topic>/<msg>)
+// and accepts a bare topic id as well. A single-segment message link carries
+// no topic and is refused: the source topic cannot be derived from it.
+func ParseImportTopicLink(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("%w: пустая ссылка", errImportInvalid)
+	}
+	if i := strings.LastIndex(s, "t.me/"); i >= 0 {
+		segs := strings.Split(s[i:], "/")
+		rest := segs[1:]
+		// A private-chat link carries the marker segment «c» before the
+		// chat id; both are skipped, the topic id follows them.
+		if len(rest) > 0 && rest[0] == "c" {
+			rest = rest[2:]
+		} else {
+			rest = rest[1:]
+		}
+		if len(rest) < 2 {
+			return 0, fmt.Errorf("%w: в ссылке нет номера топика: нужен адрес вида t.me/<группа>/<топик>/<сообщение>", errImportInvalid)
+		}
+		topic, err := strconv.ParseInt(strings.TrimSuffix(rest[0], "?single"), 10, 64)
+		if err != nil || topic <= 0 {
+			return 0, fmt.Errorf("%w: в ссылке нет номера топика: нужен адрес вида t.me/<группа>/<топик>/<сообщение>", errImportInvalid)
+		}
+		return topic, nil
+	}
+	topic, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || topic <= 0 {
+		return 0, fmt.Errorf("%w: ссылка топика", errImportInvalid)
+	}
+	return topic, nil
 }
 
 // ParseImportBoundaries accepts «123», «123-456» or a t.me link and returns

@@ -92,10 +92,11 @@ deleteCountryTitle: (code: string) => request('DELETE', `/api/country-titles/${e
   war: (thread: number) => request<WarDetail>('GET', `/api/wars/${thread}`),
   warCalculate: (thread: number) =>
     request<{ ok: boolean; status: string }>('POST', `/api/wars/${thread}/calculate`),
-  importUpload: async (file: File, boundaries: string, selected: number[]) => {
+  importUpload: async (file: File, boundaries: string, topic: string, selected: number[]) => {
     const form = new FormData()
     form.append('file', file)
     if (boundaries) form.append('boundaries', boundaries)
+    if (topic) form.append('topic', topic)
     if (selected.length) form.append('selected', selected.join(','))
     const res = await fetch('/api/import/upload', { method: 'POST', credentials: 'same-origin', headers: { 'X-CSRF-Token': csrf }, body: form })
     const data = await res.json().catch(() => ({}))
