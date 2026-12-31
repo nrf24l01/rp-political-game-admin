@@ -15,17 +15,18 @@ import (
 	"github.com/nrf24l01/rp-political-game-admin/internal/web"
 )
 
-// snapshotSides снимает текущие вводные раунда через настоящий снимок
-// расчёта: (msg, side, день, текст) последней ревизии каждого сообщения.
-func snapshotSides(t *testing.T, g *Game, day string) map[int64]postgres.BattleSnapshotPart {
+// snapshotSides снимает текущие вводные войны через тот же WarEvents, что
+// видит экран и получает расчёт: (msg, side, день, текст) последней ревизии
+// каждого сообщения, без подстановки даты.
+func snapshotSides(t *testing.T, g *Game, _ string) map[int64]postgres.WarInput {
 	t.Helper()
-	var out map[int64]postgres.BattleSnapshotPart
+	var out map[int64]postgres.WarInput
 	testkit.Must(t, g.transaction(t.Context(), func(tx pgx.Tx) error {
-		parts, err := g.repo.BattleInputSnapshot(t.Context(), tx, 20, 1)
+		parts, err := g.repo.WarEvents(t.Context(), tx, 20)
 		if err != nil {
 			return err
 		}
-		out = map[int64]postgres.BattleSnapshotPart{}
+		out = map[int64]postgres.WarInput{}
 		for _, p := range parts {
 			out[p.Msg] = p
 		}

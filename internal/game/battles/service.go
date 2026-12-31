@@ -394,28 +394,27 @@ func (s *Service) freezeMode(ctx context.Context, tx pgx.Tx, thread int64, rerun
 	if running {
 		return nil, errors.New("already_running")
 	}
-	count, err := s.Repo.BattleInputCount(ctx, tx, thread, b.Round)
-	if err != nil {
-		return nil, err
-	}
-	if count == 0 {
-		return nil, errors.New("no_inputs")
-	}
 	// The snapshot carries the full round and the initiator, pinned at
 	// click time: the real revs, every part of the latest revision of each
-	// message and the real event day of each message. Parties and sides
-	// never follow a later re-side or head change.
+	// message and the real event day of each dated message. Parties and
+	// sides never follow a later re-side or head change. The composition
+	// is exactly WarEvents — the same rows the wars screen shows: every
+	// active event of the conflict, legacy rows without a publication
+	// included, deleted (voided) excluded, undated ones without a day.
 	day, err := s.Repo.Day(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	parts, err := s.Repo.BattleInputSnapshot(ctx, tx, thread, b.Round)
+	events, err := s.Repo.WarEvents(ctx, tx, thread)
 	if err != nil {
 		return nil, err
 	}
+	if len(events) == 0 {
+		return nil, errors.New("no_inputs")
+	}
 	round := &domain.Round{PartyA: b.PartyA, PartyB: b.PartyB, A: []domain.Source{}, B: []domain.Source{}, Unknown: []domain.Source{}}
 	pools := map[string]*domain.Pool{}
-	for _, p := range parts {
+	for _, p := range events {
 		src := domain.Source{ID: fmt.Sprintf("E%d.%d", p.Msg, p.Rev), Text: p.Body, Date: p.Day}
 		switch p.Side {
 		case "A":
@@ -464,7 +463,7 @@ func (s *Service) freezeMode(ctx context.Context, tx pgx.Tx, thread int64, rerun
 		return nil, err
 	}
 	metrics.BattleRounds.WithLabelValues("calculated").Inc()
-	audit.Battle(b.No, b.Round, thread, "calculated", "open", b.PartyA, b.PartyB, count)
+	audit.Battle(b.No, b.Round, thread, "calculated", "open", b.PartyA, b.PartyB, len(events))
 	// The world context is pinned to the newest materialized snapshot, not
 	// to the head: the head is still being projected and has no snapshot
 	// row yet. A calculation refuses to start without any world snapshot.

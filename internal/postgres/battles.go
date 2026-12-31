@@ -210,49 +210,6 @@ func (r *Repo) BattleInputRefs(ctx context.Context, tx pgx.Tx, thread, round int
 	})
 }
 
-// BattleSnapshotPart is one part of one stored input revision of a
-// calculation snapshot, with the real event day of that exact message: the
-// game_day of the matching pub_revision row, falling back to the arrival
-// date for legacy inputs that never published.
-type BattleSnapshotPart struct {
-	Body, Side string
-	Msg, Rev   int64
-	Part       int
-	Day        string
-}
-
-// BattleInputSnapshot lists every part of the latest revision of every
-// stored input of one round, stable order: the full text of each message
-// travels, nothing is dropped and nothing is duplicated. An input without
-// a published revision (legacy) and an undated input carry no date: the
-// calculation has no day of its own, and the current day is never
-// substituted. Deleted (voided) inputs leave the composition.
-func (r *Repo) BattleInputSnapshot(ctx context.Context, tx pgx.Tx, thread, round int64) ([]BattleSnapshotPart, error) {
-	rows, err := tx.Query(ctx, `select bi.msg_id,bi.rev,bi.part_no,bi.side,bi.body,
-			coalesce(pr.game_day::text, '')
-		from battle_input bi
-		left join pub_revision pr on pr.game_id=1 and pr.msg_id=bi.msg_id and pr.rev=bi.rev
-		where bi.game_id=1 and bi.thread_id=$1 and bi.round_no=$2
-		  and bi.rev=(select max(bi2.rev) from battle_input bi2
-			where bi2.game_id=1 and bi2.thread_id=$1 and bi2.round_no=$2 and bi2.msg_id=bi.msg_id)
-		  and not exists (select 1 from pub_revision pv where pv.game_id=bi.game_id
-			and pv.msg_id=bi.msg_id and pv.rev>=bi.rev and pv.voided)
-		order by bi.msg_id,bi.part_no`, thread, round)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []BattleSnapshotPart
-	for rows.Next() {
-		var v BattleSnapshotPart
-		if err := rows.Scan(&v.Msg, &v.Rev, &v.Part, &v.Side, &v.Body, &v.Day); err != nil {
-			return nil, err
-		}
-		out = append(out, v)
-	}
-	return out, rows.Err()
-}
-
 // InsertFrozen stores one immutable calculation snapshot: the full round and
 // the initiator, pinned at click time.
 func (r *Repo) InsertFrozen(ctx context.Context, tx pgx.Tx, id string, thread, round int64, revisions []byte, day string) error {

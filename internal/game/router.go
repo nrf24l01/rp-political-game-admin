@@ -783,7 +783,7 @@ func (g *Game) appendPart(ctx context.Context, tx pgx.Tx, thread, msg, author in
 		// same loop: the revision counter already counts them, so step
 		// back onto the revision of the first part instead of opening a
 		// new one (a fresh max(rev)+1 would hide the earlier parts from
-		// BattleInputSnapshot, which keeps only the latest revision).
+		// WarEvents, which keeps only the latest revision).
 		rev--
 	}
 	st, err := g.repo.State(ctx, tx)

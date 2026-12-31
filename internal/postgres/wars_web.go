@@ -74,30 +74,95 @@ func (r *Repo) WarsList(ctx context.Context, tx pgx.Tx) ([]WarListRow, error) {
 	return out, nil
 }
 
-// battleCalcStatus resolves the state of the last calculation of one
-// conflict. The last attempt is the newest battle job of the thread's
-// snapshots by created_at — never by the model call time. A job in flight
-// reports running; a finished job reports done even when no llm_call trace
-// survives; an ok battle trace still reports ready for the UI emphasis.
-func (r *Repo) battleCalcStatus(ctx context.Context, tx pgx.Tx, thread int64) (string, error) {
-	var status string
-	err := tx.QueryRow(ctx, `select case
-			when j.status in ('pending','active','sending') then 'running'
-			when exists (select 1 from llm_call c where c.trace_id=j.id::text
-				and c.stage='battle' and c.status='ok') then 'ready'
-			when j.status='done' then 'done'
-			else '' end
+// lastBattleJob is the single latest calculation attempt of one conflict:
+// the newest battle job by created_at, then id — the same row the list, the
+// detail, the status and the answer must all resolve against, so a new run
+// never shows the previous attempt's answer.
+type lastBattleJob struct {
+	JobID, InputID, Status string
+	// PartyA/PartyB are the parties pinned inside the snapshot; empty for
+	// a legacy array snapshot, where the guard cannot be applied.
+	PartyA, PartyB string
+}
+
+// lastBattleCalc returns the latest battle calculation attempt of one
+// conflict with the parties its snapshot pinned. Only snapshots of the
+// thread count; the ordering created_at desc, id desc is authoritative.
+func (r *Repo) lastBattleCalc(ctx context.Context, tx pgx.Tx, thread int64) (*lastBattleJob, error) {
+	var j lastBattleJob
+	err := tx.QueryRow(ctx, `select j.id::text, j.input_id, j.status,
+			coalesce(f.revisions::jsonb->'round'->>'party_a',''),
+			coalesce(f.revisions::jsonb->'round'->>'party_b','')
 		from job j
-		where j.kind='battle' and j.input_id in (
-				select id::text from frozen where thread_id=$1)
-		order by j.created_at desc limit 1`, thread).Scan(&status)
+		join frozen f on f.id::text=j.input_id
+		where j.kind='battle' and f.thread_id=$1
+		order by j.created_at desc, j.id desc limit 1`, thread).
+		Scan(&j.JobID, &j.InputID, &j.Status, &j.PartyA, &j.PartyB)
 	if err == pgx.ErrNoRows {
-		return "", nil
+		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	return &j, nil
+}
+
+// battleParties returns the current parties of the conflict's newest round.
+func (r *Repo) battleParties(ctx context.Context, tx pgx.Tx, thread int64) (a, b string, err error) {
+	err = tx.QueryRow(ctx, `select coalesce(party_a,''), coalesce(party_b,'') from battle
+		where game_id=1 and thread_id=$1 order by round_no desc limit 1`, thread).Scan(&a, &b)
+	if err == pgx.ErrNoRows {
+		return "", "", nil
+	}
+	return a, b, err
+}
+
+// partiesChanged reports whether the snapshot's pinned sides differ from
+// the conflict's current sides: an old result never speaks for new
+// participants. Legacy snapshots without pinned parties are never hidden.
+func partiesChanged(j *lastBattleJob, a, b string) bool {
+	if j.PartyA == "" || j.PartyB == "" || a == "" || b == "" {
+		return false
+	}
+	return j.PartyA != a || j.PartyB != b
+}
+
+// battleCalcStatus resolves the state of the last calculation of one
+// conflict, bound to the single latest battle job by created_at, id: a job
+// in flight reports running, a failed job reports failed, a finished job
+// reports done even when no llm_call trace survives, and an ok battle
+// trace still reports ready. A snapshot whose pinned parties differ from
+// the current ones shows nothing: the old result never speaks for new
+// participants.
+func (r *Repo) battleCalcStatus(ctx context.Context, tx pgx.Tx, thread int64) (string, error) {
+	j, err := r.lastBattleCalc(ctx, tx, thread)
+	if err != nil || j == nil {
+		return "", err
+	}
+	ca, cb, err := r.battleParties(ctx, tx, thread)
 	if err != nil {
 		return "", err
 	}
-	return status, nil
+	if partiesChanged(j, ca, cb) {
+		return "", nil
+	}
+	switch j.Status {
+	case "pending", "active", "sending":
+		return "running", nil
+	case "failed":
+		return "failed", nil
+	case "done":
+		var ok bool
+		if err := tx.QueryRow(ctx, `select exists(select 1 from llm_call c
+				where c.trace_id=$1 and c.stage='battle' and c.status='ok')`, j.JobID).Scan(&ok); err != nil {
+			return "", err
+		}
+		if ok {
+			return "ready", nil
+		}
+		return "done", nil
+	}
+	return "", nil
 }
 
 // WarResultBody returns the latest active revision of the final result event
@@ -233,17 +298,20 @@ func (r *Repo) WarDetail(ctx context.Context, tx pgx.Tx, thread int64) (*WarDeta
 // the latest revision per message across all rounds — legacy rows without a
 // pub_revision included, deleted (voided) inputs excluded — joined with the
 // author country and the parse result of that revision at the current
-// generation. This is the same composition the calculation receives, shown
-// on the screen: author sides, no day filtering, no substituted dates.
+// generation only, like the chronicle screen: a superseded parse of an old
+// generation never leaks in. The day rides only when the revision itself is
+// dated (dated=true); an undated or legacy row carries no day. This is the
+// same composition the calculation receives.
 func (r *Repo) WarEvents(ctx context.Context, tx pgx.Tx, thread int64) ([]WarInput, error) {
 	rows, err := tx.Query(ctx, `select bi.round_no, bi.msg_id, bi.rev, bi.part_no, bi.side, bi.body,
-			coalesce(pr.game_day::text, ''), coalesce(pr.country, ''),
+			case when pr.dated then coalesce(pr.game_day::text,'') else '' end,
+			coalesce(pr.country, ''),
 			coalesce(es.effects, '[]'::jsonb), coalesce(es.unresolved, '[]'::jsonb)
 		from battle_input bi
 		left join pub_revision pr on pr.game_id=1 and pr.msg_id=bi.msg_id and pr.rev=bi.rev
 		left join lateral (select e.effects, e.unresolved from effect_set e
 			where e.game_id=1 and e.msg_id=bi.msg_id and e.rev=bi.rev
-			order by e.generation desc limit 1) es on true
+				and e.generation=(select generation from game where id=1)) es on true
 		where bi.game_id=1 and bi.thread_id=$1
 		  and bi.rev=(select max(bi2.rev) from battle_input bi2
 			where bi2.game_id=1 and bi2.thread_id=$1 and bi2.msg_id=bi.msg_id)
@@ -303,18 +371,34 @@ type domainSource struct {
 	Date string `json:"Date"`
 }
 
-// battleAnswer returns the content of the latest battle attempt of one
-// conflict, newest job first by created_at. The provider answer may travel
-// as the raw envelope with choices[].message.content — the content is
-// unwrapped; a stored plain draft passes through as is. Only an ok trace
-// carries an answer; empty when none is stored.
+// battleAnswer returns the content of the latest calculation attempt of one
+// conflict, bound to the single latest battle job by created_at, id. The
+// accepted draft stored at delivery time wins; the raw provider HTTP answer
+// is unwrapped from choices[].message.content only for a successful last
+// attempt (job done with an ok trace). A failed or in-flight job and a
+// snapshot whose pinned parties differ from the current ones answer
+// nothing.
 func (r *Repo) battleAnswer(ctx context.Context, tx pgx.Tx, thread int64) (string, error) {
+	j, err := r.lastBattleCalc(ctx, tx, thread)
+	if err != nil || j == nil {
+		return "", err
+	}
+	ca, cb, err := r.battleParties(ctx, tx, thread)
+	if err != nil {
+		return "", err
+	}
+	if j.Status != "done" || partiesChanged(j, ca, cb) {
+		return "", nil
+	}
+	if draft, err := r.BattleDraft(ctx, tx, j.InputID); err != nil {
+		return "", err
+	} else if draft != "" {
+		return draft, nil
+	}
 	var body string
-	err := tx.QueryRow(ctx, `select coalesce(c.response_body,'') from llm_call c
-		join job j on j.id::text=c.trace_id
-		where j.kind='battle' and c.stage='battle' and c.status='ok'
-			and j.input_id in (select id::text from frozen where thread_id=$1)
-		order by j.created_at desc, c.started_at desc limit 1`, thread).Scan(&body)
+	err = tx.QueryRow(ctx, `select coalesce(c.response_body,'') from llm_call c
+		where c.trace_id=$1 and c.stage='battle' and c.status='ok'
+		order by c.started_at desc limit 1`, j.JobID).Scan(&body)
 	if err == pgx.ErrNoRows {
 		return "", nil
 	}
@@ -322,6 +406,29 @@ func (r *Repo) battleAnswer(ctx context.Context, tx pgx.Tx, thread int64) (strin
 		return "", err
 	}
 	return providerContent(body), nil
+}
+
+// StoreBattleDraft keeps the accepted private draft of one calculation in
+// the same transaction that reserves its delivery. The draft stays private
+// to the host; one row per frozen snapshot, never rewritten afterwards.
+func (r *Repo) StoreBattleDraft(ctx context.Context, tx pgx.Tx, inputID string, battle []byte) error {
+	_, err := tx.Exec(ctx, `insert into battle_draft(input_id, battle)
+		values($1,$2) on conflict (input_id) do nothing`, inputID, battle)
+	return err
+}
+
+// BattleDraft returns the stored accepted draft of one snapshot; empty when
+// none was stored (a legacy attempt).
+func (r *Repo) BattleDraft(ctx context.Context, tx pgx.Tx, inputID string) (string, error) {
+	var raw []byte
+	err := tx.QueryRow(ctx, `select battle from battle_draft where input_id=$1`, inputID).Scan(&raw)
+	if err == pgx.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 // providerContent unwraps the provider envelope: an answer shaped as

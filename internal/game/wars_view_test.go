@@ -3,13 +3,16 @@
 package game
 
 import (
+	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5"
-	"strings"
+	"github.com/nrf24l01/rp-political-game-admin/internal/domain"
+	"github.com/nrf24l01/rp-political-game-admin/internal/postgres"
 	client "github.com/nrf24l01/rp-political-game-admin/internal/telegram/client"
 	"github.com/nrf24l01/rp-political-game-admin/internal/testkit"
 	"github.com/nrf24l01/rp-political-game-admin/internal/web"
@@ -191,14 +194,138 @@ func TestWarsWebCalculate(t *testing.T) {
 	if d.CalcStatus != "ready" || d.Calc == nil || d.Calc["outcome"] != "A" || strings.Contains(d.RawCalc, "choices") {
 		t.Fatalf("envelope not unwrapped: status=%q raw=%.200s", d.CalcStatus, d.RawCalc)
 	}
-	// The calculation carries no date of its own: the events keep their
-	// own (or empty) days — the legacy row never gained one.
-	for _, i := range d.Inputs {
-		if i.Msg == 777 && i.Day != "" {
-			t.Fatalf("undated legacy event gained a day: %+v", i)
+
+	// Composition equality: the frozen round of the calculation carries
+	// exactly the rows WarEvents shows the screen — no extra, no missing.
+	var frozenBlob []byte
+	testkit.Must(t, db.QueryRow(ctx, `select f.revisions from frozen f
+		join job j on j.input_id=f.id::text and j.kind='battle'
+		order by j.created_at desc, j.id desc limit 1`).Scan(&frozenBlob))
+	var snap struct {
+		Round domain.Round `json:"round"`
+	}
+	testkit.Must(t, json.Unmarshal(frozenBlob, &snap))
+	snapIDs := map[string]bool{}
+	for _, g2 := range [][]domain.Source{snap.Round.A, snap.Round.B, snap.Round.Unknown, snap.Round.Overrides} {
+		for _, s := range g2 {
+			snapIDs[s.ID] = true
 		}
 	}
+	screenIDs := map[string]bool{}
+	for _, i := range d.Inputs {
+		screenIDs[fmt.Sprintf("E%d.%d", i.Msg, i.Rev)] = true
+	}
+	if len(snapIDs) == 0 || len(snapIDs) != len(screenIDs) {
+		t.Fatalf("composition mismatch: snapshot %v vs screen %v", snapIDs, screenIDs)
+	}
+	for id := range screenIDs {
+		if !snapIDs[id] {
+			t.Fatalf("screen event %s missing from the calculation", id)
+		}
+	}
+
+	// A new calculation hides the previous answer while it runs: no stale
+	// calc, no stale raw answer.
+	out, err = g.WarCalculate(ctx, 20)
+	testkit.Must(t, err)
+	detail, err = g.War(ctx, 20)
+	testkit.Must(t, err)
+	d = detail.(*web.WarDetail)
+	if d.CalcStatus != "running" || d.Calc != nil || d.RawCalc != "" {
+		t.Fatalf("new run shows the old answer: status=%q calc=%v raw=%.100s", d.CalcStatus, d.Calc, d.RawCalc)
+	}
+	// The new attempt finishes with an accepted draft stored at delivery:
+	// the draft wins over the older job's HTTP trace even when the new job
+	// itself has no llm_call trace at all.
+	var job2, frozen2 string
+	testkit.Must(t, db.QueryRow(ctx, `select id::text, input_id from job where kind='battle'
+		order by created_at desc, id desc limit 1`).Scan(&job2, &frozen2))
+	draft := `{"outcome":"B","summary":"Принятый черновик второй попытки","sides":[],"damage":[],"changes":[],"caveats":[]}`
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		return g.repo.StoreBattleDraft(ctx, tx, frozen2, []byte(draft))
+	}))
+	testkit.Must(t, ignoreTag(db.Exec(ctx, `update job set status='done' where id=$1::uuid`, job2)))
+	detail, err = g.War(ctx, 20)
+	testkit.Must(t, err)
+	d = detail.(*web.WarDetail)
+	if d.CalcStatus != "done" || d.Calc == nil || d.Calc["summary"] != "Принятый черновик второй попытки" {
+		t.Fatalf("accepted draft not preferred: status=%q calc=%v", d.CalcStatus, d.Calc)
+	}
+
+	// A failed last attempt reports failed and answers nothing.
+	testkit.Must(t, ignoreTag(db.Exec(ctx, `update job set status='failed' where id=$1::uuid`, job2)))
+	detail, err = g.War(ctx, 20)
+	testkit.Must(t, err)
+	d = detail.(*web.WarDetail)
+	if d.CalcStatus != "failed" || d.Calc != nil {
+		t.Fatalf("failed attempt wrong: status=%q calc=%v", d.CalcStatus, d.Calc)
+	}
+
+	// The sides change: the old result never speaks for new participants —
+	// nothing of the old calculation shows up.
+	testkit.Must(t, ignoreTag(db.Exec(ctx, `update job set status='done' where id=$1::uuid`, job2)))
+	testkit.Must(t, ignoreTag(db.Exec(ctx, `update battle set party_b='FR' where thread_id=20`)))
+	detail, err = g.War(ctx, 20)
+	testkit.Must(t, err)
+	d = detail.(*web.WarDetail)
+	if d.CalcStatus != "" || d.Calc != nil || d.RawCalc != "" {
+		t.Fatalf("old result shown for new parties: status=%q calc=%v", d.CalcStatus, d.Calc)
+	}
 	_ = fm
+}
+
+// TestWarEventsUndatedAndGeneration proves the screen-and-calc query: a
+// restored undated revision (dated=false) never receives a day, and the
+// parse result comes strictly from the current generation — a superseded
+// parse of an older generation never leaks in.
+func TestWarEventsUndatedAndGeneration(t *testing.T) {
+	g, _, _, ctx := warFixture(t, "1936-06-02")
+	db := g.DB
+	testkit.Must(t, g.Handle(ctx, client.Update{ID: 7, Message: client.Message{ID: 7, Chat: -100, Thread: 20, Topic: "Японо-китайский конфликт", User: 900, Text: "/bind_war", Sent: time.Now()}}))
+	// The dated base post: E5.1 with its real day.
+	var gen int64
+	testkit.Must(t, db.QueryRow(ctx, `select generation from game where id=1`).Scan(&gen))
+	// A restored legacy revision without a date: the day column keeps a
+	// value, dated=false — WarEvents must not show it.
+	testkit.Must(t, ignoreTag(db.Exec(ctx, `insert into pub_revision
+		(game_id,msg_id,rev,seq,posted_at,game_day,dated,origin,body)
+		values (1,33,1,99,now(),'1936-06-01',false,'player','Восстановленное событие без даты')`)))
+	testkit.Must(t, ignoreTag(db.Exec(ctx, `insert into battle_input
+		(game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,sender_tag,explicit_side,sent_at,update_id,author_id)
+		values (1,20,1,33,1,-100,1,'A','Восстановленное событие без даты','',true,now(),0,701)`)))
+	// Two parses of the same revision: an old generation and the current
+	// one. Only the current one may show.
+	testkit.Must(t, ignoreTag(db.Exec(ctx, `insert into effect_set (game_id,msg_id,rev,generation,input_hash,bundle,effects,unresolved)
+		values (1,5,1,$1,'h','b','[{"subject":"JP","key":"mobilization","op":"start","value":"да"}]','[]'::jsonb)`, gen-1)))
+	testkit.Must(t, ignoreTag(db.Exec(ctx, `insert into effect_set (game_id,msg_id,rev,generation,input_hash,bundle,effects,unresolved)
+		values (1,5,1,$1,'h','b','[{"subject":"JP","key":"mobilization","op":"start","value":"нет"}]','["цитата"]'::jsonb)`, gen)))
+
+	testkit.Must(t, g.transaction(ctx, func(tx pgx.Tx) error {
+		events, err := g.repo.WarEvents(ctx, tx, 20)
+		if err != nil {
+			return err
+		}
+		byMsg := map[int64]postgres.WarInput{}
+		for _, e := range events {
+			byMsg[e.Msg] = e
+		}
+		if e := byMsg[33]; e.Day != "" {
+			t.Fatalf("undated revision gained a day: %+v", e)
+		}
+		e := byMsg[5]
+		if e.Day != "1936-06-02" {
+			t.Fatalf("dated revision lost its day: %+v", e)
+		}
+		var effects []map[string]any
+		if json.Unmarshal(e.Effects, &effects) != nil || len(effects) != 1 || effects[0]["value"] != "нет" {
+			t.Fatalf("effects not from the current generation: %s", e.Effects)
+		}
+		var unresolved []string
+		if json.Unmarshal(e.Unresolved, &unresolved) != nil || len(unresolved) != 1 {
+			t.Fatalf("unresolved not from the current generation: %s", e.Unresolved)
+		}
+		return nil
+	}))
 }
 
 // ignoreTag drops the command tag of an Exec for testkit.Must.

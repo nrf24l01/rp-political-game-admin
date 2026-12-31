@@ -367,6 +367,12 @@ func (g *Game) reserve(ctx context.Context, tx pgx.Tx, r *Run, d *pb.Deliver) (f
 	if _, err := domain.CheckBattle(d.GetBattleJson(), round.Pools, allowed, assets, control, battleEntities, domain.CountrySet(battleCountries)); err != nil {
 		return nil, ErrInvalid
 	}
+	// The accepted draft is stored here, in the same transaction: the wars
+	// detail shows exactly this validated result for the snapshot, never a
+	// raw provider answer of an earlier attempt. The draft stays private.
+	if err := g.repo.StoreBattleDraft(ctx, tx, r.Job.InputId, d.GetBattleJson()); err != nil {
+		return nil, err
+	}
 	// Confidential result: the initiating host gets the draft. The
 	// initiator is pinned inside the snapshot the job carries; legacy rows
 	// (no initiator recorded) keep the shared admin_dm fallback. A revoked
