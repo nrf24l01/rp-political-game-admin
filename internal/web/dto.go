@@ -90,15 +90,15 @@ type WarRow struct {
 // revision. The side follows the author at intake; affected (target)
 // countries never change it.
 type WarInput struct {
-	Side     string   `json:"side"`
-	Body     string   `json:"body"`
-	Day      string   `json:"day"`
-	Msg      int64    `json:"msg"`
-	Rev      int64    `json:"rev"`
-	Part     int      `json:"part"`
-	Round    int64    `json:"round"`
-	Country  string   `json:"country,omitempty"`
-	Effects  []Effect `json:"effects"`
+	Side       string   `json:"side"`
+	Body       string   `json:"body"`
+	Day        string   `json:"day"`
+	Msg        int64    `json:"msg"`
+	Rev        int64    `json:"rev"`
+	Part       int      `json:"part"`
+	Round      int64    `json:"round"`
+	Country    string   `json:"country,omitempty"`
+	Effects    []Effect `json:"effects"`
 	Unresolved []string `json:"unresolved"`
 }
 

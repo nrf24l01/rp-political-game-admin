@@ -265,7 +265,8 @@ func TestWarCalculateEndpoint(t *testing.T) {
 	}
 }
 
-func TestMutatingAPIDemandsCSRF(t *testing.T) {	s := newTestServer(&stubProvider{})
+func TestMutatingAPIDemandsCSRF(t *testing.T) {
+	s := newTestServer(&stubProvider{})
 	cookie, csrf := login(t, s)
 	body, _ := json.Marshal(SandboxBattleRequest{PartyA: "DE", PartyB: "FR", BriefA: "a", BriefB: "b"})
 	// Without the CSRF header the sandbox must not run at all.
