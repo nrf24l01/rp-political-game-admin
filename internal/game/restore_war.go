@@ -34,18 +34,16 @@ func (g *Game) RestoreWarEvent(ctx context.Context, thread, msg int64) error {
 			return err
 		}
 		// Read the historical tag without reassigning the player's current country.
-		code, err := g.repo.ManualBinding(ctx, tx, p.User, p.SenderTag)
+		tag := strings.TrimPrefix(strings.TrimSpace(p.SenderTag), "@")
+		if tag == "" {
+			return errors.New("для восстановления нужен исходный тег страны")
+		}
+		code, err := g.repo.TitleByTag(ctx, tx, tag)
 		if err != nil {
 			return err
 		}
-		if code == "" && p.SenderTag != "" {
-			code, err = g.repo.TitleByTag(ctx, tx, p.SenderTag)
-			if err != nil {
-				return err
-			}
-			if code == "" {
-				code, _ = dictionaryCountry(strings.TrimPrefix(strings.TrimSpace(p.SenderTag), "@"))
-			}
+		if code == "" {
+			code, _ = dictionaryCountry(tag)
 		}
 		if code == "" || code != p.Country {
 			return errors.New("страна по исходному тегу не подтверждает сторону сообщения; проверьте привязку")
