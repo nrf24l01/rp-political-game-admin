@@ -279,6 +279,7 @@ const OUTPUT_LABELS: Record<string, string> = {
   control: 'Контроль',
   defense: 'Оборона',
   personnel: 'Личный состав',
+  policy: 'Действия и решения',
   operational_aircraft: 'Авиация',
   location: 'Позиция',
   readiness: 'Готовность',
