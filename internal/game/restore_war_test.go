@@ -17,6 +17,13 @@ func TestRestoreWarEvent(t *testing.T) {
 	_, err := g.DB.Exec(ctx, `insert into battle_input(game_id,thread_id,round_no,msg_id,rev,source_chat,part_no,side,body,sender_tag,explicit_side,sent_at,update_id,author_id)
 		select game_id,thread_id,round_no,9,1,source_chat,0,side,'Резерв прибыл',sender_tag,false,sent_at,9,author_id from battle_input where msg_id=6`)
 	testkit.Must(t, err)
+	_, err = g.DB.Exec(ctx, `update battle_input set sender_tag='Япония' where msg_id=9`)
+	testkit.Must(t, err)
+	if err := g.RestoreWarEvent(ctx, 20, 9); err == nil {
+		t.Fatal("restored a post for the opponent of the tagged country")
+	}
+	_, err = g.DB.Exec(ctx, `update battle_input set sender_tag='Китай' where msg_id=9`)
+	testkit.Must(t, err)
 	testkit.Must(t, g.RestoreWarEvent(ctx, 20, 9))
 	if err := g.RestoreWarEvent(ctx, 20, 9); err == nil {
 		t.Fatal("duplicate restore accepted")

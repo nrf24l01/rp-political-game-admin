@@ -3,6 +3,7 @@ package game
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -31,6 +32,23 @@ func (g *Game) RestoreWarEvent(ctx context.Context, thread, msg int64) error {
 		}
 		if err != nil {
 			return err
+		}
+		// Read the historical tag without reassigning the player's current country.
+		code, err := g.repo.ManualBinding(ctx, tx, p.User, p.SenderTag)
+		if err != nil {
+			return err
+		}
+		if code == "" && p.SenderTag != "" {
+			code, err = g.repo.TitleByTag(ctx, tx, p.SenderTag)
+			if err != nil {
+				return err
+			}
+			if code == "" {
+				code, _ = dictionaryCountry(strings.TrimPrefix(strings.TrimSpace(p.SenderTag), "@"))
+			}
+		}
+		if code == "" || code != p.Country {
+			return errors.New("страна по исходному тегу не подтверждает сторону сообщения; проверьте привязку")
 		}
 		if edited != nil {
 			p.Edited = *edited
