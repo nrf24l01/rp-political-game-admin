@@ -30,9 +30,6 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 	// in every shortened entry, so the original remains readable through
 	// get_sources; the sides' own orders never shrink.
 	in.Evidence = truncateSources(in.Evidence, true)
-	in.Round = &domain.Round{A: truncateSources(in.Round.A, false), B: truncateSources(in.Round.B, false),
-		Unknown: truncateSources(in.Round.Unknown, false), Overrides: truncateSources(in.Round.Overrides, false),
-		Pools: in.Round.Pools, PartyA: in.Round.PartyA, PartyB: in.Round.PartyB}
 	// Human-readable party names from the entity registry: the model names
 	// sides by them instead of bare country codes. Absent entries stay empty.
 	partyName := func(code string) string {
@@ -302,7 +299,9 @@ func sideInput(items []domain.Source) map[string]any {
 		// With several sources the date rides with every ID: a consumer
 		// matching one ID must see that source's own day, not one date
 		// shared by the whole side.
-		if !single && s.Date != "" {
+		if !single && s.Date == "" {
+			fmt.Fprintf(&b, "[%s] ", s.ID)
+		} else if !single {
 			fmt.Fprintf(&b, "[%s, %s] ", s.ID, s.Date)
 		}
 		b.WriteString(s.Text)
@@ -336,7 +335,7 @@ func sourceList(items []domain.Source) []map[string]string {
 // maxDigestChars caps the shared-chronicle digest inside the battle packet,
 // in bytes: the digest rides both the battle and the review payload, so it
 // must fit the smaller review input budget even when Cyrillic text costs two
-// bytes per rune. Every long entry — the history and the sides' own orders —
+// bytes per rune. Every long entry in the supporting history
 // is shortened per source with its ID kept, so the original stays readable
 // through get_sources.
 const maxDigestChars = 12000
