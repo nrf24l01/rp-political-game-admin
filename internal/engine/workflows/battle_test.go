@@ -104,6 +104,9 @@ func TestBattlePayloadCarriesPartyNames(t *testing.T) {
 	if _, _, err := svc.Workflow(t.Context(), bus.Battle, &pb.ContextReply{Scope: &pb.Scope{}, InputJson: payload}); err != nil {
 		t.Fatalf("battle failed: %v", err)
 	}
+	if strings.Contains(m.calls[0].user, `"cutoff"`) {
+		t.Fatal("the model must receive the entire conflict without a calculation cutoff")
+	}
 	for _, want := range []string{`"party_a_name":"Германский рейх"`, `"party_b_name":"Польша"`} {
 		if !strings.Contains(m.calls[0].user, want) {
 			t.Fatalf("payload missing %s: %.400s", want, m.calls[0].user)

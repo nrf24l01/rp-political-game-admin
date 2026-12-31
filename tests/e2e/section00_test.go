@@ -372,7 +372,7 @@ func TestSection00(t *testing.T) {
 	reqs := modelRequests(llm)
 	var battle string
 	for _, req := range reqs {
-		if strings.Contains(req, `"pools"`) && strings.Contains(req, `"cutoff"`) {
+		if strings.Contains(req, `"pools"`) && strings.Contains(req, `"party_a_name"`) {
 			battle = req
 		}
 	}

@@ -268,7 +268,7 @@ func TestLiveWorkflow(t *testing.T) {
 	})
 	var battleInput string
 	for _, msg := range model.snapshot() {
-		if strings.Contains(msg, `"pools"`) && strings.Contains(msg, `"cutoff"`) {
+		if strings.Contains(msg, `"pools"`) && strings.Contains(msg, `"party_a_name"`) {
 			battleInput = msg
 		}
 	}

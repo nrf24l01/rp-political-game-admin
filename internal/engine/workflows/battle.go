@@ -42,7 +42,7 @@ func (s *Service) battle(ctx context.Context, reply *pb.ContextReply, in domain.
 		return ""
 	}
 	payload := map[string]any{
-		"cutoff": in.Date, "A": sideInput(in.Round.A), "B": sideInput(in.Round.B),
+		"A": sideInput(in.Round.A), "B": sideInput(in.Round.B),
 		"evidence": in.Evidence, "overrides": sourceList(in.Round.Overrides), "unknown": sourceList(in.Round.Unknown),
 		"pools": in.Round.Pools, "state": in.State, "places": in.Places,
 		"party_a": in.Round.PartyA, "party_b": in.Round.PartyB,
