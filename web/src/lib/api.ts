@@ -242,6 +242,7 @@ export interface WarInput {
   unresolved: string[]
 }
 export interface WarDetail extends WarRow {
+  decision?: string
   game_day: string
   inputs: WarInput[]
   frozen: WarInput[]

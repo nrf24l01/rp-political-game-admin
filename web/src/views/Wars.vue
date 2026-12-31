@@ -114,32 +114,8 @@ async function expand(w: WarRow) {
   await refresh(w)
 }
 
-const calc = computed(() => (detail.value?.calc ?? null) as BattleDraft | null)
-interface BattleDraft {
-  outcome?: 'A' | 'B' | 'draw' | 'partial' | 'insufficient'
-  summary?: string
-  sides?: { side?: string; achieved?: string[]; failed?: string[]; breakthroughs?: string[]; losses?: { pool?: string; unit?: string; min?: number; max?: number; basis?: string }[] }[]
-  damage?: { owner?: string; asset?: string; state?: string }[]
-  changes?: { region?: string; before?: string; after?: string }[]
-  caveats?: string[]
-}
-const outcomeText: Record<string, string> = {
-  A: 'победила сторона A', B: 'победила сторона B',
-  draw: 'ничья', partial: 'частичный успех', insufficient: 'недостаточно данных',
-}
-const winner = computed(() => {
-  const outcome = calc.value?.outcome
-  if (!outcome) return ''
-  const d = detail.value
-  if (outcome === 'A' && d?.party_a) return `Победитель: ${title(d.party_a)} (сторона A).`
-  if (outcome === 'B' && d?.party_b) return `Победитель: ${title(d.party_b)} (сторона B).`
-  return `Итог: ${outcomeText[outcome] ?? outcome}.`
-})
-const list = (items: string[] | undefined): string => (items ?? []).join('; ')
-const damageText: Record<string, string> = {
-  damaged: 'повреждён', disabled: 'выведен из строя',
-  destroyed: 'уничтожен', unknown: 'состояние неизвестно',
-}
+// The server supplies the same paragraphs as the private Telegram message.
+const decision = computed(() => detail.value?.decision?.trim().split(/\n\s*\n/) ?? [])
 </script>
 
 <template>
@@ -176,6 +152,14 @@ const damageText: Record<string, string> = {
         </button>
         <p v-else-if="!detail.party_a || !detail.party_b" class="dim">Стороны конфликта не определены — расчёт недоступен.</p>
 
+        <section v-if="decision.length" class="war-decision" aria-live="polite">
+          <h4>{{ decision[0] }}</h4>
+          <strong>{{ decision[1] }}</strong>
+          <p v-for="(paragraph, index) in decision.slice(2)" :key="index">{{ paragraph }}</p>
+        </section>
+        <p v-else-if="detail.calc_status === 'failed'" class="chron-error">Расчёт не удался. Проверьте события и повторите расчёт.</p>
+        <p v-else-if="detail.calc_status === 'done' || detail.calc_status === 'ready'" class="dim">Текст предыдущего решения недоступен.</p>
+
         <h4>События войны</h4>
         <template v-if="detail.inputs.length">
           <div v-for="i in byOrder(detail.inputs)" :key="i.msg + '.' + i.rev + '.' + i.part" class="war-event">
@@ -198,42 +182,6 @@ const damageText: Record<string, string> = {
           </div>
         </template>
         <p v-else class="dim">Событий войны нет.</p>
-
-        <template v-if="calc">
-          <h4>Последний расчёт · черновик</h4>
-          <p style="font-weight: 600">{{ winner }}</p>
-          <p v-if="calc.summary">{{ calc.summary }}</p>
-          <template v-for="s in calc.sides ?? []" :key="s.side">
-            <p class="war-calc-line"><strong>{{ s.side === 'A' ? 'Сторона A' : 'Сторона B' }}</strong>
-              <span v-if="list(s.achieved)"> — достигнуто: {{ list(s.achieved) }}.</span>
-              <span v-if="list(s.failed)"> — не удалось: {{ list(s.failed) }}.</span>
-              <span v-if="list(s.breakthroughs)"> — прорывы: {{ list(s.breakthroughs) }}.</span>
-            </p>
-            <p v-if="s.losses?.length" class="dim">Потери:
-              <template v-for="(l, i) in s.losses" :key="i">
-                {{ l.pool || '—' }} {{ l.unit || '' }}: {{ l.min ?? 0 }}–{{ l.max ?? 0 }}<template v-if="l.basis"> ({{ l.basis }})</template><template v-if="i < s.losses.length - 1">; </template>
-              </template>
-            </p>
-          </template>
-          <p v-if="calc.changes?.length" class="war-calc-line">Изменения на карте:
-            <template v-for="(c, i) in calc.changes" :key="i">
-              {{ c.region }}: {{ c.before || '—' }} → {{ c.after || '—' }}<template v-if="i < calc.changes.length - 1">; </template>
-            </template>
-          </p>
-          <p v-if="calc.damage?.length" class="war-calc-line">Повреждения:
-            <template v-for="(dmg, i) in calc.damage" :key="i">
-              {{ dmg.owner }}/{{ dmg.asset }} — {{ damageText[dmg.state ?? 'unknown'] ?? dmg.state }}<template v-if="i < calc.damage.length - 1">; </template>
-            </template>
-          </p>
-          <p v-for="(c, i) in calc.caveats ?? []" :key="'c' + i" class="dim">⚠ {{ c }}</p>
-          <details v-if="detail.raw_calc" class="war-raw">
-            <summary>Ответ модели как есть</summary>
-            <pre>{{ detail.raw_calc }}</pre>
-          </details>
-        </template>
-        <p v-else-if="detail.calc_status === 'failed'" class="chron-error">Расчёт не удался. Проверьте события и повторите расчёт.</p>
-        <p v-else-if="detail.calc_status === 'done' || detail.calc_status === 'ready'" class="dim">Расчёт завершён, но текст черновика недоступен.</p>
-        <p v-else-if="!detail.calc_status" class="dim">Расчётов ещё не было.</p>
 
         <template v-if="detail.result">
           <h4>Итог войны</h4>
@@ -267,8 +215,9 @@ const damageText: Record<string, string> = {
 .war-event-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .war-day { font-size: 12px; color: var(--text-dim); white-space: nowrap; }
 .war-text { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.war-calc-line { margin: 4px 0; }
+.war-decision { margin: 14px 0 22px; border-left: 3px solid var(--accent); padding: 4px 14px; overflow-wrap: anywhere; }
+.war-decision h4 { margin: 0 0 6px; color: var(--text-dim); }
+.war-decision strong { font-size: 19px; }
+.war-decision p { max-width: 72ch; margin: 8px 0 0; line-height: 1.55; }
 .war-result { white-space: pre-wrap; word-break: break-word; }
-.war-raw summary { cursor: pointer; color: var(--text-dim); font-size: 13px; }
-.war-raw pre { overflow-x: auto; font-size: 12px; }
 </style>

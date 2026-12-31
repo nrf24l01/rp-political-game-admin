@@ -206,14 +206,16 @@ func TestLiveWorkflow(t *testing.T) {
 	})
 	var draft string
 	for _, text := range bot.texts() {
-		if strings.Contains(text, "Сторона A") && strings.Contains(text, "Сторона B") {
+		if strings.HasPrefix(text, "Решение нейронки:\n\n") {
 			draft = text
 		}
 	}
 	if draft == "" {
 		t.Fatal("no private battle report delivered")
 	}
-	t.Logf("BATTLE1: %.500s", draft)
+	if len(strings.SplitN(draft, "\n\n", 3)) != 3 || strings.Contains(draft, "Ограничения:") {
+		t.Fatal("expected a short private decision with an explanation")
+	}
 	var control string
 	testkit.Must(t, db.QueryRow(ctx, `select f->>'value' from jsonb_array_elements((select facts->'facts' from snapshot order by seq desc limit 1)) f
 		where f->>'subject'='R7' and f->>'key'='control' and coalesce(f->>'until','')=''`).Scan(&control))

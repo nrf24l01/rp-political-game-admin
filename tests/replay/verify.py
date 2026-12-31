@@ -286,10 +286,12 @@ dm_msgs = [s for s in sent if s["chat"] == ADM and s.get("method", "sendMessage"
 check("/start answered with its own template",
 	  any(s["text"] == "Вы ведущий. Доступные действия: состояние игры, бои, "
 					  "секреты, расписание." for s in dm_msgs), str([s["text"][:20] for s in dm_msgs]))
-# The real draft template (status.tmpl: battle) — the structural lines are
-# template constants; only the summary and the values come from the model.
-draft_lines = ("Сторона ", "Выполнено:", "Не выполнено:", "Потери:", "Изменения контроля:")
-drafts = [s for s in dm_msgs if all(l in s["text"] for l in draft_lines)]
+decision_header = "Решение нейронки:\n\n"
+drafts = [s for s in dm_msgs if s["text"].startswith(decision_header)]
+check("short decision has an outcome and explanation", all(
+	len(s["text"].split("\n\n", 2)) == 3 and not any(
+		label in s["text"] for label in ("Черновик", "Выполнено:", "Ограничения:", "Потери:"))
+	for s in drafts))
 check("battle draft delivered to the host DM by its real template", len(drafts) == 1,
 	  "drafts=%d dm=%d" % (len(drafts), len(dm_msgs)))
 check("draft is a separate message from /start", len(dm_msgs) >= 2 and len(drafts) == 1
@@ -297,7 +299,7 @@ check("draft is a separate message from /start", len(dm_msgs) >= 2 and len(draft
 			  if s["text"] == "Вы ведущий. Доступные действия: состояние игры, бои, "
 							  "секреты, расписание."))
 check("draft never published to the group", not any(
-	all(l in s["text"] for l in draft_lines) for s in sent if s["chat"] == CH))
+	decision_header in s["text"] for s in sent if s["chat"] == CH))
 check("draft not sent by npc/answer templates", not any(
 	r["mode"] == "answer" for r in dm), str(dm))
 
